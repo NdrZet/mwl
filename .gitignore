@@ -1,0 +1,59 @@
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+!.env.template
+*serviceAccount*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Databases and caches
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+/cache/
+/server/data/
+derived/
+
+# Debug dumps
+/lrc.json
+/tracks.json
+/tracks_head.txt
+
+# Node / Web builds
+node_modules/
+dist/
+dist-v2/
+build/
+out/
+coverage/
+*.tsbuildinfo
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# IDEs & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Native client build outputs (Kotlin / Gradle / Android / .NET)
+.gradle/
+local.properties
+clients/**/build/
+bin/
+obj/
+*.apk
+*.aab
+*.jks
+*.keystore

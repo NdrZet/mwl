@@ -1,0 +1,15 @@
+{$MWL_DOMAIN:music.example.com} {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy mwl-server:3001 {
+        flush_interval -1
+    }
+}

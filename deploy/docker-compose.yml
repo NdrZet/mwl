@@ -1,0 +1,43 @@
+services:
+  mwl-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: mwl-server
+    restart: unless-stopped
+    env_file:
+      - ../server/.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3001
+      DB_PATH: /app/data/mwl.sqlite
+      CACHE_DIR: /app/data/cache
+      MUSIC_ROOT: /srv/music
+    volumes:
+      - mwl-data:/app/data
+      - ${MUSIC_HOST_DIR:-/srv/music}:/srv/music:ro
+    expose:
+      - "3001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: mwl-caddy
+    restart: unless-stopped
+    depends_on:
+      - mwl-server
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  mwl-data:
+  caddy-data:
+  caddy-config:
