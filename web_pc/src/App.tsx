@@ -384,13 +384,19 @@ const MainLayout: React.FC<MainLayoutProps> = ({
                     ))}
                 </nav>
 
-                <div className="vl-sidebar-divider" />
-                <span className="vl-section-label">Discover</span>
-                <nav>
-                    {NAV_DISCOVER.map(item => (
-                        <SidebarItem key={item.id} item={item} active={currentView === item.id} onClick={() => navigate(item.id)} />
-                    ))}
-                </nav>
+                {/* 
+                  NOTE: The Discover section (Radio, Podcasts) is visually hidden as per request, 
+                  but the code remains intact for future use. 
+                */}
+                <div className="hidden">
+                    <div className="vl-sidebar-divider" />
+                    <span className="vl-section-label">Discover</span>
+                    <nav>
+                        {NAV_DISCOVER.map(item => (
+                            <SidebarItem key={item.id} item={item} active={currentView === item.id} onClick={() => navigate(item.id)} />
+                        ))}
+                    </nav>
+                </div>
 
                 <div className="vl-sidebar-footer flex flex-col gap-1">
                     <SidebarItem
@@ -490,24 +496,23 @@ export default function App() {
 
                     {/* Logo */}
                     <div className="flex items-center gap-3 flex-shrink-0" style={{ WebkitAppRegion: 'no-drag' as any }}>
-                        <span className="vl-logo-text">Omni Project</span>
+                        <span className="vl-logo-text hidden md:inline">Omni Project</span>
                     </div>
 
-                    {/* User Profile & Sign Out */}
-                    <div className="flex items-center ml-4 gap-2 flex-shrink-0" style={{ WebkitAppRegion: 'no-drag' as any }}>
+                    {/* User Profile */}
+                    <div className="flex items-center ml-2 md:ml-4 gap-2 flex-shrink-0" style={{ WebkitAppRegion: 'no-drag' as any }}>
                         {user.photoURL && <img src={user.photoURL} alt="Profile" className="w-7 h-7 rounded-full" />}
-                        <button onClick={() => signOut(auth)} className="text-xs text-white/50 hover:text-white transition-colors" title="Sign out">Sign out</button>
                     </div>
 
-                    <div className="ml-8 z-50">
+                    <div className="ml-2 md:ml-8 z-50 flex-1 md:flex-none">
                         <GlobalSearch navigate={navigate} setOpenedAlbum={setOpenedAlbum} setOpenedArtist={setOpenedArtist} />
                     </div>
 
                     {/* Add Music — теперь реально работает */}
                     <div className="flex items-center gap-2 ml-auto flex-shrink-0" style={{ WebkitAppRegion: 'no-drag' as any }}>
-                        <button className="vl-header-btn vl-header-btn--primary" onClick={() => navigate('upload')}>
+                        <button className="vl-header-btn vl-header-btn--primary px-2 md:px-4" onClick={() => navigate('upload')}>
                             <Plus />
-                            <span>Add Music</span>
+                            <span className="hidden md:inline">Add Music</span>
                         </button>
                     </div>
                 </div>
@@ -529,8 +534,28 @@ export default function App() {
                 </div>
 
                 {/* ── Player ──────────────────────────────────────────────── */}
-                <div className="flex-shrink-0">
+                <div className="flex-shrink-0 z-40 relative">
                     <MusicPlayer />
+                </div>
+
+                {/* ── Bottom Navigation (Mobile Only) ─────────────────────── */}
+                <div className="md:hidden flex items-center justify-around bg-[rgba(10,13,13,0.8)] backdrop-blur-xl border-t border-white/10 h-16 pb-safe flex-shrink-0 z-30">
+                    <button onClick={() => navigate('home')} className={`flex flex-col items-center justify-center w-full h-full ${currentView === 'home' ? 'text-primary' : 'text-white/50 hover:text-white/80'}`}>
+                        <Home className="h-5 w-5" />
+                        <span className="text-[10px] mt-1 font-medium">Home</span>
+                    </button>
+                    <button onClick={() => navigate('search')} className={`flex flex-col items-center justify-center w-full h-full ${currentView === 'search' ? 'text-primary' : 'text-white/50 hover:text-white/80'}`}>
+                        <Search className="h-5 w-5" />
+                        <span className="text-[10px] mt-1 font-medium">Search</span>
+                    </button>
+                    <button onClick={() => navigate('library')} className={`flex flex-col items-center justify-center w-full h-full ${currentView === 'library' ? 'text-primary' : 'text-white/50 hover:text-white/80'}`}>
+                        <Library className="h-5 w-5" />
+                        <span className="text-[10px] mt-1 font-medium">Library</span>
+                    </button>
+                    <button onClick={() => navigate('playlists')} className={`flex flex-col items-center justify-center w-full h-full ${currentView === 'playlists' ? 'text-primary' : 'text-white/50 hover:text-white/80'}`}>
+                        <ListMusic className="h-5 w-5" />
+                        <span className="text-[10px] mt-1 font-medium">Playlists</span>
+                    </button>
                 </div>
 
                 <Toaster />

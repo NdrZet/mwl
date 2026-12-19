@@ -279,7 +279,7 @@
 .vl-sidebar {
     width: 205px;
     flex-shrink: 0;
-    display: flex;
+    display: none; /* Hidden on mobile by default */
     flex-direction: column;
     padding: 16px 10px 14px;
     border: 1px solid rgba(255, 255, 255, 0.08);
@@ -290,6 +290,12 @@
     margin: 16px 0 16px 16px;
     gap: 2px;
     overflow: hidden;
+}
+
+@media (min-width: 768px) {
+    .vl-sidebar {
+        display: flex;
+    }
 }
 
 .vl-section-label {
@@ -486,15 +492,24 @@
 
 /* ── Compact bar ──────────────────────────────────────────── */
 .player-bar {
-    height: 80px;
+    height: 64px;
     position: relative;
     background: rgba(23, 25, 25, 0.7);
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 16px;
-    margin: 0 16px 16px 16px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    margin: 0;
     overflow: hidden;
+    z-index: 50; /* Make sure it stays on top of bottom navigation */
+}
+
+@media (min-width: 768px) {
+    .player-bar {
+        height: 80px;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 16px;
+        margin: 0 16px 16px 16px;
+    }
 }
 
 .player-bar--empty {

@@ -283,10 +283,11 @@ export const MusicPlayer: React.FC = () => {
 
 
   // ── Responsive breakpoints ───────────────────────────────
-  const hideVolume      = w < 700;          // скрыть громкость
+  const hideVolume      = w < 768;          // скрыть громкость
   const hideTimestamps  = w < 540;          // скрыть метки времени
   const compactCover    = w < 480;          // уменьшить обложку
-  const centerMaxW      = w < 500 ? 'clamp(160px, 45vw, 240px)' : 'clamp(260px, 35vw, 420px)';
+  const hideProgress    = w < 480;          // скрыть прогресс-бар в компактном виде
+  const centerMaxW      = w < 480 ? 'clamp(120px, 35vw, 160px)' : (w < 768 ? 'clamp(160px, 45vw, 240px)' : 'clamp(260px, 35vw, 420px)');
   const barGrid         = hideVolume ? '1fr auto' : '1fr auto 1fr';
 
   // Fullscreen — адаптация по высоте окна
@@ -458,23 +459,25 @@ export const MusicPlayer: React.FC = () => {
                   <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
                   LIVE
                 </div>
-              : <div className="flex items-center gap-2 w-full">
-                  {!hideTimestamps && (
-                    <span className="text-[10px] tabular-nums text-sidebar-accent-foreground w-8 text-right">
-                      {formatTime(currentTime)}
-                    </span>
-                  )}
-                  <ProgressBar
-                    value={progress}
-                    onChange={v => seek(v * duration)}
-                    className="flex-1"
-                  />
-                  {!hideTimestamps && (
-                    <span className="text-[10px] tabular-nums text-sidebar-accent-foreground w-8">
-                      {formatTime(duration)}
-                    </span>
-                  )}
-                </div>
+              : !hideProgress && (
+                  <div className="flex items-center gap-2 w-full mt-0.5">
+                    {!hideTimestamps && (
+                      <span className="text-[10px] tabular-nums text-sidebar-accent-foreground w-8 text-right">
+                        {formatTime(currentTime)}
+                      </span>
+                    )}
+                    <ProgressBar
+                      value={progress}
+                      onChange={v => seek(v * duration)}
+                      className="flex-1"
+                    />
+                    {!hideTimestamps && (
+                      <span className="text-[10px] tabular-nums text-sidebar-accent-foreground w-8">
+                        {formatTime(duration)}
+                      </span>
+                    )}
+                  </div>
+                )
             }
           </div>
 
@@ -537,10 +540,10 @@ export const MusicPlayer: React.FC = () => {
           </button>
 
           {/* Main content column */}
-          <div className={`relative z-10 w-full h-full flex ${lyrics.length > 0 ? 'flex-col lg:flex-row gap-10 lg:gap-24' : 'flex-col'} items-center justify-center px-8 ${fsPy}`}>
+          <div className={`relative z-10 w-full h-full flex ${lyrics.length > 0 ? 'flex-col lg:flex-row gap-6 lg:gap-24' : 'flex-col'} items-center lg:justify-center px-4 md:px-8 py-10 lg:${fsPy} overflow-y-auto lg:overflow-hidden`}>
 
             {/* ── Left Side: Player Controls ── */}
-            <div className={`flex flex-col items-center justify-center transition-all duration-500 ease-in-out ${lyrics.length > 0 ? 'flex-1 w-full max-w-2xl' : ''}`}>
+            <div className={`flex flex-col items-center justify-center transition-all duration-500 ease-in-out ${lyrics.length > 0 ? 'w-full lg:flex-1 lg:max-w-2xl mt-4 lg:mt-0' : ''}`}>
               {/* ── Album Cover ──────────────────────── */}
               <div 
                 className="relative rounded-2xl overflow-hidden shadow-2xl mb-6 flex-shrink-0"
@@ -686,7 +689,7 @@ export const MusicPlayer: React.FC = () => {
             {/* ── Right Side: Lyrics ── */}
             {lyrics.length > 0 && (
               <div 
-                className="flex-1 relative hidden lg:block w-full max-w-2xl"
+                className="flex-1 relative w-full lg:max-w-2xl mt-4 lg:mt-0 mb-8 lg:mb-0 min-h-[50vh] lg:min-h-0"
                 style={{
                   opacity: fsVisible ? 1 : 0,
                   transform: fsVisible ? 'translateX(0)' : 'translateX(16px)',
@@ -694,7 +697,7 @@ export const MusicPlayer: React.FC = () => {
                 }}
               >
                 <div 
-                  className="w-full h-full max-h-[60vh] overflow-y-auto scrollbar-hide mask-linear-fade px-12 -mx-12"
+                  className="w-full h-full lg:max-h-[60vh] max-h-[50vh] overflow-y-auto scrollbar-hide mask-linear-fade px-4 lg:px-12 -mx-4 lg:-mx-12"
                   ref={lyricsContainerRef}
                   onWheel={handleUserScroll}
                   onTouchMove={handleUserScroll}
