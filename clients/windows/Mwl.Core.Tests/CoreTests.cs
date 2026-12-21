@@ -184,16 +184,19 @@ public class OfflineCacheStoreTests : IDisposable
             1, 1, 2026, null, 10, 320, 44100, "audio/mpeg", fullData.Length, "etag-1",
             null, true, false, "2026-01-01T00:00:00Z");
 
-        var partPath = Path.Combine(_cache.TracksDirectory, "t-resume.mp3.part");
+        var etagHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("etag-1"))).ToLowerInvariant()[..12];
+        var partPath = Path.Combine(_cache.TracksDirectory, $"t-resume.mp3.{etagHash}.part");
         File.WriteAllBytes(partPath, fullData[..40]);
 
         var handler = new StubHandler(req =>
         {
             Assert.Equal(40, req.Headers.Range?.Ranges.First().From);
-            return new HttpResponseMessage(HttpStatusCode.PartialContent)
+            var res = new HttpResponseMessage(HttpStatusCode.PartialContent)
             {
                 Content = new ByteArrayContent(fullData[40..]),
             };
+            res.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(40, 99, 100);
+            return res;
         });
 
         using var http = new HttpClient(handler);

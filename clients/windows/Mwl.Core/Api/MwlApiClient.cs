@@ -82,6 +82,19 @@ public sealed class MwlApiClient : IDisposable
         return await ReadJsonOrThrowAsync<UserDto>(res, ct).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<SessionDto>> GetSessionsAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/auth/sessions"), ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ItemsResponse<SessionDto>>(res, ct).ConfigureAwait(false);
+        return payload.Items;
+    }
+
+    public async Task RevokeSessionAsync(string sessionId, CancellationToken ct = default)
+    {
+        using var res = await _http.DeleteAsync(BuildUri($"api/v1/auth/sessions/{Uri.EscapeDataString(sessionId)}"), ct).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
+    }
+
     public async Task<PagedResponse<TrackDto>> GetTracksAsync(
         int limit = 50,
         string? cursor = null,
@@ -105,6 +118,25 @@ public sealed class MwlApiClient : IDisposable
         return await ReadJsonOrThrowAsync<PagedResponse<TrackDto>>(res, ct).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<TrackDto>> GetAllTracksAsync(
+        string sort = "title",
+        string? artistId = null,
+        string? albumId = null,
+        bool likedOnly = false,
+        CancellationToken ct = default)
+    {
+        var all = new List<TrackDto>();
+        string? cursor = null;
+        do
+        {
+            var page = await GetTracksAsync(200, cursor, sort, artistId, albumId, likedOnly, ct).ConfigureAwait(false);
+            all.AddRange(page.Items);
+            cursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
+        }
+        while (cursor is not null);
+        return all;
+    }
+
     public async Task<PagedResponse<AlbumDto>> GetAlbumsAsync(int limit = 50, string? cursor = null, CancellationToken ct = default)
     {
         var path = cursor is null
@@ -112,6 +144,20 @@ public sealed class MwlApiClient : IDisposable
             : $"api/v1/albums?limit={Math.Clamp(limit, 1, 200)}&cursor={Uri.EscapeDataString(cursor)}";
         using var res = await _http.GetAsync(BuildUri(path), ct).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<PagedResponse<AlbumDto>>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<AlbumDto>> GetAllAlbumsAsync(CancellationToken ct = default)
+    {
+        var all = new List<AlbumDto>();
+        string? cursor = null;
+        do
+        {
+            var page = await GetAlbumsAsync(200, cursor, ct).ConfigureAwait(false);
+            all.AddRange(page.Items);
+            cursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
+        }
+        while (cursor is not null);
+        return all;
     }
 
     public async Task<AlbumDetailDto> GetAlbumAsync(string albumId, CancellationToken ct = default)
@@ -129,10 +175,30 @@ public sealed class MwlApiClient : IDisposable
         return await ReadJsonOrThrowAsync<PagedResponse<ArtistDto>>(res, ct).ConfigureAwait(false);
     }
 
+    public async Task<IReadOnlyList<ArtistDto>> GetAllArtistsAsync(CancellationToken ct = default)
+    {
+        var all = new List<ArtistDto>();
+        string? cursor = null;
+        do
+        {
+            var page = await GetArtistsAsync(200, cursor, ct).ConfigureAwait(false);
+            all.AddRange(page.Items);
+            cursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
+        }
+        while (cursor is not null);
+        return all;
+    }
+
     public async Task<ArtistDetailDto> GetArtistAsync(string artistId, CancellationToken ct = default)
     {
         using var res = await _http.GetAsync(BuildUri($"api/v1/artists/{Uri.EscapeDataString(artistId)}"), ct).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<ArtistDetailDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<ArtistInfoDto> GetArtistInfoAsync(string artistId, CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri($"api/v1/artists/{Uri.EscapeDataString(artistId)}/info"), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ArtistInfoDto>(res, ct).ConfigureAwait(false);
     }
 
     public async Task<SearchResponseDto> SearchAsync(string query, int limit = 20, CancellationToken ct = default)
@@ -167,10 +233,29 @@ public sealed class MwlApiClient : IDisposable
         return payload.TranslatedText;
     }
 
+    public async Task<string> RomanizeAsync(string text, CancellationToken ct = default)
+    {
+        using var res = await _http.PostAsJsonAsync(
+            BuildUri("api/v1/romanize"),
+            new { text },
+            ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<RomanizeResponseDto>(res, ct).ConfigureAwait(false);
+        return payload.RomanizedText;
+    }
+
     public async Task<byte[]?> GetTrackCoverBytesAsync(string trackId, string size = "thumb", CancellationToken ct = default)
     {
         var safeSize = size == "full" ? "full" : "thumb";
         using var res = await _http.GetAsync(BuildUri($"api/v1/tracks/{Uri.EscapeDataString(trackId)}/cover?size={safeSize}"), ct).ConfigureAwait(false);
+        if (res.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+        await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
+        return await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+    }
+
+    public async Task<byte[]?> GetAlbumCoverBytesAsync(string albumId, string size = "thumb", CancellationToken ct = default)
+    {
+        var safeSize = size == "full" ? "full" : "thumb";
+        using var res = await _http.GetAsync(BuildUri($"api/v1/albums/{Uri.EscapeDataString(albumId)}/cover?size={safeSize}"), ct).ConfigureAwait(false);
         if (res.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
         await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
         return await res.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
@@ -207,6 +292,22 @@ public sealed class MwlApiClient : IDisposable
         return await ReadJsonOrThrowAsync<PlaylistDetailDto>(res, ct).ConfigureAwait(false);
     }
 
+    public async Task<PlaylistDto> UpdatePlaylistAsync(
+        string playlistId,
+        string? name = null,
+        string? description = null,
+        CancellationToken ct = default)
+    {
+        var payload = new Dictionary<string, string>();
+        if (name is not null) payload["name"] = name;
+        if (description is not null) payload["description"] = description;
+        using var res = await _http.PatchAsJsonAsync(
+            BuildUri($"api/v1/me/playlists/{Uri.EscapeDataString(playlistId)}"),
+            payload,
+            ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<PlaylistDto>(res, ct).ConfigureAwait(false);
+    }
+
     public async Task DeletePlaylistAsync(string playlistId, CancellationToken ct = default)
     {
         using var res = await _http.DeleteAsync(BuildUri($"api/v1/me/playlists/{Uri.EscapeDataString(playlistId)}"), ct).ConfigureAwait(false);
@@ -239,6 +340,76 @@ public sealed class MwlApiClient : IDisposable
     {
         using var res = await _http.GetAsync(BuildUri($"api/v1/me/stats?range={Uri.EscapeDataString(range)}"), ct).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<StatsResponseDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<InviteDto>> GetInvitesAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/admin/invites"), ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ItemsResponse<InviteDto>>(res, ct).ConfigureAwait(false);
+        return payload.Items;
+    }
+
+    public async Task<CreatedInviteDto> CreateInviteAsync(string? emailHint = null, int ttlHours = 72, CancellationToken ct = default)
+    {
+        object body = string.IsNullOrWhiteSpace(emailHint)
+            ? new { ttlHours = Math.Clamp(ttlHours, 1, 720) }
+            : new { emailHint = emailHint.Trim(), ttlHours = Math.Clamp(ttlHours, 1, 720) };
+        using var res = await _http.PostAsJsonAsync(BuildUri("api/v1/admin/invites"), body, ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<CreatedInviteDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<UserDto>> GetAdminUsersAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/admin/users"), ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ItemsResponse<UserDto>>(res, ct).ConfigureAwait(false);
+        return payload.Items;
+    }
+
+    public async Task<UserDto> SetUserActiveAsync(string userId, bool isActive, CancellationToken ct = default)
+    {
+        using var res = await _http.PatchAsJsonAsync(
+            BuildUri($"api/v1/admin/users/{Uri.EscapeDataString(userId)}"),
+            new { isActive },
+            ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<UserDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<LibraryRootDto>> GetLibraryRootsAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/admin/roots"), ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ItemsResponse<LibraryRootDto>>(res, ct).ConfigureAwait(false);
+        return payload.Items;
+    }
+
+    public async Task<LibraryRootDto> CreateLibraryRootAsync(string label, string path, CancellationToken ct = default)
+    {
+        using var res = await _http.PostAsJsonAsync(
+            BuildUri("api/v1/admin/roots"),
+            new { label, path },
+            ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<LibraryRootDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<ScanJobDto>> GetScanJobsAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/admin/scan"), ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ItemsResponse<ScanJobDto>>(res, ct).ConfigureAwait(false);
+        return payload.Items;
+    }
+
+    public async Task<ScanJobDto> StartScanAsync(string? rootId = null, bool forceRescan = false, CancellationToken ct = default)
+    {
+        object body = string.IsNullOrEmpty(rootId)
+            ? new { forceRescan }
+            : new { rootId, forceRescan };
+        using var res = await _http.PostAsJsonAsync(BuildUri("api/v1/admin/scan"), body, ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ScanJobDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<ScanJobDto> GetScanJobAsync(string jobId, CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri($"api/v1/admin/scan/{Uri.EscapeDataString(jobId)}"), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ScanJobDto>(res, ct).ConfigureAwait(false);
     }
 
     public Uri GetStreamUri(string trackId) => BuildUri($"api/v1/tracks/{Uri.EscapeDataString(trackId)}/stream");

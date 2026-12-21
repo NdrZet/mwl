@@ -1,64 +1,44 @@
-# Welcome to Omni Project
+# MWL (Private Music Streaming)
 
-Omni Project — это современный гибридный (офлайн/онлайн) музыкальный стриминг-плеер, построенный на основе React, TypeScript, Electron и Node.js. Приложение предоставляет полнофункциональный интерфейс для управления музыкальной библиотекой, позволяет загружать треки локально, а также стримить музыку с собственного бэкенда.
+MWL v2 is a self-hosted, invite-only music streaming platform featuring a Node.js + SQLite backend, native Windows (WinUI 3) desktop client, native Android (Kotlin Compose / Media3) client, and web admin/player interface.
 
-## 🚀 Ключевые возможности:
+## Repository Layout
 
-- **Гибридное воспроизведение**: Стриминг аудиофайлов (MP3, WAV, OGG, M4A, FLAC, AAC) с облачного сервера (Node.js) + поддержка локального воспроизведения с жесткого диска.
-- **Облачная синхронизация**: Авторизация и хранение библиотеки (лайки, плейлисты) через Firebase Firestore.
-- **Умная категоризация**: Автоматическое извлечение метаданных (название, исполнитель, обложки) и группировка по Альбомам и Артистам.
-- **Глобальный поиск**: Мощный поиск по всем трекам, альбомам и исполнителям.
-- **Интеграция текстов**: Поддержка текстов песен (через сторонние API) с возможностью перевода на лету.
-- **Радио и Подкасты**: Встроенная поддержка интернет-радиостанций и подкастов.
-- **Современный UI**: Адаптивный и красивый интерфейс на базе Tailwind CSS и shadcn/ui.
+- `server/` — TypeScript/Express v2 API (`/api/v1/*`), SQLite (`WAL` + FTS5 search), non-destructive library scanner, cover resizing/caching, lyrics lookup, translation (`/api/v1/translate`), romanization (`/api/v1/romanize`), auth with `argon2id` + rotating refresh tokens, and cookie-based web admin.
+- `clients/windows/` — Native WinUI 3 Fluent Design desktop client (`.NET 10`) and `Mwl.Core` library with unit tests. See [clients/windows/README.md](clients/windows/README.md).
+- `clients/android/` — Native Kotlin Jetpack Compose + Media3 client.
+- `web_pc/` — Web frontend / admin UI assets.
+- `deploy/` — Deployment configuration (`Caddyfile`, backup scripts).
 
-## 🔧 Технологический стек
+## Key Features
 
-- **Frontend:** React 18 + TypeScript + Vite 5
-- **UI Framework:** Tailwind CSS + shadcn/ui
-- **Desktop Wrapper:** Electron 30
-- **Backend Server:** Node.js + Express (стриминг музыки и проксирование переводов)
-- **Database & Auth:** Firebase (Authentication, Firestore)
-- **Audio Processing:** music-metadata (для извлечения метаданных)
-- **State Management:** React Context API
+- **Instant lossless streaming**: HTTP `Range` streaming on the server and a local loopback Range proxy on Windows with simultaneous auto-caching of full `GET` streams.
+- **Offline mode & sync**: Incremental `/api/v1/sync` delta mirror in SQLite, pinned downloads separate from LRU auto-cache, and FIFO replay of queued offline mutations.
+- **Lyrics, translation & romanization**: Synced LRC playback with centered fullscreen view, dominant-color cover backdrop, inline-marker-safe translation (`/api/v1/translate`), and romanization (`/api/v1/romanize` with direct `dt=rm` and offline Kana/Cyrillic fallbacks).
+- **Queue & system integration**: `Shuffle`, `Repeat` (`Off`/`All`/`One`), *Play Next* / *Add to Queue*, drag-and-drop reorder, gapless `MediaPlaybackList`, audio output device selection, SMTC timeline/cover integration, system tray, and persisted window/playback state.
+- **Security**: No raw filesystem paths exposed to clients; `realpath` containment for media resolution; invite-only registration; per-route rate limits; separate unauthenticated client for third-party artist images.
 
-## 📂 Структура проекта
-```text
-Omni_Project/
-├── src/
-│   ├── components/           # React компоненты
-│   │   ├── ui/               # UI компоненты (shadcn/ui)
-│   │   ├── MusicContext.tsx  # Главный контекст и логика объединения локальной/облачной базы
-│   │   ├── MusicPlayer.tsx   # Плеер с поддержкой текстов песен
-│   │   ├── GlobalSearch.tsx  # Глобальный поиск
-│   │   └── ...               # Остальные компоненты (ArtistsGrid, AlbumsGrid и т.д.)
-│   ├── styles/
-│   │   └── globals.css       # Глобальные стили (Цветовая палитра Vision Lumina)
-│   ├── firebase.ts           # Конфигурация подключения к БД
-│   └── App.tsx               # Главный компонент и роутинг
-├── server/
-│   └── index.js              # Node.js бэкенд (стриминг музыки по кускам, API переводов)
-├── electron.cjs              # Electron main process (доступ к ФС, интеграция локальных треков)
-├── preload.js                # Electron preload script (безопасный мост IPC)
-└── package.json              # Зависимости и скрипты
+## Quick Start
+
+### Server (v2)
+
+```bash
+cd server
+cp .env.example .env
+# Configure JWT_SECRET (>= 32 chars), MUSIC_ROOT, CACHE_DIR, and DB_PATH
+npm run build:v2
+npm run user:create-admin -- --username admin --password "strong-password"
+npm run start:v2
 ```
 
-## 🎯 Планы и цели
+### Windows Client
 
-#### Выполненные задачи:
-- [x] Авто-импорт обложек и сортировка по альбомам / артистам
-- [x] Глобальный поиск и улучшенная фильтрация
-- [x] Поддержка веб-радио и подкастов
-- [x] Облачная синхронизация библиотеки (Firebase)
-- [x] Гибридная архитектура (Стриминг + Локальные файлы)
+```powershell
+dotnet test clients/windows/Mwl.Core.Tests/Mwl.Core.Tests.csproj
+dotnet build clients/windows/Mwl.Windows.sln -c Debug
+./clients/windows/publish.ps1 -Configuration Release -Runtime win-x64
+```
 
-#### Текущие задачи:
-- [ ] Разработка мобильной версии (Отдельное Android-приложение на базе Capacitor)
-- [ ] Офлайн-кэширование стриминговой музыки для мобилок (Service Workers / Capacitor Filesystem)
+## License
 
-## 📄 Лицензирование
-Модификация и изменение доступно только для личного использования (бесплатное распространение разрешено).
-
----
-
-Ceated by the ZeFair Network team 💜 
+For personal use.

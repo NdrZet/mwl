@@ -1,0 +1,534 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using Mwl.Core.Api;
+using Mwl.Core.Cache;
+using Mwl.Core.Models;
+
+namespace Mwl.Core.Streaming;
+
+public sealed class LoopbackStreamProxy : IDisposable
+{
+    private readonly MwlApiClient _api;
+    private readonly OfflineCacheStore _cache;
+    private readonly string _secret;
+    private readonly TcpListener _listener;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ConcurrentDictionary<string, TrackDto> _tracks = new();
+    private readonly Task _acceptLoop;
+    private long _maxAutoCacheBytes;
+    private bool _disposed;
+
+    public int Port { get; }
+
+    public long MaxAutoCacheBytes
+    {
+        get => Interlocked.Read(ref _maxAutoCacheBytes);
+        set => Interlocked.Exchange(ref _maxAutoCacheBytes, Math.Max(100L * 1024 * 1024, value));
+    }
+
+    public LoopbackStreamProxy(MwlApiClient api, OfflineCacheStore cache, long maxAutoCacheBytes)
+    {
+        _api = api;
+        _cache = cache;
+        _maxAutoCacheBytes = Math.Max(100L * 1024 * 1024, maxAutoCacheBytes);
+        _secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+
+        _listener = new TcpListener(IPAddress.Loopback, 0);
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
+    }
+
+    public Uri RegisterAndBuildUri(TrackDto track)
+    {
+        _tracks[track.Id] = track;
+        var encodedId = Uri.EscapeDataString(track.Id);
+        return new Uri($"http://127.0.0.1:{Port}/stream/{_secret}/{encodedId}");
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            TcpClient client;
+            try
+            {
+                client = await _listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+            catch (SocketException)
+            {
+                if (ct.IsCancellationRequested) break;
+                continue;
+            }
+
+            _ = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+        }
+    }
+
+    private async Task HandleClientAsync(TcpClient client, CancellationToken serverCt)
+    {
+        using (client)
+        {
+            client.NoDelay = true;
+            await using var stream = client.GetStream();
+            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            var headersSent = false;
+            var isHead = false;
+
+            try
+            {
+                var parsed = await ReadHttpRequestAsync(stream, reqCts.Token).ConfigureAwait(false);
+                if (parsed is null) return;
+
+                var (method, target, headers) = parsed.Value;
+                if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
+                {
+                    headersSent = true;
+                    await WriteSimpleResponseAsync(stream, 405, "Method Not Allowed", "text/plain", [], isHead: false, reqCts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                isHead = string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
+                var pathOnly = target.Split('?', 2)[0];
+                var prefix = $"/stream/{_secret}/";
+                if (!pathOnly.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    headersSent = true;
+                    await WriteSimpleResponseAsync(stream, 403, "Forbidden", "text/plain", [], isHead, reqCts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                var trackId = Uri.UnescapeDataString(pathOnly[prefix.Length..]);
+                if (string.IsNullOrWhiteSpace(trackId))
+                {
+                    headersSent = true;
+                    await WriteSimpleResponseAsync(stream, 404, "Not Found", "text/plain", [], isHead, reqCts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                _tracks.TryGetValue(trackId, out var trackMeta);
+                headers.TryGetValue("range", out var rangeHeader);
+
+                var cached = _cache.GetValidTrack(trackId, trackMeta?.ContentEtag, allowStalePinned: true);
+                if (cached is not null)
+                {
+                    headersSent = true;
+                    await ServeLocalFileAsync(stream, cached.LocalFilePath, trackMeta?.MimeType ?? "application/octet-stream", cached.ContentEtag, rangeHeader, isHead, reqCts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                await ProxyUpstreamAsync(stream, trackId, trackMeta, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Client disconnected or proxy disposed.
+            }
+            catch (IOException)
+            {
+                // Playback aborted / seek canceled socket.
+            }
+            catch (SocketException)
+            {
+                // Playback aborted / seek canceled socket.
+            }
+            catch (Exception ex)
+            {
+                if (!headersSent)
+                {
+                    try
+                    {
+                        var body = Encoding.UTF8.GetBytes(ex.Message);
+                        await WriteSimpleResponseAsync(stream, 502, "Bad Gateway", "text/plain; charset=utf-8", body, isHead, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Ignore write errors on closed socket.
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task ProxyUpstreamAsync(
+        NetworkStream clientStream,
+        string trackId,
+        TrackDto? trackMeta,
+        string? rangeHeader,
+        bool isHead,
+        Action markHeadersSent,
+        CancellationToken ct)
+    {
+        var upstreamUri = _api.GetStreamUri(trackId);
+        using var req = new HttpRequestMessage(isHead ? HttpMethod.Head : HttpMethod.Get, upstreamUri);
+        if (!string.IsNullOrWhiteSpace(rangeHeader) && RangeHeaderValue.TryParse(rangeHeader, out var parsedRange))
+        {
+            req.Headers.Range = parsedRange;
+        }
+
+        using var res = await _api.HttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+        var statusCode = (int)res.StatusCode;
+        var reason = res.ReasonPhrase ?? GetDefaultReason(statusCode);
+        var contentType = res.Content.Headers.ContentType?.ToString() ?? trackMeta?.MimeType ?? "application/octet-stream";
+        var contentLength = res.Content.Headers.ContentLength;
+        var contentRange = res.Content.Headers.ContentRange;
+        var etag = res.Headers.ETag?.Tag;
+
+        var headerSb = new StringBuilder();
+        headerSb.Append($"HTTP/1.1 {statusCode} {reason}\r\n");
+        headerSb.Append($"Content-Type: {contentType}\r\n");
+        if (contentLength.HasValue)
+        {
+            headerSb.Append($"Content-Length: {contentLength.Value}\r\n");
+        }
+        if (contentRange is not null)
+        {
+            headerSb.Append($"Content-Range: {contentRange}\r\n");
+        }
+        headerSb.Append("Accept-Ranges: bytes\r\n");
+        if (!string.IsNullOrEmpty(etag))
+        {
+            headerSb.Append($"ETag: {etag}\r\n");
+        }
+        headerSb.Append("Connection: close\r\n\r\n");
+
+        var headerBytes = Encoding.ASCII.GetBytes(headerSb.ToString());
+        markHeadersSent();
+        await clientStream.WriteAsync(headerBytes, ct).ConfigureAwait(false);
+        await clientStream.FlushAsync(ct).ConfigureAwait(false);
+
+        if (isHead || statusCode == 204 || statusCode == 304 || statusCode == 416)
+        {
+            return;
+        }
+
+        long expectedFullLength = -1;
+        var canTeeToCache = trackMeta is not null
+            && ShouldCacheResponse(statusCode, contentLength, contentRange, out expectedFullLength);
+
+        var actualEtag = etag?.Trim('"');
+        if (string.IsNullOrWhiteSpace(actualEtag)) actualEtag = trackMeta?.ContentEtag ?? string.Empty;
+
+        string? tempPartPath = null;
+        FileStream? cacheStream = null;
+        long bytesCopied = 0;
+
+        try
+        {
+            if (canTeeToCache && trackMeta is not null)
+            {
+                try
+                {
+                    var finalPath = _cache.GetTrackTargetPath(trackMeta);
+                    tempPartPath = $"{finalPath}.{Guid.NewGuid():N}.proxy.part";
+                    cacheStream = new FileStream(tempPartPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                }
+                catch
+                {
+                    cacheStream = null;
+                    tempPartPath = null;
+                }
+            }
+
+            await using var upstreamBody = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var buffer = new byte[65536];
+            while (true)
+            {
+                var read = await upstreamBody.ReadAsync(buffer, ct).ConfigureAwait(false);
+                if (read <= 0) break;
+
+                await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                if (cacheStream is not null)
+                {
+                    try
+                    {
+                        await cacheStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Cache disk failure must never interrupt live playback.
+                        await cacheStream.DisposeAsync().ConfigureAwait(false);
+                        cacheStream = null;
+                        if (tempPartPath is not null && File.Exists(tempPartPath))
+                        {
+                            try { File.Delete(tempPartPath); } catch { }
+                        }
+                        tempPartPath = null;
+                    }
+                }
+                bytesCopied += read;
+            }
+            await clientStream.FlushAsync(ct).ConfigureAwait(false);
+
+            if (cacheStream is not null && trackMeta is not null && tempPartPath is not null)
+            {
+                await cacheStream.FlushAsync(ct).ConfigureAwait(false);
+                await cacheStream.DisposeAsync().ConfigureAwait(false);
+                cacheStream = null;
+
+                if (expectedFullLength > 0 && bytesCopied == expectedFullLength)
+                {
+                    var finalPath = _cache.GetTrackTargetPath(trackMeta);
+                    try
+                    {
+                        File.Move(tempPartPath, finalPath, overwrite: true);
+                        _cache.PutTrack(trackMeta.Id, finalPath, bytesCopied, actualEtag, isPinned: false);
+                        _cache.EvictAutoCache(MaxAutoCacheBytes);
+                        tempPartPath = null;
+                    }
+                    catch
+                    {
+                        // Best effort: playback already succeeded; another reader may hold the file.
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (cacheStream is not null)
+            {
+                await cacheStream.DisposeAsync().ConfigureAwait(false);
+            }
+            if (tempPartPath is not null && File.Exists(tempPartPath))
+            {
+                try { File.Delete(tempPartPath); } catch { }
+            }
+        }
+    }
+
+    private static bool ShouldCacheResponse(
+        int statusCode,
+        long? contentLength,
+        ContentRangeHeaderValue? contentRange,
+        out long expectedFullLength)
+    {
+        expectedFullLength = -1;
+        if (statusCode == 200 && contentLength is > 0)
+        {
+            expectedFullLength = contentLength.Value;
+            return true;
+        }
+        if (statusCode == 206
+            && contentRange is { From: 0, Length: > 0, To: not null }
+            && contentRange.To.Value == contentRange.Length.Value - 1)
+        {
+            expectedFullLength = contentRange.Length.Value;
+            return true;
+        }
+        return false;
+    }
+
+    private static async Task ServeLocalFileAsync(
+        NetworkStream clientStream,
+        string localPath,
+        string contentType,
+        string contentEtag,
+        string? rangeHeader,
+        bool isHead,
+        CancellationToken ct)
+    {
+        var fileInfo = new FileInfo(localPath);
+        var fileSize = fileInfo.Length;
+
+        long start = 0;
+        long end = fileSize - 1;
+        var isPartial = false;
+
+        if (!string.IsNullOrWhiteSpace(rangeHeader))
+        {
+            if (!TryParseByteRange(rangeHeader, fileSize, out start, out end))
+            {
+                var sb416 = $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{fileSize}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                await clientStream.WriteAsync(Encoding.ASCII.GetBytes(sb416), ct).ConfigureAwait(false);
+                return;
+            }
+            isPartial = true;
+        }
+
+        var chunkLength = fileSize == 0 ? 0 : end - start + 1;
+        var status = isPartial ? "206 Partial Content" : "200 OK";
+        var sb = new StringBuilder();
+        sb.Append($"HTTP/1.1 {status}\r\n");
+        sb.Append($"Content-Type: {contentType}\r\n");
+        sb.Append($"Content-Length: {chunkLength}\r\n");
+        if (isPartial)
+        {
+            sb.Append($"Content-Range: bytes {start}-{end}/{fileSize}\r\n");
+        }
+        sb.Append("Accept-Ranges: bytes\r\n");
+        if (!string.IsNullOrEmpty(contentEtag))
+        {
+            sb.Append($"ETag: \"{contentEtag}\"\r\n");
+        }
+        sb.Append("Connection: close\r\n\r\n");
+
+        await clientStream.WriteAsync(Encoding.ASCII.GetBytes(sb.ToString()), ct).ConfigureAwait(false);
+        if (isHead || chunkLength <= 0)
+        {
+            await clientStream.FlushAsync(ct).ConfigureAwait(false);
+            return;
+        }
+
+        await using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, useAsync: true);
+        if (start > 0) fs.Seek(start, SeekOrigin.Begin);
+
+        var remaining = chunkLength;
+        var buffer = new byte[65536];
+        while (remaining > 0)
+        {
+            var toRead = (int)Math.Min(buffer.Length, remaining);
+            var read = await fs.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (read <= 0) break;
+            await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            remaining -= read;
+        }
+        await clientStream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static bool TryParseByteRange(string header, long fileSize, out long start, out long end)
+    {
+        start = 0;
+        end = Math.Max(0, fileSize - 1);
+        var trimmed = header.Trim();
+        if (!trimmed.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase) || fileSize <= 0)
+        {
+            return false;
+        }
+
+        var spec = trimmed[6..].Split(',', 2)[0].Trim();
+        var dash = spec.IndexOf('-');
+        if (dash < 0) return false;
+
+        var left = spec[..dash].Trim();
+        var right = spec[(dash + 1)..].Trim();
+        if (left.Length == 0 && right.Length == 0) return false;
+
+        if (left.Length == 0)
+        {
+            if (!long.TryParse(right, NumberStyles.None, CultureInfo.InvariantCulture, out var suffix) || suffix <= 0)
+                return false;
+            start = Math.Max(0, fileSize - suffix);
+            end = fileSize - 1;
+            return true;
+        }
+
+        if (!long.TryParse(left, NumberStyles.None, CultureInfo.InvariantCulture, out start) || start >= fileSize)
+            return false;
+
+        if (right.Length == 0)
+        {
+            end = fileSize - 1;
+            return true;
+        }
+
+        if (!long.TryParse(right, NumberStyles.None, CultureInfo.InvariantCulture, out end))
+            return false;
+        end = Math.Min(end, fileSize - 1);
+        return end >= start;
+    }
+
+    private static async Task<(string Method, string Target, Dictionary<string, string> Headers)?> ReadHttpRequestAsync(
+        NetworkStream stream,
+        CancellationToken ct)
+    {
+        var buffer = new byte[8192];
+        var filled = 0;
+        var headerEnd = -1;
+
+        while (filled < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), ct).ConfigureAwait(false);
+            if (read <= 0) return null;
+            filled += read;
+            headerEnd = FindHeaderTerminator(buffer.AsSpan(0, filled));
+            if (headerEnd >= 0) break;
+        }
+
+        if (headerEnd < 0) return null;
+        var raw = Encoding.ASCII.GetString(buffer, 0, headerEnd);
+        var lines = raw.Split("\r\n");
+        if (lines.Length == 0) return null;
+
+        var reqParts = lines[0].Split(' ', 3);
+        if (reqParts.Length < 2) return null;
+
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 1; i < lines.Length; i++)
+        {
+            var colon = lines[i].IndexOf(':');
+            if (colon <= 0) continue;
+            var name = lines[i][..colon].Trim();
+            var value = lines[i][(colon + 1)..].Trim();
+            headers[name] = value;
+        }
+
+        return (reqParts[0], reqParts[1], headers);
+    }
+
+    private static int FindHeaderTerminator(ReadOnlySpan<byte> data)
+    {
+        for (var i = 0; i <= data.Length - 4; i++)
+        {
+            if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n')
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static async Task WriteSimpleResponseAsync(
+        NetworkStream stream,
+        int statusCode,
+        string reason,
+        string contentType,
+        byte[] body,
+        bool isHead,
+        CancellationToken ct)
+    {
+        var head = Encoding.ASCII.GetBytes(
+            $"HTTP/1.1 {statusCode} {reason}\r\nContent-Type: {contentType}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+        await stream.WriteAsync(head, ct).ConfigureAwait(false);
+        if (!isHead && body.Length > 0)
+        {
+            await stream.WriteAsync(body, ct).ConfigureAwait(false);
+        }
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    private static string GetDefaultReason(int code) => code switch
+    {
+        200 => "OK",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        416 => "Range Not Satisfiable",
+        _ => "Response",
+    };
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _cts.Cancel();
+        try { _listener.Stop(); } catch { }
+        try { _acceptLoop.Wait(TimeSpan.FromSeconds(1)); } catch { }
+        _cts.Dispose();
+    }
+}

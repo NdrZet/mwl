@@ -62,10 +62,13 @@ public sealed class AuthTokenManager : IDisposable
 
     public string? BaseUrl => _store.Load()?.ServerUrl;
 
+    private long _sessionVersion;
+
     public void SaveTokens(string serverUrl, AuthTokensResponse response)
     {
         var normalizedUrl = NormalizeBaseUrl(serverUrl);
         var expiresAt = DateTimeOffset.UtcNow.AddSeconds(Math.Max(60, response.ExpiresIn));
+        Interlocked.Increment(ref _sessionVersion);
         _store.Save(new StoredSession(
             normalizedUrl,
             response.AccessToken,
@@ -75,7 +78,11 @@ public sealed class AuthTokenManager : IDisposable
             response.User.Role));
     }
 
-    public void Clear() => _store.Clear();
+    public void Clear()
+    {
+        Interlocked.Increment(ref _sessionVersion);
+        _store.Clear();
+    }
 
     public async Task<string?> GetValidAccessTokenAsync(bool forceRefresh = false, CancellationToken ct = default)
     {
@@ -103,6 +110,7 @@ public sealed class AuthTokenManager : IDisposable
                 return latest.AccessToken;
             }
 
+            var versionBeforeRefresh = Interlocked.Read(ref _sessionVersion);
             var endpoint = new Uri(new Uri(latest.ServerUrl), "api/v1/auth/refresh");
             using var res = await _refreshClient.PostAsJsonAsync(
                 endpoint,
@@ -111,8 +119,11 @@ public sealed class AuthTokenManager : IDisposable
 
             if (res.StatusCode == HttpStatusCode.Unauthorized)
             {
-                _store.Clear();
-                SessionExpired?.Invoke(this, EventArgs.Empty);
+                if (Interlocked.Read(ref _sessionVersion) == versionBeforeRefresh)
+                {
+                    Clear();
+                    SessionExpired?.Invoke(this, EventArgs.Empty);
+                }
                 return null;
             }
 
@@ -123,6 +134,13 @@ public sealed class AuthTokenManager : IDisposable
 
             var payload = await res.Content.ReadFromJsonAsync<AuthTokensResponse>(cancellationToken: ct).ConfigureAwait(false);
             if (payload is null) return null;
+
+            // Avoid resurrecting a session if the user logged out or switched accounts mid-refresh.
+            if (Interlocked.Read(ref _sessionVersion) != versionBeforeRefresh
+                || _store.Load()?.RefreshToken != latest.RefreshToken)
+            {
+                return null;
+            }
 
             SaveTokens(latest.ServerUrl, payload);
             return payload.AccessToken;

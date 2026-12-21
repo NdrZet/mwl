@@ -133,6 +133,9 @@ public sealed record LyricsResponseDto(
 public sealed record TranslateResponseDto(
     [property: JsonPropertyName("translatedText")] string TranslatedText);
 
+public sealed record RomanizeResponseDto(
+    [property: JsonPropertyName("romanizedText")] string RomanizedText);
+
 public sealed record LikesResponseDto(
     [property: JsonPropertyName("trackIds")] IReadOnlyList<string> TrackIds);
 
@@ -199,3 +202,58 @@ public sealed record PendingOpEntry(
     string OpType,
     string PayloadJson,
     DateTimeOffset CreatedAt);
+
+public sealed record OfflineStorageStats(
+    long PinnedBytes,
+    int PinnedCount,
+    long AutoCacheBytes,
+    int AutoCacheCount,
+    long CoverCacheBytes,
+    int CoverCacheCount);
+
+public sealed record PinnedTrackItem(
+    CachedTrackEntry CacheEntry,
+    TrackDto? Track);
+
+public sealed record InviteDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("emailHint")] string? EmailHint,
+    [property: JsonPropertyName("expiresAt")] string ExpiresAt,
+    [property: JsonPropertyName("usedAt")] string? UsedAt,
+    [property: JsonPropertyName("usedByUsername")] string? UsedByUsername,
+    [property: JsonPropertyName("createdAt")] string CreatedAt);
+
+public sealed record CreatedInviteDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("inviteCode")] string InviteCode,
+    [property: JsonPropertyName("emailHint")] string? EmailHint,
+    [property: JsonPropertyName("expiresAt")] string ExpiresAt,
+    [property: JsonPropertyName("createdAt")] string CreatedAt);
+
+public sealed record LibraryRootDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("label")] string Label,
+    [property: JsonPropertyName("path")] string Path,
+    [property: JsonPropertyName("isEnabled")] bool IsEnabled,
+    [property: JsonPropertyName("createdAt")] string CreatedAt);
+
+public sealed record ScanJobDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("rootId")] string? RootId,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("totalFiles")] int TotalFiles,
+    [property: JsonPropertyName("processed")] int Processed,
+    [property: JsonPropertyName("added")] int Added,
+    [property: JsonPropertyName("updated")] int Updated,
+    [property: JsonPropertyName("missing")] int Missing,
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("startedAt")] string? StartedAt,
+    [property: JsonPropertyName("finishedAt")] string? FinishedAt,
+    [property: JsonPropertyName("createdAt")] string CreatedAt);
+
+public enum QueueRepeatMode
+{
+    Off = 0,
+    All = 1,
+    One = 2,
+}

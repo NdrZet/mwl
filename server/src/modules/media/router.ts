@@ -16,6 +16,10 @@ const translateSchema = z.object({
   targetLang: z.string().refine(isValidLangCode, 'Invalid language code'),
 });
 
+const romanizeSchema = z.object({
+  text: z.string().min(1),
+});
+
 const LRC_TIME_RE = /\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/;
 
 function sendCoverFile(req: Request, res: Response, cacheDir: string, coverHash: string | null) {
@@ -337,6 +341,68 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
       `).run(cacheKey, parsed.targetLang, translatedText, new Date().toISOString());
 
       res.json({ translatedText });
+    })
+  );
+
+  router.post(
+    '/romanize',
+    translateLimiter,
+    asyncHandler(async (req, res) => {
+      const parsed = romanizeSchema.parse(req.body);
+      if (parsed.text.length > config.maxTranslateLength) {
+        throw Errors.validation(`Text exceeds max length of ${config.maxTranslateLength}`);
+      }
+
+      const cacheKey = sha256Hex(`${parsed.text}::romanize`);
+      const cached = db
+        .prepare('SELECT translated FROM translations_cache WHERE cache_key = ?')
+        .get(cacheKey) as { translated: string } | undefined;
+
+      if (cached) {
+        res.json({ romanizedText: cached.translated });
+        return;
+      }
+
+      const url = new URL('https://translate.googleapis.com/translate_a/single');
+      url.searchParams.set('client', 'gtx');
+      url.searchParams.set('sl', 'auto');
+      url.searchParams.set('tl', 'en');
+      url.searchParams.set('dt', 'rm');
+
+      const body = new URLSearchParams();
+      body.set('q', parsed.text);
+
+      let upstream: globalThis.Response;
+      try {
+        upstream = await fetch(url.toString(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: body.toString(),
+          signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+        });
+      } catch {
+        throw Errors.upstream('Romanization service timed out');
+      }
+
+      if (!upstream.ok) {
+        throw Errors.upstream('Romanization service failed');
+      }
+
+      const data = (await upstream.json()) as unknown;
+      if (!Array.isArray(data) || !Array.isArray(data[0])) {
+        throw Errors.upstream('Unexpected romanization response format');
+      }
+
+      const romanizedText = (data[0] as unknown[])
+        .map((seg) => (Array.isArray(seg) && typeof seg[3] === 'string' ? seg[3] : ''))
+        .join('');
+
+      db.prepare(`
+        INSERT OR REPLACE INTO translations_cache (cache_key, target_lang, translated, created_at)
+        VALUES (?, ?, ?, ?)
+      `).run(cacheKey, 'romanize', romanizedText, new Date().toISOString());
+
+      res.json({ romanizedText });
     })
   );
 

@@ -3,6 +3,7 @@
     x:Class="Mwl.Windows.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:svc="using:Mwl.Windows.Services"
     Title="MWL Music">
 
     <Window.SystemBackdrop>
@@ -10,22 +11,656 @@
     </Window.SystemBackdrop>
 
     <Grid>
+        <Grid.Resources>
+            <!-- Native Fluent circular ghost icon button for transport bar and drawers -->
+            <Style x:Key="TransportGhostButtonStyle" TargetType="Button">
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="36" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="CornerRadius" Value="18" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Grid x:Name="RootGrid" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource SubtleFillColorTertiaryBrush}" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Opacity" To="0.4" Duration="0" />
+                                            </Storyboard>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter
+                                    x:Name="ContentPresenter"
+                                    Content="{TemplateBinding Content}"
+                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                    Foreground="{TemplateBinding Foreground}"
+                                    Padding="{TemplateBinding Padding}"
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Native Fluent circular accent Play/Pause button -->
+            <Style x:Key="TransportPlayButtonStyle" TargetType="Button">
+                <Setter Property="Width" Value="42" />
+                <Setter Property="Height" Value="42" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="CornerRadius" Value="21" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Background" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+                <Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Grid x:Name="RootGrid" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorSecondaryBrush}" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorTertiaryBrush}" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="{ThemeResource AccentFillColorDisabledBrush}" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter
+                                    x:Name="ContentPresenter"
+                                    Content="{TemplateBinding Content}"
+                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                    Foreground="{TemplateBinding Foreground}"
+                                    Padding="{TemplateBinding Padding}"
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Non-interactive lyric item container for unsynced lyrics -->
+            <Style x:Key="StaticLyricItemStyle" TargetType="ListViewItem">
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="Margin" Value="0" />
+                <Setter Property="MinHeight" Value="0" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ListViewItem">
+                            <ContentPresenter
+                                Content="{TemplateBinding Content}"
+                                ContentTemplate="{TemplateBinding ContentTemplate}"
+                                Margin="{TemplateBinding Padding}"
+                                HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Compiled Track Row Template -->
+            <DataTemplate x:Key="TrackRowTemplate" x:DataType="svc:TrackRowViewModel">
+                <Grid Padding="6,6" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="32" />
+                        <ColumnDefinition Width="42" />
+                        <ColumnDefinition Width="2.1*" />
+                        <ColumnDefinition Width="1.2*" />
+                        <ColumnDefinition Width="1.1*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="52" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock
+                        Grid.Column="0"
+                        Text="{x:Bind IndexNumber, Mode=OneWay}"
+                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                        VerticalAlignment="Center"
+                        HorizontalAlignment="Center"
+                        FontSize="12" />
+
+                    <Border
+                        Grid.Column="1"
+                        Width="40"
+                        Height="40"
+                        CornerRadius="6"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                        <Grid>
+                            <FontIcon
+                                Glyph="&#xE8D6;"
+                                FontSize="14"
+                                Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                Visibility="{x:Bind NoCoverVisibility, Mode=OneWay}" />
+                            <Image
+                                Source="{x:Bind CoverImage, Mode=OneWay}"
+                                Stretch="UniformToFill"
+                                Visibility="{x:Bind HasCover, Mode=OneWay}" />
+                        </Grid>
+                    </Border>
+
+                    <TextBlock
+                        Grid.Column="2"
+                        Text="{x:Bind Title}"
+                        Foreground="{x:Bind TitleBrush, Mode=OneWay}"
+                        TextTrimming="CharacterEllipsis"
+                        VerticalAlignment="Center"
+                        FontWeight="SemiBold"
+                        FontSize="13.5" />
+
+                    <TextBlock
+                        Grid.Column="3"
+                        Text="{x:Bind ArtistName}"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        TextTrimming="CharacterEllipsis"
+                        VerticalAlignment="Center"
+                        FontSize="13" />
+
+                    <TextBlock
+                        Grid.Column="4"
+                        Text="{x:Bind AlbumTitle}"
+                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                        TextTrimming="CharacterEllipsis"
+                        VerticalAlignment="Center"
+                        FontSize="12.5" />
+
+                    <Border
+                        Grid.Column="5"
+                        Padding="6,2"
+                        CornerRadius="4"
+                        VerticalAlignment="Center"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                        Visibility="{x:Bind QualityVisibility}"
+                        ToolTipService.ToolTip="{x:Bind QualityFullTooltip}">
+                        <TextBlock
+                            Text="{x:Bind QualityBadge}"
+                            FontSize="10.5"
+                            FontWeight="SemiBold"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Border>
+
+                    <TextBlock
+                        Grid.Column="6"
+                        Text="{x:Bind DurationDisplay}"
+                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                        VerticalAlignment="Center"
+                        HorizontalAlignment="Right"
+                        FontSize="12" />
+
+                    <Button
+                        Grid.Column="7"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="6,6"
+                        Tag="{x:Bind Id}"
+                        Click="OnToggleLikeClick"
+                        ToolTipService.ToolTip="Like">
+                        <FontIcon Glyph="{x:Bind LikeGlyph, Mode=OneWay}" Foreground="{x:Bind LikeBrush, Mode=OneWay}" FontSize="14" />
+                    </Button>
+
+                    <Button
+                        Grid.Column="8"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="6,6"
+                        Tag="{x:Bind Id}"
+                        Click="OnTogglePinClick"
+                        ToolTipService.ToolTip="{x:Bind OfflineTooltip, Mode=OneWay}">
+                        <FontIcon Glyph="{x:Bind OfflineGlyph, Mode=OneWay}" Foreground="{x:Bind OfflineBrush, Mode=OneWay}" FontSize="14" />
+                    </Button>
+
+                    <Button
+                        Grid.Column="9"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="6,6"
+                        Tag="{x:Bind Id}"
+                        Click="OnTrackMoreClick"
+                        ToolTipService.ToolTip="More actions">
+                        <FontIcon Glyph="&#xE712;" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Button>
+                </Grid>
+            </DataTemplate>
+
+            <!-- Compiled Album Card Template -->
+            <DataTemplate x:Key="AlbumCardTemplate" x:DataType="svc:AlbumCardViewModel">
+                <Border
+                    Width="176"
+                    Padding="12"
+                    CornerRadius="8"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <StackPanel Spacing="10">
+                        <Border
+                            Width="152"
+                            Height="152"
+                            CornerRadius="6"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                            <Grid>
+                                <FontIcon
+                                    Glyph="&#xE93C;"
+                                    FontSize="36"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                    Visibility="{x:Bind NoCoverVisibility, Mode=OneWay}" />
+                                <Image
+                                    Source="{x:Bind CoverImage, Mode=OneWay}"
+                                    Stretch="UniformToFill"
+                                    Visibility="{x:Bind HasCover, Mode=OneWay}" />
+                            </Grid>
+                        </Border>
+                        <StackPanel Spacing="2">
+                            <TextBlock
+                                Text="{x:Bind Title}"
+                                FontWeight="SemiBold"
+                                FontSize="13.5"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                Text="{x:Bind Subtitle}"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </DataTemplate>
+
+            <!-- Compiled Artist Card Template -->
+            <DataTemplate x:Key="ArtistCardTemplate" x:DataType="svc:ArtistCardViewModel">
+                <Border
+                    Width="176"
+                    Padding="12"
+                    CornerRadius="8"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <StackPanel Spacing="10" HorizontalAlignment="Center">
+                        <Border
+                            Width="136"
+                            Height="136"
+                            CornerRadius="999"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                            <Grid>
+                                <FontIcon
+                                    Glyph="&#xE77B;"
+                                    FontSize="36"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                    Visibility="{x:Bind NoCoverVisibility, Mode=OneWay}" />
+                                <Image
+                                    Source="{x:Bind CoverImage, Mode=OneWay}"
+                                    Stretch="UniformToFill"
+                                    Visibility="{x:Bind HasCover, Mode=OneWay}" />
+                            </Grid>
+                        </Border>
+                        <StackPanel Spacing="2" HorizontalAlignment="Center" Width="152">
+                            <TextBlock
+                                Text="{x:Bind Name}"
+                                FontWeight="SemiBold"
+                                FontSize="13.5"
+                                HorizontalAlignment="Center"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock
+                                Text="{x:Bind Subtitle}"
+                                FontSize="12"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                HorizontalAlignment="Center"
+                                TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </StackPanel>
+                </Border>
+            </DataTemplate>
+
+            <!-- Compiled Playlist Row Template -->
+            <DataTemplate x:Key="PlaylistRowTemplate" x:DataType="svc:PlaylistRowItem">
+                <Border
+                    Padding="16,12"
+                    Margin="0,0,0,8"
+                    CornerRadius="8"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1">
+                    <Grid ColumnSpacing="14">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="40" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0" Glyph="&#xE90B;" FontSize="20" HorizontalAlignment="Center" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                            <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" FontSize="15" />
+                            <TextBlock Text="{x:Bind TrackCountLabel}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="12.5" />
+                        </StackPanel>
+                        <Button Grid.Column="2" Content="Delete" Tag="{x:Bind Id}" Click="OnDeletePlaylistClick" />
+                    </Grid>
+                </Border>
+            </DataTemplate>
+
+            <!-- Compiled Queue Item Template -->
+            <DataTemplate x:Key="QueueItemTemplate" x:DataType="svc:QueueItemViewModel">
+                <Grid Padding="6,6,4,6" ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
+                        <TextBlock Text="{x:Bind Title}" Foreground="{x:Bind TitleBrush, Mode=OneWay}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{x:Bind ArtistName}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    <TextBlock Grid.Column="1" Text="{x:Bind DurationDisplay}" FontSize="11.5" Foreground="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center" />
+                    <Button
+                        Grid.Column="2"
+                        Style="{StaticResource TransportGhostButtonStyle}"
+                        Width="28"
+                        Height="28"
+                        Tag="{x:Bind QueueIndex, Mode=OneWay}"
+                        Click="OnRemoveQueueItemClick"
+                        ToolTipService.ToolTip="Remove">
+                        <FontIcon Glyph="&#xE711;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </Button>
+                </Grid>
+            </DataTemplate>
+
+            <!-- Minimalist white fullscreen seek slider (Yandex Music style) -->
+            <Style x:Key="FsSeekSliderStyle" TargetType="Slider">
+                <Setter Property="MinHeight" Value="18" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Slider">
+                            <Grid x:Name="HorizontalTemplate" Background="Transparent" VerticalAlignment="Center">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Rectangle
+                                    x:Name="HorizontalTrackRect"
+                                    Grid.ColumnSpan="3"
+                                    Height="3"
+                                    RadiusX="1.5"
+                                    RadiusY="1.5"
+                                    Fill="#40FFFFFF"
+                                    VerticalAlignment="Center" />
+                                <Rectangle
+                                    x:Name="HorizontalDecreaseRect"
+                                    Grid.Column="0"
+                                    Height="3"
+                                    RadiusX="1.5"
+                                    RadiusY="1.5"
+                                    Fill="#FFFFFFFF"
+                                    VerticalAlignment="Center" />
+                                <Thumb
+                                    x:Name="HorizontalThumb"
+                                    Grid.Column="1"
+                                    Width="10"
+                                    Height="10"
+                                    Opacity="0"
+                                    VerticalAlignment="Center">
+                                    <Thumb.Template>
+                                        <ControlTemplate TargetType="Thumb">
+                                            <Ellipse Fill="#FFFFFFFF" Width="10" Height="10" />
+                                        </ControlTemplate>
+                                    </Thumb.Template>
+                                </Thumb>
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HorizontalThumb" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.12" />
+                                                <DoubleAnimation Storyboard.TargetName="HorizontalTrackRect" Storyboard.TargetProperty="Height" To="5" Duration="0:0:0.12" EnableDependentAnimation="True" />
+                                                <DoubleAnimation Storyboard.TargetName="HorizontalDecreaseRect" Storyboard.TargetProperty="Height" To="5" Duration="0:0:0.12" EnableDependentAnimation="True" />
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="HorizontalThumb" Storyboard.TargetProperty="Opacity" To="1" Duration="0:0:0.08" />
+                                                <DoubleAnimation Storyboard.TargetName="HorizontalTrackRect" Storyboard.TargetProperty="Height" To="5" Duration="0:0:0.08" EnableDependentAnimation="True" />
+                                                <DoubleAnimation Storyboard.TargetName="HorizontalDecreaseRect" Storyboard.TargetProperty="Height" To="5" Duration="0:0:0.08" EnableDependentAnimation="True" />
+                                            </Storyboard>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Translucent circular button for fullscreen overlay -->
+            <Style x:Key="FsCircleGhostButtonStyle" TargetType="Button">
+                <Setter Property="Width" Value="36" />
+                <Setter Property="Height" Value="36" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="CornerRadius" Value="18" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Foreground" Value="#D9FFFFFF" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Grid x:Name="RootGrid" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="#28FFFFFF" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="#40FFFFFF" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Opacity" To="0.35" Duration="0" />
+                                            </Storyboard>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter
+                                    x:Name="ContentPresenter"
+                                    Content="{TemplateBinding Content}"
+                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                    Foreground="{TemplateBinding Foreground}"
+                                    Padding="{TemplateBinding Padding}"
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Subtle glass pill button for Romanize / Translate inside fullscreen overlay -->
+            <Style x:Key="FsPillButtonStyle" TargetType="Button">
+                <Setter Property="Padding" Value="12,5" />
+                <Setter Property="CornerRadius" Value="15" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="Background" Value="#22FFFFFF" />
+                <Setter Property="Foreground" Value="#E6FFFFFF" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Grid x:Name="RootGrid" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="#38FFFFFF" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <Storyboard>
+                                                <ObjectAnimationUsingKeyFrames Storyboard.TargetName="RootGrid" Storyboard.TargetProperty="Background">
+                                                    <DiscreteObjectKeyFrame KeyTime="0" Value="#4DFFFFFF" />
+                                                </ObjectAnimationUsingKeyFrames>
+                                            </Storyboard>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="ContentPresenter" Storyboard.TargetProperty="Opacity" To="0.4" Duration="0" />
+                                            </Storyboard>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter
+                                    x:Name="ContentPresenter"
+                                    Content="{TemplateBinding Content}"
+                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                    Foreground="{TemplateBinding Foreground}"
+                                    Padding="{TemplateBinding Padding}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <!-- Compiled Lyric Line Template (centered bold typography, Yandex Music style) -->
+            <DataTemplate x:Key="LyricLineTemplate" x:DataType="svc:LyricLineViewModel">
+                <StackPanel
+                    Spacing="4"
+                    Padding="24,13"
+                    HorizontalAlignment="Stretch"
+                    Opacity="{x:Bind LineOpacity, Mode=OneWay}">
+                    <TextBlock
+                        Text="{x:Bind Text}"
+                        FontSize="30"
+                        FontWeight="Bold"
+                        LineHeight="38"
+                        Foreground="{x:Bind LineBrush}"
+                        TextAlignment="Center"
+                        HorizontalAlignment="Center"
+                        TextWrapping="Wrap" />
+                    <TextBlock
+                        Text="{x:Bind RomanizedText, Mode=OneWay}"
+                        FontSize="15"
+                        Foreground="{x:Bind RomanizationBrush}"
+                        TextAlignment="Center"
+                        HorizontalAlignment="Center"
+                        TextWrapping="Wrap"
+                        Visibility="{x:Bind RomanizationVisibility, Mode=OneWay}" />
+                    <TextBlock
+                        Text="{x:Bind TranslatedText, Mode=OneWay}"
+                        FontSize="16"
+                        Foreground="{x:Bind TranslationBrush}"
+                        TextAlignment="Center"
+                        HorizontalAlignment="Center"
+                        TextWrapping="Wrap"
+                        Visibility="{x:Bind TranslationVisibility, Mode=OneWay}" />
+                </StackPanel>
+            </DataTemplate>
+        </Grid.Resources>
+
         <Grid.RowDefinitions>
-            <RowDefinition Height="36" />
+            <RowDefinition Height="44" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
         <!-- Custom Title Bar -->
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,0,0">
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="16,0,148,0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
             <TextBlock
+                Grid.Column="0"
                 Text="MWL Music"
                 VerticalAlignment="Center"
                 Style="{StaticResource CaptionTextBlockStyle}"
                 Opacity="0.85" />
+
+            <Grid x:Name="TitleBarDragArea" Grid.Column="1" Margin="24,0" VerticalAlignment="Center">
+                <AutoSuggestBox
+                    x:Name="GlobalSearchBox"
+                    Width="320"
+                    HorizontalAlignment="Left"
+                    PlaceholderText="Search tracks, albums, artists..."
+                    QueryIcon="Find"
+                    TextChanged="OnSearchTextChanged"
+                    QuerySubmitted="OnSearchSubmitted" />
+            </Grid>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <Border
+                    x:Name="OfflinePill"
+                    Visibility="Collapsed"
+                    Padding="8,2"
+                    CornerRadius="10"
+                    Background="{ThemeResource SystemFillColorCautionBackgroundBrush}">
+                    <TextBlock Text="Offline" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                </Border>
+                <TextBlock
+                    x:Name="HeaderUserText"
+                    Text=""
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    Style="{StaticResource CaptionTextBlockStyle}"
+                    VerticalAlignment="Center" />
+            </StackPanel>
         </Grid>
 
-        <!-- Auth View (Login / Invite Registration) -->
+        <!-- Auth Overlay -->
         <Grid x:Name="AuthOverlay" Grid.Row="1" Grid.RowSpan="2" Visibility="Visible">
             <Border
                 Width="400"
@@ -38,7 +673,7 @@
                 BorderThickness="1">
                 <StackPanel Spacing="12">
                     <TextBlock Text="Sign in to MWL" Style="{StaticResource TitleTextBlockStyle}" />
-                    <TextBlock Text="Private invite-only music server" Opacity="0.7" FontSize="13" />
+                    <TextBlock Text="Private invite-only music server" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
 
                     <TextBox x:Name="ServerUrlBox" Header="Server URL" PlaceholderText="https://music.example.com" Text="http://127.0.0.1:3001" />
                     <TextBox x:Name="UsernameBox" Header="Username" PlaceholderText="username" />
@@ -63,7 +698,7 @@
             </Border>
         </Grid>
 
-        <!-- Main Authenticated Shell -->
+        <!-- Main Native NavigationView Shell -->
         <NavigationView
             x:Name="NavView"
             Grid.Row="1"
@@ -75,140 +710,905 @@
             SelectionChanged="OnNavSelectionChanged">
 
             <NavigationView.MenuItems>
-                <NavigationViewItem Content="Tracks" Tag="tracks">
+                <NavigationViewItem x:Name="NavHomeItem" Content="Home" Tag="home">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="Home" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavSearchItem" Content="Search" Tag="search">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="Find" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavLibraryItem" Content="Library" Tag="library">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="Audio" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Liked" Tag="likes">
+                <NavigationViewItemSeparator />
+                <NavigationViewItem x:Name="NavLikedItem" Content="Liked" Tag="liked">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="Favorite" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Playlists" Tag="playlists">
+                <NavigationViewItem x:Name="NavPlaylistsItem" Content="Playlists" Tag="playlists">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="List" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Stats" Tag="stats">
+                <NavigationViewItem x:Name="NavAlbumsItem" Content="Albums" Tag="albums">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="Pictures" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavArtistsItem" Content="Artists" Tag="artists">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="People" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavDownloadsItem" Content="Downloads" Tag="downloads">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="Download" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
+                <NavigationViewItem x:Name="NavStatsItem" Content="Listening Stats" Tag="stats">
                     <NavigationViewItem.Icon>
                         <SymbolIcon Symbol="ViewAll" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem x:Name="NavAdminItem" Content="Admin" Tag="admin" Visibility="Collapsed">
+                    <NavigationViewItem.Icon>
+                        <SymbolIcon Symbol="Admin" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
             </NavigationView.MenuItems>
 
-            <Grid Padding="24,12,24,16" RowSpacing="12">
+            <Grid Padding="24,12,24,0" RowSpacing="10">
                 <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <Grid Grid.Row="0" ColumnSpacing="12">
+                <InfoBar x:Name="StatusBanner" Grid.Row="0" IsOpen="False" IsClosable="True" />
+
+                <!-- HOME VIEW (Virtualized: Header inside ListView) -->
+                <ListView
+                    x:Name="HomeTracksList"
+                    Grid.Row="1"
+                    Visibility="Visible"
+                    ItemTemplate="{StaticResource TrackRowTemplate}"
+                    SelectionMode="None"
+                    IsItemClickEnabled="True"
+                    ItemClick="OnTrackItemClick"
+                    Padding="0,0,0,16">
+                    <ListView.Header>
+                        <StackPanel Spacing="22" Padding="0,0,0,12">
+                            <StackPanel Spacing="10">
+                                <TextBlock x:Name="HomeQuickAccessTitle" Text="Quick access" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <Button Grid.Column="0" Tag="liked" Click="OnQuickNavClick" Padding="14" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <FontIcon Glyph="&#xEB52;" FontSize="18" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                            <TextBlock x:Name="HomeQuickLikedText" Text="Liked" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button Grid.Column="1" Tag="playlists" Click="OnQuickNavClick" Padding="14" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <FontIcon Glyph="&#xE90B;" FontSize="18" />
+                                            <TextBlock x:Name="HomeQuickPlaylistsText" Text="Playlists" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Button>
+
+                                    <Button Grid.Column="2" Tag="downloads" Click="OnQuickNavClick" Padding="14" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <FontIcon Glyph="&#xE896;" FontSize="18" />
+                                            <TextBlock x:Name="HomeQuickDownloadsText" Text="Downloads" VerticalAlignment="Center" FontWeight="SemiBold" />
+                                        </StackPanel>
+                                    </Button>
+                                </Grid>
+                            </StackPanel>
+
+                            <StackPanel Spacing="10">
+                                <Grid>
+                                    <TextBlock x:Name="HomeAlbumsTitle" Text="Albums" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+                                    <Button x:Name="HomeSeeAllAlbumsBtn" Content="See all" HorizontalAlignment="Right" Tag="albums" Click="OnQuickNavClick" />
+                                </Grid>
+                                <GridView
+                                    x:Name="HomeAlbumsGrid"
+                                    ItemTemplate="{StaticResource AlbumCardTemplate}"
+                                    SelectionMode="None"
+                                    IsItemClickEnabled="True"
+                                    ItemClick="OnAlbumItemClick"
+                                    ScrollViewer.HorizontalScrollMode="Auto"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollMode="Disabled"
+                                    Height="236">
+                                    <GridView.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <ItemsStackPanel Orientation="Horizontal" />
+                                        </ItemsPanelTemplate>
+                                    </GridView.ItemsPanel>
+                                </GridView>
+                            </StackPanel>
+
+                            <TextBlock x:Name="HomeTracksTitle" Text="Library tracks" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        </StackPanel>
+                    </ListView.Header>
+                </ListView>
+
+                <!-- TRACKS / LIKED / DOWNLOADS VIEW -->
+                <Grid x:Name="TracksView" Grid.Row="1" Visibility="Collapsed" RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Spacing="8">
+                        <StackPanel x:Name="LikedHero" Orientation="Horizontal" Spacing="18" Visibility="Collapsed" Margin="0,0,0,4">
+                            <Border
+                                Width="88"
+                                Height="88"
+                                CornerRadius="8"
+                                Background="{ThemeResource AccentFillColorDefaultBrush}">
+                                <FontIcon Glyph="&#xEB52;" Foreground="White" FontSize="36" />
+                            </Border>
+                            <StackPanel VerticalAlignment="Bottom" Spacing="2">
+                                <TextBlock Text="COLLECTION" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                <TextBlock x:Name="LikedHeroTitle" Text="Liked" Style="{StaticResource TitleLargeTextBlockStyle}" />
+                                <TextBlock x:Name="LikedHeroSubtitle" Text="Your favorite tracks" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                            </StackPanel>
+                        </StackPanel>
+
+                        <Grid x:Name="StandardTracksHeader">
+                            <StackPanel Spacing="2">
+                                <TextBlock x:Name="TracksPageTitle" Text="Library" Style="{StaticResource TitleTextBlockStyle}" />
+                                <TextBlock x:Name="TracksPageSubtitle" Text="All your music in one place" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                <Button x:Name="DownloadsPlayAllBtn" Content="Play All" Style="{StaticResource AccentButtonStyle}" Visibility="Collapsed" Click="OnDownloadsPlayAllClick" />
+                                <Button x:Name="DownloadsUnpinAllBtn" Content="Unpin All" Visibility="Collapsed" Click="OnDownloadsUnpinAllClick" />
+                                <ComboBox x:Name="TrackSortBox" Width="176" SelectionChanged="OnTrackSortChanged" />
+                            </StackPanel>
+                        </Grid>
+                    </StackPanel>
+
+                    <Grid Grid.Row="1">
+                        <ListView
+                            x:Name="TracksListView"
+                            ItemTemplate="{StaticResource TrackRowTemplate}"
+                            SelectionMode="None"
+                            IsItemClickEnabled="True"
+                            ItemClick="OnTrackItemClick"
+                            Padding="0,0,0,16">
+                            <ListView.Footer>
+                                <Button
+                                    x:Name="TracksLoadMoreBtn"
+                                    Content="Load more"
+                                    HorizontalAlignment="Center"
+                                    Margin="0,12,0,8"
+                                    Visibility="Collapsed"
+                                    Click="OnLoadMoreTracksClick" />
+                            </ListView.Footer>
+                        </ListView>
+
+                        <StackPanel x:Name="TracksEmptyState" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                            <FontIcon Glyph="&#xE8D6;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            <TextBlock x:Name="TracksEmptyText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="14" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <!-- SEARCH VIEW (Virtualized: Header inside ListView) -->
+                <ListView
+                    x:Name="SearchTracksList"
+                    Grid.Row="1"
+                    Visibility="Collapsed"
+                    ItemTemplate="{StaticResource TrackRowTemplate}"
+                    SelectionMode="None"
+                    IsItemClickEnabled="True"
+                    ItemClick="OnTrackItemClick"
+                    Padding="0,0,0,16">
+                    <ListView.Header>
+                        <StackPanel Spacing="18" Padding="0,0,0,12">
+                            <StackPanel Spacing="2">
+                                <TextBlock x:Name="SearchPageTitle" Text="Search" Style="{StaticResource TitleTextBlockStyle}" />
+                                <TextBlock x:Name="SearchSubtitle" Text="Find tracks, albums, and artists" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                            </StackPanel>
+
+                            <StackPanel x:Name="SearchArtistsSection" Spacing="10" Visibility="Collapsed">
+                                <TextBlock Text="Artists" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <GridView
+                                    x:Name="SearchArtistsGrid"
+                                    ItemTemplate="{StaticResource ArtistCardTemplate}"
+                                    SelectionMode="None"
+                                    IsItemClickEnabled="True"
+                                    ItemClick="OnArtistItemClick"
+                                    ScrollViewer.HorizontalScrollMode="Auto"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollMode="Disabled"
+                                    Height="226">
+                                    <GridView.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <ItemsStackPanel Orientation="Horizontal" />
+                                        </ItemsPanelTemplate>
+                                    </GridView.ItemsPanel>
+                                </GridView>
+                            </StackPanel>
+
+                            <StackPanel x:Name="SearchAlbumsSection" Spacing="10" Visibility="Collapsed">
+                                <TextBlock Text="Albums" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <GridView
+                                    x:Name="SearchAlbumsGrid"
+                                    ItemTemplate="{StaticResource AlbumCardTemplate}"
+                                    SelectionMode="None"
+                                    IsItemClickEnabled="True"
+                                    ItemClick="OnAlbumItemClick"
+                                    ScrollViewer.HorizontalScrollMode="Auto"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollMode="Disabled"
+                                    Height="236">
+                                    <GridView.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <ItemsStackPanel Orientation="Horizontal" />
+                                        </ItemsPanelTemplate>
+                                    </GridView.ItemsPanel>
+                                </GridView>
+                            </StackPanel>
+
+                            <TextBlock x:Name="SearchTracksHeader" Text="Tracks" Style="{StaticResource SubtitleTextBlockStyle}" Visibility="Collapsed" />
+                            <TextBlock x:Name="SearchEmptyText" Text="Type something in the search bar above." Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="14" />
+                        </StackPanel>
+                    </ListView.Header>
+                </ListView>
+
+                <!-- ALBUMS GRID VIEW -->
+                <Grid x:Name="AlbumsView" Grid.Row="1" Visibility="Collapsed" RowSpacing="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid>
+                        <StackPanel Spacing="2">
+                            <TextBlock x:Name="AlbumsPageTitle" Text="Albums" Style="{StaticResource TitleTextBlockStyle}" />
+                            <TextBlock x:Name="AlbumsPageSubtitle" Text="Browse your collection" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                        </StackPanel>
+                        <ComboBox x:Name="AlbumSortBox" Width="176" HorizontalAlignment="Right" VerticalAlignment="Center" SelectionChanged="OnAlbumSortChanged" />
+                    </Grid>
+                    <Grid Grid.Row="1">
+                        <GridView
+                            x:Name="AlbumsGridView"
+                            ItemTemplate="{StaticResource AlbumCardTemplate}"
+                            SelectionMode="None"
+                            IsItemClickEnabled="True"
+                            ItemClick="OnAlbumItemClick"
+                            Padding="0,0,0,16">
+                            <GridView.Footer>
+                                <Button
+                                    x:Name="AlbumsLoadMoreBtn"
+                                    Content="Load more"
+                                    HorizontalAlignment="Center"
+                                    Margin="0,12,0,8"
+                                    Visibility="Collapsed"
+                                    Click="OnLoadMoreAlbumsClick" />
+                            </GridView.Footer>
+                        </GridView>
+                        <StackPanel x:Name="AlbumsEmptyState" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                            <FontIcon Glyph="&#xE93C;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            <TextBlock x:Name="AlbumsEmptyText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="14" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <!-- ALBUM DETAIL VIEW (Virtualized: Header inside ListView) -->
+                <ListView
+                    x:Name="AlbumDetailTracksList"
+                    Grid.Row="1"
+                    Visibility="Collapsed"
+                    ItemTemplate="{StaticResource TrackRowTemplate}"
+                    SelectionMode="None"
+                    IsItemClickEnabled="True"
+                    ItemClick="OnTrackItemClick"
+                    Padding="0,0,0,20">
+                    <ListView.Header>
+                        <StackPanel Spacing="18" Padding="0,0,0,16">
+                            <Button x:Name="BackToAlbumsBtn" Content="← Back to Albums" Click="OnBackToAlbumsClick" HorizontalAlignment="Left" />
+                            <StackPanel Orientation="Horizontal" Spacing="24">
+                                <Border
+                                    Width="192"
+                                    Height="192"
+                                    CornerRadius="8"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                                    <Grid>
+                                        <FontIcon x:Name="AlbumDetailPlaceholderIcon" Glyph="&#xE93C;" FontSize="56" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                        <Image x:Name="AlbumDetailCover" Stretch="UniformToFill" />
+                                    </Grid>
+                                </Border>
+
+                                <StackPanel VerticalAlignment="Bottom" Spacing="8">
+                                    <TextBlock x:Name="AlbumDetailType" Text="ALBUM" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    <TextBlock x:Name="AlbumDetailTitle" Style="{StaticResource TitleLargeTextBlockStyle}" TextWrapping="Wrap" MaxWidth="560" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <HyperlinkButton x:Name="AlbumDetailArtistLink" Click="OnAlbumArtistLinkClick" Padding="0" FontWeight="SemiBold" />
+                                        <TextBlock x:Name="AlbumDetailMeta" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" FontSize="13" />
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,6,0,0">
+                                        <Button x:Name="PlayAlbumBtn" Style="{StaticResource AccentButtonStyle}" Content="Play Album" Click="OnPlayAlbumClick" />
+                                        <Button x:Name="DownloadAlbumBtn" Content="Save Offline" Click="OnDownloadAlbumClick" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </StackPanel>
+                        </StackPanel>
+                    </ListView.Header>
+                </ListView>
+
+                <!-- ARTISTS GRID VIEW -->
+                <Grid x:Name="ArtistsView" Grid.Row="1" Visibility="Collapsed" RowSpacing="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <StackPanel Spacing="2">
+                        <TextBlock x:Name="ArtistsPageTitle" Text="Artists" Style="{StaticResource TitleTextBlockStyle}" />
+                        <TextBlock x:Name="ArtistsPageSubtitle" Text="Browse your collection by artist" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                    </StackPanel>
+                    <Grid Grid.Row="1">
+                        <GridView
+                            x:Name="ArtistsGridView"
+                            ItemTemplate="{StaticResource ArtistCardTemplate}"
+                            SelectionMode="None"
+                            IsItemClickEnabled="True"
+                            ItemClick="OnArtistItemClick"
+                            Padding="0,0,0,16">
+                            <GridView.Footer>
+                                <Button
+                                    x:Name="ArtistsLoadMoreBtn"
+                                    Content="Load more"
+                                    HorizontalAlignment="Center"
+                                    Margin="0,12,0,8"
+                                    Visibility="Collapsed"
+                                    Click="OnLoadMoreArtistsClick" />
+                            </GridView.Footer>
+                        </GridView>
+                        <StackPanel x:Name="ArtistsEmptyState" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                            <FontIcon Glyph="&#xE77B;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            <TextBlock x:Name="ArtistsEmptyText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="14" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <!-- ARTIST DETAIL VIEW (Virtualized: Hero/Albums in Header, Bio in Footer) -->
+                <ListView
+                    x:Name="ArtistDetailTracksList"
+                    Grid.Row="1"
+                    Visibility="Collapsed"
+                    ItemTemplate="{StaticResource TrackRowTemplate}"
+                    SelectionMode="None"
+                    IsItemClickEnabled="True"
+                    ItemClick="OnTrackItemClick"
+                    Padding="0,0,0,24">
+                    <ListView.Header>
+                        <StackPanel Spacing="18" Padding="0,0,0,12">
+                            <Border
+                                CornerRadius="8"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                BorderThickness="1"
+                                MinHeight="190">
+                                <Grid>
+                                    <Image x:Name="ArtistBannerImage" Stretch="UniformToFill" Opacity="0.35" />
+                                    <StackPanel Padding="24" Spacing="10" VerticalAlignment="Bottom">
+                                        <Button x:Name="BackToArtistsBtn" Content="← Back to Artists" Click="OnBackToArtistsClick" HorizontalAlignment="Left" />
+                                        <TextBlock x:Name="ArtistDetailMeta" Text="ARTIST" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock x:Name="ArtistDetailTitle" Style="{StaticResource TitleLargeTextBlockStyle}" TextWrapping="Wrap" />
+                                        <StackPanel Orientation="Horizontal" Spacing="12" Margin="0,4,0,0">
+                                            <Button x:Name="PlayArtistBtn" Style="{StaticResource AccentButtonStyle}" Content="Play Artist" Click="OnPlayArtistClick" />
+                                            <TextBlock x:Name="ArtistDetailCount" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13.5" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <StackPanel x:Name="ArtistAlbumsSection" Spacing="10">
+                                <TextBlock Text="Albums" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <GridView
+                                    x:Name="ArtistDetailAlbumsGrid"
+                                    ItemTemplate="{StaticResource AlbumCardTemplate}"
+                                    SelectionMode="None"
+                                    IsItemClickEnabled="True"
+                                    ItemClick="OnAlbumItemClick"
+                                    ScrollViewer.HorizontalScrollMode="Auto"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                    ScrollViewer.VerticalScrollMode="Disabled"
+                                    Height="236">
+                                    <GridView.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <ItemsStackPanel Orientation="Horizontal" />
+                                        </ItemsPanelTemplate>
+                                    </GridView.ItemsPanel>
+                                </GridView>
+                            </StackPanel>
+
+                            <TextBlock Text="Tracks" Style="{StaticResource SubtitleTextBlockStyle}" />
+                        </StackPanel>
+                    </ListView.Header>
+                    <ListView.Footer>
+                        <Border
+                            x:Name="ArtistBioCard"
+                            Visibility="Collapsed"
+                            Margin="0,18,0,0"
+                            Padding="20"
+                            CornerRadius="8"
+                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                            BorderThickness="1"
+                            MaxWidth="820"
+                            HorizontalAlignment="Left">
+                            <StackPanel Spacing="10">
+                                <TextBlock Text="About" Style="{StaticResource SubtitleTextBlockStyle}" />
+                                <TextBlock x:Name="ArtistBioText" TextWrapping="Wrap" LineHeight="22" FontSize="13.5" />
+                                <Button x:Name="ArtistBioTranslateBtn" Content="Translate" Click="OnTranslateArtistBioClick" />
+                            </StackPanel>
+                        </Border>
+                    </ListView.Footer>
+                </ListView>
+
+                <!-- PLAYLISTS VIEW -->
+                <Grid x:Name="PlaylistsView" Grid.Row="1" Visibility="Collapsed" RowSpacing="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid>
+                        <StackPanel Spacing="2">
+                            <TextBlock x:Name="PlaylistsPageTitle" Text="Playlists" Style="{StaticResource TitleTextBlockStyle}" />
+                            <TextBlock x:Name="PlaylistsPageSubtitle" Text="Your curated collections" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                        </StackPanel>
+                        <Button x:Name="NewPlaylistBtn" Content="+ New Playlist" HorizontalAlignment="Right" VerticalAlignment="Center" Style="{StaticResource AccentButtonStyle}" Click="OnCreatePlaylistClick" />
+                    </Grid>
+                    <Grid Grid.Row="1">
+                        <ListView
+                            x:Name="PlaylistsListView"
+                            ItemTemplate="{StaticResource PlaylistRowTemplate}"
+                            SelectionMode="None"
+                            IsItemClickEnabled="True"
+                            ItemClick="OnPlaylistItemClick" />
+                        <StackPanel x:Name="PlaylistsEmptyState" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
+                            <FontIcon Glyph="&#xE90B;" FontSize="36" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            <TextBlock x:Name="PlaylistsEmptyText" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="14" />
+                        </StackPanel>
+                    </Grid>
+                </Grid>
+
+                <!-- PLAYLIST DETAIL VIEW (Virtualized + Drag-and-Drop reorder) -->
+                <Grid x:Name="PlaylistDetailView" Grid.Row="1" Visibility="Collapsed">
+                    <ListView
+                        x:Name="PlaylistDetailTracksList"
+                        ItemTemplate="{StaticResource TrackRowTemplate}"
+                        SelectionMode="None"
+                        IsItemClickEnabled="True"
+                        CanReorderItems="True"
+                        AllowDrop="True"
+                        ItemClick="OnTrackItemClick"
+                        Padding="0,0,0,20">
+                        <ListView.Header>
+                            <StackPanel Spacing="14" Padding="0,0,0,12">
+                                <Button x:Name="BackToPlaylistsBtn" Content="← Back to Playlists" Click="OnBackToPlaylistsClick" HorizontalAlignment="Left" />
+                                <StackPanel Spacing="6">
+                                    <TextBlock Text="PLAYLIST" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                    <TextBlock x:Name="PlaylistDetailTitle" Style="{StaticResource TitleLargeTextBlockStyle}" />
+                                    <TextBlock x:Name="PlaylistDetailDescription" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed" />
+                                    <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,4,0,0">
+                                        <Button x:Name="PlayPlaylistBtn" Style="{StaticResource AccentButtonStyle}" Content="Play Playlist" Click="OnPlayPlaylistClick" />
+                                        <Button x:Name="DownloadPlaylistBtn" Content="Save Offline" Click="OnDownloadPlaylistClick" />
+                                        <Button x:Name="EditPlaylistBtn" Content="Edit" Click="OnEditPlaylistClick" />
+                                        <Button x:Name="DeletePlaylistDetailBtn" Content="Delete" Click="OnDeleteOpenedPlaylistClick" />
+                                        <TextBlock x:Name="PlaylistDetailMeta" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" FontSize="13" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </StackPanel>
+                        </ListView.Header>
+                    </ListView>
+                    <TextBlock
+                        x:Name="PlaylistDetailEmptyText"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        FontSize="14" />
+                </Grid>
+
+                <!-- STATS VIEW -->
+                <ScrollViewer x:Name="StatsView" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="StatsContent" Spacing="14" Padding="0,0,0,24" MaxWidth="760" HorizontalAlignment="Left" />
+                </ScrollViewer>
+
+                <!-- ADMIN VIEW -->
+                <ScrollViewer x:Name="AdminView" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="AdminContent" Spacing="14" Padding="0,0,0,24" MaxWidth="820" HorizontalAlignment="Left" />
+                </ScrollViewer>
+
+                <!-- SETTINGS VIEW -->
+                <ScrollViewer x:Name="SettingsView" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="SettingsContent" Spacing="14" Padding="0,0,0,24" MaxWidth="680" HorizontalAlignment="Left" />
+                </ScrollViewer>
+            </Grid>
+        </NavigationView>
+
+        <!-- Slide-out Up Next Queue Drawer (opaque Fluent surface to prevent bleed-through) -->
+        <Border
+            x:Name="QueueDrawer"
+            Grid.Row="1"
+            Canvas.ZIndex="10"
+            Width="360"
+            HorizontalAlignment="Right"
+            Visibility="Collapsed"
+            Background="{ThemeResource SolidBackgroundFillColorTertiaryBrush}"
+            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+            BorderThickness="1,0,0,0">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                </Grid.RowDefinitions>
+                <Grid Grid.Row="0" Padding="16,14,12,10" ColumnSpacing="8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBlock x:Name="PageTitleText" Text="Tracks" Style="{StaticResource TitleTextBlockStyle}" />
-                    <AutoSuggestBox
-                        x:Name="SearchBox"
-                        Grid.Column="1"
-                        Width="260"
-                        PlaceholderText="Search tracks, albums, artists..."
-                        QueryIcon="Find"
-                        QuerySubmitted="OnSearchSubmitted" />
-                    <Button Grid.Column="2" Content="Refresh" Click="OnRefreshClick" />
+                    <TextBlock Grid.Column="0" x:Name="QueueDrawerTitle" Text="Up Next" Style="{StaticResource SubtitleTextBlockStyle}" VerticalAlignment="Center" />
+                    <Button Grid.Column="1" x:Name="ClearQueueBtn" Content="Clear" Click="OnClearQueueClick" VerticalAlignment="Center" />
+                    <Button Grid.Column="2" Style="{StaticResource TransportGhostButtonStyle}" Width="32" Height="32" Click="OnCloseQueueClick" ToolTipService.ToolTip="Close (Esc)">
+                        <FontIcon Glyph="&#xE711;" FontSize="12" />
+                    </Button>
                 </Grid>
-
-                <InfoBar x:Name="StatusBanner" Grid.Row="1" IsOpen="False" IsClosable="True" />
-
-                <!-- Track List (Virtualized) -->
-                <ListView
-                    x:Name="TracksListView"
-                    Grid.Row="2"
-                    SelectionMode="Single"
-                    IsItemClickEnabled="True"
-                    ItemClick="OnTrackItemClick">
-                    <ListView.ItemTemplate>
-                        <DataTemplate>
-                            <Grid Padding="4,8" ColumnSpacing="12">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="2*" />
-                                    <ColumnDefinition Width="1.4*" />
-                                    <ColumnDefinition Width="1.4*" />
-                                    <ColumnDefinition Width="70" />
-                                    <ColumnDefinition Width="Auto" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="{Binding Title}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" FontWeight="SemiBold" />
-                                <TextBlock Grid.Column="1" Text="{Binding ArtistName}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Opacity="0.78" />
-                                <TextBlock Grid.Column="2" Text="{Binding AlbumTitle}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Opacity="0.65" />
-                                <TextBlock Grid.Column="3" Text="{Binding DurationDisplay}" VerticalAlignment="Center" HorizontalAlignment="Right" Opacity="0.65" />
-                                <Button Grid.Column="4" Content="{Binding LikeLabel}" Tag="{Binding Id}" Click="OnToggleLikeClick" Padding="8,4" />
-                                <Button Grid.Column="5" Content="{Binding OfflineLabel}" Tag="{Binding Id}" Click="OnTogglePinClick" Padding="8,4" />
-                            </Grid>
-                        </DataTemplate>
-                    </ListView.ItemTemplate>
-                </ListView>
-
-                <!-- Summary Panel (Playlists / Stats / Settings) -->
-                <ScrollViewer x:Name="SecondaryPanel" Grid.Row="2" Visibility="Collapsed">
-                    <StackPanel x:Name="SecondaryContent" Spacing="12" MaxWidth="640" HorizontalAlignment="Left" />
-                </ScrollViewer>
+                <Grid Grid.Row="1">
+                    <ListView
+                        x:Name="QueueListView"
+                        ItemTemplate="{StaticResource QueueItemTemplate}"
+                        SelectionMode="None"
+                        IsItemClickEnabled="True"
+                        CanReorderItems="True"
+                        AllowDrop="True"
+                        Padding="8,0,10,12"
+                        ItemClick="OnQueueItemClick" />
+                    <TextBlock
+                        x:Name="QueueEmptyText"
+                        Visibility="Collapsed"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </Grid>
             </Grid>
-        </NavigationView>
+        </Border>
 
-        <!-- Transport Bar -->
+        <!-- Bottom Transport Bar -->
         <Border
             x:Name="PlayerBar"
             Grid.Row="2"
             Visibility="Collapsed"
-            Padding="20,12"
+            Padding="20,10"
             Background="{ThemeResource LayerFillColorAltBrush}"
             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
             BorderThickness="0,1,0,0">
-            <Grid ColumnSpacing="16">
+            <Grid ColumnSpacing="14">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="240" />
+                    <ColumnDefinition Width="290" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="180" />
+                    <ColumnDefinition Width="250" />
                 </Grid.ColumnDefinitions>
 
-                <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
-                    <TextBlock x:Name="NowPlayingTitle" Text="Nothing playing" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
-                    <TextBlock x:Name="NowPlayingArtist" Text="Select a track" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" />
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="12" VerticalAlignment="Center">
+                    <Button
+                        Padding="0"
+                        Width="48"
+                        Height="48"
+                        CornerRadius="6"
+                        BorderThickness="0"
+                        Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                        Click="OnOpenFullscreenClick"
+                        ToolTipService.ToolTip="Open fullscreen player (F11)">
+                        <Grid>
+                            <FontIcon x:Name="BarNoCoverIcon" Glyph="&#xE8D6;" FontSize="18" Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            <Image x:Name="BarCoverImage" Stretch="UniformToFill" />
+                        </Grid>
+                    </Button>
+
+                    <StackPanel VerticalAlignment="Center" Spacing="2" MaxWidth="175">
+                        <TextBlock x:Name="NowPlayingTitle" Text="Nothing playing" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="NowPlayingArtist" Text="Select a track" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                        <Border
+                            x:Name="BarQualityBadge"
+                            Visibility="Collapsed"
+                            HorizontalAlignment="Left"
+                            Padding="5,1"
+                            CornerRadius="3"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                            <TextBlock x:Name="BarQualityText" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Border>
+                    </StackPanel>
+
+                    <Button
+                        x:Name="BarLikeButton"
+                        Style="{StaticResource TransportGhostButtonStyle}"
+                        Width="34"
+                        Height="34"
+                        Click="OnToggleCurrentLikeClick"
+                        ToolTipService.ToolTip="Like">
+                        <FontIcon x:Name="BarLikeIcon" Glyph="&#xEB51;" FontSize="14" />
+                    </Button>
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="4" MaxWidth="560">
                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
-                        <Button Content="⏮" Click="OnPrevClick" Width="38" />
-                        <Button x:Name="PlayPauseButton" Content="▶" Click="OnPlayPauseClick" Style="{StaticResource AccentButtonStyle}" Width="44" />
-                        <Button Content="⏭" Click="OnNextClick" Width="38" />
-                        <Button Content="Lyrics" Click="OnShowLyricsClick" Margin="8,0,0,0" />
+                        <Button x:Name="BarShuffleBtn" Style="{StaticResource TransportGhostButtonStyle}" Width="34" Height="34" Click="OnToggleShuffleClick" ToolTipService.ToolTip="Shuffle">
+                            <FontIcon x:Name="BarShuffleIcon" Glyph="&#xE8B1;" FontSize="14" />
+                        </Button>
+                        <Button Style="{StaticResource TransportGhostButtonStyle}" Width="36" Height="36" Click="OnPrevClick" ToolTipService.ToolTip="Previous (Ctrl+←)">
+                            <FontIcon Glyph="&#xE892;" FontSize="15" />
+                        </Button>
+                        <Button x:Name="PlayPauseButton" Style="{StaticResource TransportPlayButtonStyle}" Click="OnPlayPauseClick" ToolTipService.ToolTip="Play / Pause (Space)">
+                            <FontIcon x:Name="PlayPauseIcon" Glyph="&#xE768;" FontSize="16" />
+                        </Button>
+                        <Button Style="{StaticResource TransportGhostButtonStyle}" Width="36" Height="36" Click="OnNextClick" ToolTipService.ToolTip="Next (Ctrl+→)">
+                            <FontIcon Glyph="&#xE893;" FontSize="15" />
+                        </Button>
+                        <Button x:Name="BarRepeatBtn" Style="{StaticResource TransportGhostButtonStyle}" Width="34" Height="34" Click="OnCycleRepeatClick" ToolTipService.ToolTip="Repeat">
+                            <FontIcon x:Name="BarRepeatIcon" Glyph="&#xE8EE;" FontSize="14" />
+                        </Button>
                     </StackPanel>
+
                     <Grid ColumnSpacing="8">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="44" />
+                            <ColumnDefinition Width="42" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="44" />
+                            <ColumnDefinition Width="42" />
                         </Grid.ColumnDefinitions>
-                        <TextBlock x:Name="CurrentTimeText" Text="0:00" FontSize="11" Opacity="0.7" VerticalAlignment="Center" HorizontalAlignment="Right" />
-                        <Slider
-                            x:Name="SeekSlider"
-                            Grid.Column="1"
-                            Minimum="0"
-                            Maximum="100"
-                            PointerCaptureLost="OnSeekSliderReleased" />
-                        <TextBlock x:Name="TotalTimeText" Grid.Column="2" Text="0:00" FontSize="11" Opacity="0.7" VerticalAlignment="Center" />
+                        <TextBlock x:Name="CurrentTimeText" Text="0:00" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" HorizontalAlignment="Right" />
+                        <Slider x:Name="SeekSlider" Grid.Column="1" Minimum="0" Maximum="100" PointerCaptureLost="OnSeekSliderReleased" />
+                        <TextBlock x:Name="TotalTimeText" Grid.Column="2" Text="0:00" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
                     </Grid>
                 </StackPanel>
 
-                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Right">
-                    <TextBlock Text="Vol" FontSize="12" Opacity="0.75" VerticalAlignment="Center" />
-                    <Slider x:Name="VolumeSlider" Width="110" Minimum="0" Maximum="100" Value="50" ValueChanged="OnVolumeChanged" />
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" HorizontalAlignment="Right">
+                    <Button x:Name="QueueToggleBtn" Style="{StaticResource TransportGhostButtonStyle}" Width="34" Height="34" Click="OnToggleQueueClick" ToolTipService.ToolTip="Up Next">
+                        <FontIcon Glyph="&#xE90B;" FontSize="14" />
+                    </Button>
+                    <Button Style="{StaticResource TransportGhostButtonStyle}" Width="34" Height="34" Click="OnToggleMuteClick" ToolTipService.ToolTip="Mute (M)">
+                        <FontIcon x:Name="VolumeIcon" Glyph="&#xE767;" FontSize="14" />
+                    </Button>
+                    <Slider x:Name="VolumeSlider" Width="105" Minimum="0" Maximum="100" Value="50" ValueChanged="OnVolumeChanged" />
                 </StackPanel>
             </Grid>
         </Border>
+
+        <!-- Fullscreen Player Overlay (dominant-color backdrop, centered controls & lyrics) -->
+        <Grid
+            x:Name="FullscreenOverlay"
+            Grid.Row="0"
+            Grid.RowSpan="3"
+            Canvas.ZIndex="20"
+            Visibility="Collapsed"
+            RequestedTheme="Dark">
+            <Grid.Background>
+                <LinearGradientBrush x:Name="FsBackdropBrush" StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop x:Name="FsBgStopTop" Color="#FF222228" Offset="0" />
+                    <GradientStop x:Name="FsBgStopBottom" Color="#FF121216" Offset="1" />
+                </LinearGradientBrush>
+            </Grid.Background>
+
+            <Image x:Name="FsBgCover" Stretch="UniformToFill" Opacity="0" IsHitTestVisible="False" />
+
+            <!-- Main 2-column layout (symmetric vertical margins so cover sits at exact vertical center) -->
+            <Grid Margin="56,44,56,44" ColumnSpacing="48">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="0.42*" MinWidth="360" />
+                    <ColumnDefinition Width="0.58*" />
+                </Grid.ColumnDefinitions>
+
+                <!-- Left column: cover and title always dead-center vertically; controls reveal right below on hover -->
+                <Grid
+                    x:Name="FsLeftBlock"
+                    Grid.Column="0"
+                    Background="Transparent"
+                    VerticalAlignment="Stretch"
+                    HorizontalAlignment="Center"
+                    Width="384"
+                    PointerEntered="OnFsLeftPointerEntered"
+                    PointerMoved="OnFsLeftPointerMoved"
+                    PointerExited="OnFsLeftPointerExited">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <StackPanel
+                        x:Name="FsHeroArea"
+                        Grid.Row="1"
+                        Spacing="14"
+                        Width="360"
+                        HorizontalAlignment="Center">
+                        <StackPanel.TranslationTransition>
+                            <Vector3Transition Duration="0:0:0.2" />
+                        </StackPanel.TranslationTransition>
+
+                        <Border
+                            Width="336"
+                            Height="336"
+                            CornerRadius="10"
+                            HorizontalAlignment="Center"
+                            Background="#22000000">
+                            <Grid>
+                                <FontIcon x:Name="FsNoCoverIcon" Glyph="&#xE8D6;" FontSize="72" Foreground="#55FFFFFF" />
+                                <Image x:Name="FsCoverImage" Stretch="UniformToFill" />
+                            </Grid>
+                        </Border>
+
+                        <StackPanel Spacing="2" HorizontalAlignment="Center" MaxWidth="336" Margin="0,2,0,0">
+                            <TextBlock
+                                x:Name="FsTitleText"
+                                FontSize="19"
+                                FontWeight="SemiBold"
+                                Foreground="#FFFFFFFF"
+                                HorizontalAlignment="Center"
+                                TextAlignment="Center"
+                                TextTrimming="CharacterEllipsis"
+                                MaxLines="2" />
+                            <TextBlock
+                                x:Name="FsArtistText"
+                                FontSize="14"
+                                Foreground="#B3FFFFFF"
+                                HorizontalAlignment="Center"
+                                TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="FsAlbumText" Visibility="Collapsed" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <StackPanel
+                        x:Name="FsControlsArea"
+                        Grid.Row="2"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Center"
+                        Width="360"
+                        Margin="0,14,0,0"
+                        Spacing="12"
+                        Opacity="0"
+                        IsHitTestVisible="False">
+                        <StackPanel.OpacityTransition>
+                            <ScalarTransition Duration="0:0:0.2" />
+                        </StackPanel.OpacityTransition>
+                        <StackPanel.TranslationTransition>
+                            <Vector3Transition Duration="0:0:0.2" />
+                        </StackPanel.TranslationTransition>
+
+                        <Border
+                            x:Name="FsQualityBadge"
+                            Visibility="Collapsed"
+                            HorizontalAlignment="Center"
+                            Padding="8,2"
+                            CornerRadius="8"
+                            Background="#1AFFFFFF">
+                            <TextBlock x:Name="FsQualityText" FontSize="10.5" FontWeight="SemiBold" Foreground="#B3FFFFFF" />
+                        </Border>
+
+                        <StackPanel Spacing="2">
+                            <Slider
+                                x:Name="FsSeekSlider"
+                                Style="{StaticResource FsSeekSliderStyle}"
+                                Minimum="0"
+                                Maximum="100"
+                                PointerCaptureLost="OnFsSeekSliderReleased" />
+                            <Grid>
+                                <TextBlock x:Name="FsCurrentTimeText" Text="0:00" FontSize="11" Foreground="#99FFFFFF" HorizontalAlignment="Left" />
+                                <TextBlock x:Name="FsTotalTimeText" Text="0:00" FontSize="11" Foreground="#99FFFFFF" HorizontalAlignment="Right" />
+                            </Grid>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="10">
+                            <Button x:Name="FsShuffleBtn" Style="{StaticResource FsCircleGhostButtonStyle}" Width="36" Height="36" Click="OnToggleShuffleClick" ToolTipService.ToolTip="Shuffle">
+                                <FontIcon x:Name="FsShuffleIcon" Glyph="&#xE8B1;" FontSize="14" />
+                            </Button>
+                            <Button Style="{StaticResource FsCircleGhostButtonStyle}" Width="40" Height="40" CornerRadius="20" Click="OnPrevClick" ToolTipService.ToolTip="Previous">
+                                <FontIcon Glyph="&#xE892;" FontSize="16" />
+                            </Button>
+                            <Button Style="{StaticResource FsCircleGhostButtonStyle}" Width="48" Height="48" CornerRadius="24" Background="#2EFFFFFF" Click="OnPlayPauseClick" ToolTipService.ToolTip="Play / Pause">
+                                <FontIcon x:Name="FsPlayPauseIcon" Glyph="&#xE768;" FontSize="18" Foreground="#FFFFFFFF" />
+                            </Button>
+                            <Button Style="{StaticResource FsCircleGhostButtonStyle}" Width="40" Height="40" CornerRadius="20" Click="OnNextClick" ToolTipService.ToolTip="Next">
+                                <FontIcon Glyph="&#xE893;" FontSize="16" />
+                            </Button>
+                            <Button x:Name="FsRepeatBtn" Style="{StaticResource FsCircleGhostButtonStyle}" Width="36" Height="36" Click="OnCycleRepeatClick" ToolTipService.ToolTip="Repeat">
+                                <FontIcon x:Name="FsRepeatIcon" Glyph="&#xE8EE;" FontSize="14" />
+                            </Button>
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                            <Button Style="{StaticResource FsCircleGhostButtonStyle}" Width="30" Height="30" CornerRadius="15" Click="OnToggleMuteClick" ToolTipService.ToolTip="Mute">
+                                <FontIcon x:Name="FsVolumeIcon" Glyph="&#xE767;" FontSize="13" />
+                            </Button>
+                            <Slider
+                                x:Name="FsVolumeSlider"
+                                Style="{StaticResource FsSeekSliderStyle}"
+                                Width="136"
+                                Minimum="0"
+                                Maximum="100"
+                                Value="50"
+                                VerticalAlignment="Center"
+                                ValueChanged="OnVolumeChanged" />
+                        </StackPanel>
+
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Spacing="8">
+                            <ComboBox
+                                x:Name="FsTranslateLangBox"
+                                Width="108"
+                                FontSize="12"
+                                CornerRadius="14"
+                                BorderThickness="0"
+                                Background="#22FFFFFF"
+                                DropDownOpened="OnFsComboDropDownOpened"
+                                DropDownClosed="OnFsComboDropDownClosed"
+                                SelectionChanged="OnTranslateLangChanged" />
+                            <Button x:Name="FsTranslateButton" Style="{StaticResource FsPillButtonStyle}" Content="Translate" Click="OnToggleLyricsTranslationClick" />
+                            <Button x:Name="FsRomanizeButton" Style="{StaticResource FsPillButtonStyle}" Content="Romanize" Click="OnToggleLyricsRomanizationClick" />
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+
+                <!-- Right column: centered bold lyrics with smooth distance-based opacity (no overlaid seam rectangles) -->
+                <Grid Grid.Column="1" VerticalAlignment="Stretch">
+                    <TextBlock
+                        x:Name="FsLyricsEmptyText"
+                        Text="No lyrics available for this track"
+                        FontSize="20"
+                        FontWeight="SemiBold"
+                        Foreground="#80FFFFFF"
+                        VerticalAlignment="Center"
+                        HorizontalAlignment="Center"
+                        Visibility="Collapsed" />
+
+                    <ListView
+                        x:Name="FsLyricsListView"
+                        ItemTemplate="{StaticResource LyricLineTemplate}"
+                        SelectionMode="None"
+                        IsItemClickEnabled="True"
+                        ItemClick="OnLyricLineClick"
+                        ScrollViewer.VerticalScrollBarVisibility="Hidden"
+                        Padding="0,220,0,220"
+                        HorizontalContentAlignment="Stretch">
+                        <ListView.ItemContainerStyle>
+                            <Style TargetType="ListViewItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="Margin" Value="0" />
+                            </Style>
+                        </ListView.ItemContainerStyle>
+                    </ListView>
+                </Grid>
+            </Grid>
+
+            <!-- Translucent circular chevron-down close button (top-right, below window chrome) -->
+            <Button
+                x:Name="FsCloseBtn"
+                Style="{StaticResource FsCircleGhostButtonStyle}"
+                Width="40"
+                Height="40"
+                CornerRadius="20"
+                Background="#28FFFFFF"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="0,48,28,0"
+                Click="OnCloseFullscreenClick"
+                ToolTipService.ToolTip="Close (Esc)">
+                <FontIcon Glyph="&#xE70D;" FontSize="13" Foreground="#FFFFFFFF" />
+            </Button>
+        </Grid>
     </Grid>
 </Window>
