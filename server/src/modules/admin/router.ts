@@ -30,6 +30,40 @@ const enqueueScanSchema = z.object({
 export function createAdminRouter(db: SqliteDb, scanner: LibraryScanner) {
   const router = Router();
 
+  router.get(
+    '/invites',
+    asyncHandler(async (_req, res) => {
+      const rows = db
+        .prepare(`
+          SELECT i.id, i.email_hint, i.expires_at, i.used_at, i.created_at,
+                 u.username AS used_by_username
+          FROM invites i
+          LEFT JOIN users u ON u.id = i.used_by
+          ORDER BY i.created_at DESC
+          LIMIT 50
+        `)
+        .all() as Array<{
+        id: string;
+        email_hint: string | null;
+        expires_at: string;
+        used_at: string | null;
+        created_at: string;
+        used_by_username: string | null;
+      }>;
+
+      res.json({
+        items: rows.map((r) => ({
+          id: r.id,
+          emailHint: r.email_hint,
+          expiresAt: r.expires_at,
+          usedAt: r.used_at,
+          usedByUsername: r.used_by_username,
+          createdAt: r.created_at,
+        })),
+      });
+    })
+  );
+
   router.post(
     '/invites',
     asyncHandler(async (req, res) => {
@@ -158,6 +192,16 @@ export function createAdminRouter(db: SqliteDb, scanner: LibraryScanner) {
         isEnabled: true,
         createdAt: now,
       });
+    })
+  );
+
+  router.get(
+    '/scan',
+    asyncHandler(async (_req, res) => {
+      const rows = db
+        .prepare('SELECT * FROM scan_jobs ORDER BY created_at DESC LIMIT 20')
+        .all() as ScanJobRow[];
+      res.json({ items: rows.map(formatScanJob) });
     })
   );
 

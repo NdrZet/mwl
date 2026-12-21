@@ -10,7 +10,8 @@
     "start:v2": "node dist-v2/src/index.js",
     "test:v2": "npm run build:v2 && node --test tests/api.test.mjs",
     "user:create-admin": "node dist-v2/scripts/create-admin.js",
-    "db:migrate-v1": "node dist-v2/scripts/migrate-v1-to-v2.js"
+    "db:migrate-v1": "node dist-v2/scripts/migrate-v1-to-v2.js",
+    "db:backup": "node dist-v2/scripts/backup-db.js"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",

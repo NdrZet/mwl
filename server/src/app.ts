@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -12,10 +14,31 @@ import { createUserRouter } from './modules/user/router';
 import { createAdminRouter } from './modules/admin/router';
 import { LibraryScanner } from './modules/admin/scanner';
 
+function resolveAdminDir(): string {
+  const fromDist = path.resolve(__dirname, '..', '..', 'public', 'admin');
+  if (fs.existsSync(fromDist)) return fromDist;
+  return path.resolve(__dirname, '..', 'public', 'admin');
+}
+
 export function createApp(config: AppConfig, db: SqliteDb) {
   const app = express();
   app.disable('x-powered-by');
-  app.use(helmet());
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          styleSrc: ["'self'"],
+          imgSrc: ["'self'", 'data:'],
+          connectSrc: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+          baseUri: ["'self'"],
+        },
+      },
+    })
+  );
   app.use(
     cors(
       config.allowedOrigins.length > 0
@@ -49,6 +72,11 @@ export function createApp(config: AppConfig, db: SqliteDb) {
   v1.use('/admin', requireAuth, requireRole('admin'), createAdminRouter(db, scanner));
 
   app.use('/api/v1', v1);
+
+  const adminDir = resolveAdminDir();
+  if (fs.existsSync(adminDir)) {
+    app.use('/admin', express.static(adminDir));
+  }
 
   app.use((_req, res) => {
     res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Route not found' } });

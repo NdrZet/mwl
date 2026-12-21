@@ -23,6 +23,39 @@ services:
     cap_drop:
       - ALL
 
+  mwl-backup:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: mwl-backup
+    restart: unless-stopped
+    depends_on:
+      - mwl-server
+    environment:
+      DB_PATH: /app/data/mwl.sqlite
+      BACKUP_DIR: /app/data/backups
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+    volumes:
+      - mwl-data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      disable: true
+    command:
+      - sh
+      - -c
+      - |
+        INTERVAL_SEC=$$(( $${BACKUP_INTERVAL_HOURS:-24} * 3600 ))
+        while true; do
+          if [ -f "$$DB_PATH" ]; then
+            node dist-v2/scripts/backup-db.js || true
+          fi
+          sleep "$$INTERVAL_SEC"
+        done
+
   caddy:
     image: caddy:2-alpine
     container_name: mwl-caddy
@@ -32,8 +65,10 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      MWL_DOMAIN: ${MWL_DOMAIN:-music.example.com}
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./${CADDYFILE:-Caddyfile}:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
 

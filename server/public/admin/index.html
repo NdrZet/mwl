@@ -1,224 +1,109 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Omni Music Admin</title>
-    <style>
-        :root {
-            --bg: #09090b;
-            --surface: #18181b;
-            --primary: #06b6d4;
-            --text: #fafafa;
-            --text-muted: #a1a1aa;
-            --border: #27272a;
-        }
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background-color: var(--bg);
-            color: var(--text);
-            margin: 0;
-            padding: 0;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            min-height: 100vh;
-        }
-        .container {
-            background-color: var(--surface);
-            padding: 2rem;
-            border-radius: 12px;
-            border: 1px solid var(--border);
-            width: 100%;
-            max-width: 500px;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-            display: none; /* hidden by default, toggled in JS */
-        }
-        .container.active {
-            display: block;
-        }
-        h1 {
-            margin-top: 0;
-            font-size: 1.5rem;
-            color: var(--text);
-            margin-bottom: 0.5rem;
-        }
-        .form-group {
-            margin-bottom: 1.5rem;
-        }
-        label {
-            display: block;
-            margin-bottom: 0.5rem;
-            color: var(--text-muted);
-            font-size: 0.9rem;
-        }
-        input {
-            width: 100%;
-            padding: 0.75rem;
-            border-radius: 6px;
-            border: 1px solid var(--border);
-            background: var(--bg);
-            color: var(--text);
-            box-sizing: border-box;
-            font-size: 1rem;
-        }
-        button {
-            width: 100%;
-            padding: 0.75rem;
-            border-radius: 6px;
-            border: none;
-            background: var(--primary);
-            color: white;
-            font-weight: 600;
-            font-size: 1rem;
-            cursor: pointer;
-            transition: opacity 0.2s;
-        }
-        button:hover {
-            opacity: 0.9;
-        }
-        button:disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-        }
-        .status {
-            margin-top: 1rem;
-            padding: 1rem;
-            border-radius: 6px;
-            background: var(--bg);
-            border: 1px solid var(--border);
-            font-size: 0.9rem;
-            color: var(--text-muted);
-            display: none;
-        }
-        .status.success {
-            color: #4ade80;
-            border-color: #4ade80;
-        }
-        .status.error {
-            color: #f87171;
-            border-color: #f87171;
-        }
-    </style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MWL Admin</title>
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <div class="shell">
+    <section id="login-view" class="card login-card">
+      <h1>MWL Admin</h1>
+      <p class="muted">Sign in with an administrator account.</p>
+      <form id="login-form" class="stack">
+        <label>
+          <span>Username</span>
+          <input id="login-username" type="text" autocomplete="username" required />
+        </label>
+        <label>
+          <span>Password</span>
+          <input id="login-password" type="password" autocomplete="current-password" required />
+        </label>
+        <p id="login-error" class="error hidden" role="alert"></p>
+        <button type="submit" class="btn primary">Sign In</button>
+      </form>
+    </section>
 
-<!-- Шаг 1: Авторизация -->
-<div class="container active" id="login-panel">
-    <h1>Admin Login</h1>
-    <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1.5rem;">
-        Secure Server Administration
-    </p>
+    <main id="dashboard-view" class="hidden">
+      <header class="topbar">
+        <div>
+          <h1>MWL Admin</h1>
+          <p id="session-info" class="muted"></p>
+        </div>
+        <div class="row">
+          <button id="refresh-all-btn" type="button" class="btn">Refresh</button>
+          <button id="logout-btn" type="button" class="btn danger">Sign Out</button>
+        </div>
+      </header>
 
-    <div class="form-group">
-        <label>Admin Password</label>
-        <input type="password" id="adminPassword" placeholder="••••••••">
-    </div>
+      <p id="global-status" class="status hidden" role="status"></p>
 
-    <button id="login-btn">Login</button>
-    <div class="status" id="login-status"></div>
-</div>
+      <div class="grid">
+        <section class="card">
+          <h2>Library Scanner</h2>
+          <form id="scan-form" class="stack">
+            <label>
+              <span>Library root</span>
+              <select id="scan-root-select">
+                <option value="">All enabled roots</option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input id="scan-force" type="checkbox" />
+              <span>Force re-scan unchanged files</span>
+            </label>
+            <button id="scan-start-btn" type="submit" class="btn primary">Start Scan</button>
+          </form>
+          <div id="scan-jobs" class="list"></div>
+        </section>
 
-<!-- Шаг 2: Сканирование -->
-<div class="container" id="scan-panel">
-    <h1>Sync Music Library</h1>
-    <p style="color: var(--text-muted); font-size: 0.9rem; margin-bottom: 1.5rem;">
-        Logged in successfully.
-    </p>
+        <section class="card">
+          <h2>Library Roots</h2>
+          <form id="root-form" class="stack">
+            <label>
+              <span>Label</span>
+              <input id="root-label" type="text" placeholder="Primary" required />
+            </label>
+            <label>
+              <span>Server path</span>
+              <input id="root-path" type="text" placeholder="/srv/music" required />
+            </label>
+            <button type="submit" class="btn">Add Root</button>
+          </form>
+          <div id="roots-list" class="list"></div>
+        </section>
 
-    <div class="form-group">
-        <label>Local Folder Path (e.g. /home/user/music)</label>
-        <input type="text" id="folder" placeholder="/path/to/your/music">
-    </div>
-    <button id="scan-btn">Scan & Sync to Server DB</button>
-    <div class="status" id="scan-status"></div>
-</div>
+        <section class="card">
+          <h2>Invites</h2>
+          <form id="invite-form" class="stack">
+            <label>
+              <span>Email hint (optional)</span>
+              <input id="invite-email" type="email" placeholder="friend@example.com" />
+            </label>
+            <label>
+              <span>TTL (hours)</span>
+              <input id="invite-ttl" type="number" min="1" max="720" value="72" required />
+            </label>
+            <button type="submit" class="btn primary">Create Invite</button>
+          </form>
+          <div id="created-invite-box" class="invite-banner hidden">
+            <span class="muted">Single-use invite code (copy now, shown once):</span>
+            <div class="row">
+              <code id="created-invite-code"></code>
+              <button id="copy-invite-btn" type="button" class="btn">Copy</button>
+            </div>
+          </div>
+          <div id="invites-list" class="list"></div>
+        </section>
 
-<script>
-    let savedPassword = '';
-
-    // Шаг 1: Логин
-    document.getElementById('login-btn').addEventListener('click', async () => {
-        const password = document.getElementById('adminPassword').value;
-        const btn = document.getElementById('login-btn');
-        const status = document.getElementById('login-status');
-
-        if (!password) {
-            status.innerText = 'Please enter password.';
-            status.className = 'status error';
-            status.style.display = 'block';
-            return;
-        }
-
-        btn.disabled = true;
-        btn.innerText = 'Verifying...';
-        status.style.display = 'none';
-
-        try {
-            const res = await fetch('/api/admin/verify', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ adminPassword: password })
-            });
-            const data = await res.json();
-            
-            if (!res.ok) throw new Error(data.error || 'Login failed');
-            
-            // Если пароль подошел, сохраняем его и переключаем экраны
-            savedPassword = password;
-            document.getElementById('login-panel').classList.remove('active');
-            document.getElementById('scan-panel').classList.add('active');
-
-        } catch (e) {
-            status.innerText = `Error: ${e.message}`;
-            status.className = 'status error';
-            status.style.display = 'block';
-        } finally {
-            btn.disabled = false;
-            btn.innerText = 'Login';
-        }
-    });
-
-    // Шаг 2: Сканирование
-    document.getElementById('scan-btn').addEventListener('click', async () => {
-        const folder = document.getElementById('folder').value;
-        
-        if (!folder) {
-            alert('Please enter folder path.');
-            return;
-        }
-        
-        const btn = document.getElementById('scan-btn');
-        const scanStatus = document.getElementById('scan-status');
-
-        btn.disabled = true;
-        btn.innerText = 'Scanning...';
-        
-        scanStatus.style.display = 'block';
-        scanStatus.innerText = 'Starting scan on server... This might take a while.';
-        scanStatus.className = 'status';
-
-        try {
-            const res = await fetch('/api/scan', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ folderPath: folder, adminPassword: savedPassword })
-            });
-            const data = await res.json();
-            
-            if (!res.ok) throw new Error(data.error || 'Failed to scan');
-            if (data.error) throw new Error(data.error);
-            
-            scanStatus.innerText = `Success! Added/Updated ${data.count} tracks.`;
-            scanStatus.className = 'status success';
-        } catch (e) {
-            scanStatus.innerText = `Error: ${e.message}`;
-            scanStatus.className = 'status error';
-        } finally {
-            btn.disabled = false;
-            btn.innerText = 'Scan & Sync to Server DB';
-        }
-    });
-</script>
+        <section class="card">
+          <h2>Users</h2>
+          <div id="users-list" class="list"></div>
+        </section>
+      </div>
+    </main>
+  </div>
+  <script src="./app.js" defer></script>
 </body>
 </html>

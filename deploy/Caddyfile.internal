@@ -1,0 +1,18 @@
+# Internal TLS configuration for LAN, WireGuard, or Tailscale without a public domain.
+# Set MWL_DOMAIN to your LAN hostname, Tailscale MagicDNS name, or IP (e.g. mwl.home.arpa or 100.x.y.z).
+{$MWL_DOMAIN:localhost} {
+    tls internal
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy mwl-server:3001 {
+        flush_interval -1
+    }
+}

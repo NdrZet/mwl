@@ -3,6 +3,21 @@ import { jwtVerify } from 'jose';
 import { AppConfig } from '../config';
 import { Errors } from '../errors';
 import { SqliteDb } from '../db/client';
+import { ACCESS_COOKIE_NAME, parseCookieHeader } from '../utils/cookies';
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function isSameOrigin(req: Request, allowedOrigins: string[]): boolean {
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') return true;
+  if (allowedOrigins.includes(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    return parsed.host === req.headers.host;
+  } catch {
+    return false;
+  }
+}
 
 export interface AuthUser {
   id: string;
@@ -29,12 +44,23 @@ export function createAuthMiddleware(config: AppConfig, db: SqliteDb) {
 
   return async (req: Request, _res: Response, next: NextFunction) => {
     try {
+      let token: string | null = null;
+      let usedCookie = false;
+
       const header = req.headers.authorization;
-      if (!header || !header.startsWith('Bearer ')) {
-        throw Errors.unauthorized();
+      if (header && header.startsWith('Bearer ')) {
+        token = header.slice('Bearer '.length).trim() || null;
+      } else {
+        const cookies = parseCookieHeader(req.headers.cookie);
+        token = cookies[ACCESS_COOKIE_NAME] ?? null;
+        usedCookie = token !== null;
       }
-      const token = header.slice('Bearer '.length).trim();
+
       if (!token) throw Errors.unauthorized();
+
+      if (usedCookie && !SAFE_METHODS.has(req.method) && !isSameOrigin(req, config.allowedOrigins)) {
+        throw Errors.forbidden('Cross-origin cookie request blocked');
+      }
 
       const { payload } = await jwtVerify(token, config.jwtSecretBytes, {
         algorithms: ['HS256'],

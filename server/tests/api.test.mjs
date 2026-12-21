@@ -10,6 +10,8 @@ import { openDatabase } from '../dist-v2/src/db/client.js';
 import { runMigrations } from '../dist-v2/src/db/migrations.js';
 import { hashPassword } from '../dist-v2/src/modules/auth/router.js';
 import { createApp } from '../dist-v2/src/app.js';
+import { runBackup } from '../dist-v2/scripts/backup-db.js';
+import Database from 'better-sqlite3';
 
 let server;
 let baseUrl;
@@ -289,5 +291,78 @@ describe('MWL v2 API', () => {
       body: { text: 'hello', targetLang: 'en&foo=bar' },
     });
     assert.equal(res.status, 400);
+  });
+
+  it('serves hardened v2 web admin and supports HttpOnly cookie auth with CSRF check', async () => {
+    const page = await req('GET', '/admin/');
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-security-policy') || '', /script-src 'self'/);
+    assert.doesNotMatch(page.text, /savedPassword/);
+
+    const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: 'admin',
+        password: 'StrongAdminPass1!',
+        deviceName: 'Web Admin Test',
+        platform: 'web',
+      }),
+    });
+    assert.equal(loginRes.status, 200);
+    const setCookies = loginRes.headers.getSetCookie();
+    const accessCookie = setCookies.find((c) => c.startsWith('mwl_access='));
+    assert.ok(accessCookie);
+    assert.match(accessCookie, /HttpOnly/i);
+    assert.match(accessCookie, /SameSite=Strict/i);
+    const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+
+    const invitesList = await req('GET', '/api/v1/admin/invites', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(invitesList.status, 200);
+    assert.ok(Array.isArray(invitesList.json.items));
+
+    const scanList = await req('GET', '/api/v1/admin/scan', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(scanList.status, 200);
+    assert.ok(Array.isArray(scanList.json.items));
+
+    // Cross-origin unsafe cookie request must be blocked.
+    const csrfBlocked = await req('POST', '/api/v1/admin/invites', {
+      headers: { Cookie: cookieHeader, Origin: 'https://evil.example' },
+      body: { ttlHours: 1 },
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    const logoutRes = await req('POST', '/api/v1/auth/logout', {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(logoutRes.status, 204);
+  });
+
+  it('creates verified online SQLite backups and prunes old snapshots', async () => {
+    const dbFile = path.join(tmpDir, 'source.sqlite');
+    const backupDir = path.join(tmpDir, 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+
+    const sampleDb = new Database(dbFile);
+    sampleDb.pragma('journal_mode = WAL');
+    sampleDb.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO t (val) VALUES (\'ok\');');
+    sampleDb.close();
+
+    // Seed older backups to test retention pruning.
+    fs.writeFileSync(path.join(backupDir, 'mwl-20200101-000001.sqlite'), 'old1');
+    fs.writeFileSync(path.join(backupDir, 'mwl-20200101-000002.sqlite'), 'old2');
+
+    const result = await runBackup({ dbPath: dbFile, backupDir, keep: 2 });
+    assert.ok(fs.existsSync(result.filePath));
+    assert.equal(result.prunedFiles.length, 1);
+
+    const restored = new Database(result.filePath, { readonly: true });
+    const row = restored.prepare('SELECT val FROM t').get();
+    restored.close();
+    assert.equal(row.val, 'ok');
   });
 });

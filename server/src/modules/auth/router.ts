@@ -8,6 +8,12 @@ import { SqliteDb } from '../../db/client';
 import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
 import { generateId, generateOpaqueToken, sha256Hex } from '../../utils/crypto';
+import {
+  clearAuthCookies,
+  parseCookieHeader,
+  REFRESH_COOKIE_NAME,
+  setAuthCookies,
+} from '../../utils/cookies';
 
 const ARGON2_OPTIONS = {
   memoryCost: 65536,
@@ -170,6 +176,9 @@ export function createAuthRouter(
 
       const user = createTx();
       const tokens = await issueSession(user, body.deviceName, body.platform);
+      if (body.platform === 'web') {
+        setAuthCookies(res, config, tokens.accessToken, tokens.refreshToken);
+      }
       res.status(201).json(tokens);
     })
   );
@@ -195,6 +204,9 @@ export function createAuthRouter(
       }
 
       const tokens = await issueSession(user, body.deviceName, body.platform);
+      if (body.platform === 'web') {
+        setAuthCookies(res, config, tokens.accessToken, tokens.refreshToken);
+      }
       res.json(tokens);
     })
   );
@@ -203,7 +215,11 @@ export function createAuthRouter(
     '/refresh',
     authLimiter,
     asyncHandler(async (req, res) => {
-      const { refreshToken } = refreshSchema.parse(req.body);
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const bodyToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : undefined;
+      const cookieToken = cookies[REFRESH_COOKIE_NAME];
+      const { refreshToken } = refreshSchema.parse({ refreshToken: bodyToken ?? cookieToken });
+      const usedCookie = !bodyToken && Boolean(cookieToken);
       const tokenHash = sha256Hex(refreshToken);
       const now = new Date();
       const newRefreshToken = generateOpaqueToken(32);
@@ -252,6 +268,9 @@ export function createAuthRouter(
 
       const rotated = rotateTx();
       const accessToken = await signAccessToken(rotated.user_id, rotated.role, rotated.id);
+      if (usedCookie) {
+        setAuthCookies(res, config, accessToken, newRefreshToken);
+      }
       res.json({
         user: formatUser({
           id: rotated.user_id,
@@ -274,6 +293,7 @@ export function createAuthRouter(
     asyncHandler(async (req, res) => {
       db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?')
         .run(new Date().toISOString(), req.user!.sessionId);
+      clearAuthCookies(res, config);
       res.status(204).end();
     })
   );
