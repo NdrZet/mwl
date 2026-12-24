@@ -170,7 +170,49 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         .prepare('SELECT cover_hash FROM albums WHERE id = ?')
         .get(req.params.id) as { cover_hash: string | null } | undefined;
       if (!row) throw Errors.notFound('Album not found');
-      sendCoverFile(req, res, config.cacheDir, row.cover_hash);
+      let coverHash = row.cover_hash;
+      if (!coverHash) {
+        const trackCover = db
+          .prepare(`
+            SELECT cover_hash FROM tracks
+            WHERE album_id = ? AND is_available = 1 AND cover_hash IS NOT NULL
+            ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 9999) ASC
+            LIMIT 1
+          `)
+          .get(req.params.id) as { cover_hash: string | null } | undefined;
+        coverHash = trackCover?.cover_hash ?? null;
+      }
+      sendCoverFile(req, res, config.cacheDir, coverHash);
+    })
+  );
+
+  router.get(
+    '/artists/:id/cover',
+    asyncHandler(async (req, res) => {
+      const exists = db
+        .prepare('SELECT id FROM artists WHERE id = ?')
+        .get(req.params.id) as { id: string } | undefined;
+      if (!exists) throw Errors.notFound('Artist not found');
+      const cover = db
+        .prepare(`
+          SELECT COALESCE(
+            (SELECT al.cover_hash
+             FROM albums al
+             JOIN tracks t ON t.album_id = al.id
+             JOIN track_artists ta ON ta.track_id = t.id
+             WHERE ta.artist_id = ? AND t.is_available = 1 AND al.cover_hash IS NOT NULL
+             ORDER BY COALESCE(al.year, 0) DESC, al.title COLLATE NOCASE ASC
+             LIMIT 1),
+            (SELECT t.cover_hash
+             FROM tracks t
+             JOIN track_artists ta ON ta.track_id = t.id
+             WHERE ta.artist_id = ? AND t.is_available = 1 AND t.cover_hash IS NOT NULL
+             ORDER BY COALESCE(t.year, 0) DESC, t.title COLLATE NOCASE ASC
+             LIMIT 1)
+          ) AS cover_hash
+        `)
+        .get(req.params.id, req.params.id) as { cover_hash: string | null } | undefined;
+      sendCoverFile(req, res, config.cacheDir, cover?.cover_hash ?? null);
     })
   );
 
@@ -235,6 +277,7 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         }
       }
 
+      let upstreamFailed = false;
       if (!content && track.title && track.artist_name) {
         try {
           const url = new URL('https://lrclib.net/api/get');
@@ -261,17 +304,22 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
               content = data.plainLyrics;
               source = 'lrclib';
             }
+          } else if (upstream.status >= 500 || upstream.status === 429) {
+            upstreamFailed = true;
           }
         } catch (err) {
+          upstreamFailed = true;
           console.error('LRCLIB fetch failed:', (err as Error).message);
         }
       }
 
       const isSynced = content ? LRC_TIME_RE.test(content) : false;
-      db.prepare(`
-        INSERT OR REPLACE INTO lyrics_cache (track_id, content, is_synced, source, fetched_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(track.id, content, isSynced ? 1 : 0, source, new Date().toISOString());
+      if (!upstreamFailed || content) {
+        db.prepare(`
+          INSERT OR REPLACE INTO lyrics_cache (track_id, content, is_synced, source, fetched_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(track.id, content, isSynced ? 1 : 0, source, new Date().toISOString());
+      }
 
       res.json({
         trackId: track.id,

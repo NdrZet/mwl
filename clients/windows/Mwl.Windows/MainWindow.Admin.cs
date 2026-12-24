@@ -11,6 +11,7 @@ public sealed partial class MainWindow
 {
     private DispatcherTimer? _scanPollTimer;
     private string? _activeScanJobId;
+    private bool _isPollingScan;
     private long _adminRenderVersion;
 
     private async Task LoadAdminAsync()
@@ -76,6 +77,7 @@ public sealed partial class MainWindow
             if (running is not null)
             {
                 _activeScanJobId = running.Id;
+                startScanBtn.IsEnabled = false;
                 scanStatusText.Text = $"Scan {running.Status}: {running.Processed}/{running.TotalFiles}";
                 StartScanPolling(scanStatusText, startScanBtn);
             }
@@ -87,6 +89,7 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
+            if (version != Interlocked.Read(ref _adminRenderVersion)) return;
             scanStatusText.Text = ex.Message;
         }
         AdminContent.Children.Add(MakeCard(scanPanel));
@@ -98,14 +101,22 @@ public sealed partial class MainWindow
         var copyInviteBtn = new Button { Content = Loc.Get("Copy"), Visibility = Visibility.Collapsed };
         copyInviteBtn.Click += (_, _) =>
         {
-            var pkg = new DataPackage();
-            pkg.SetText(inviteResultBox.Text);
-            Clipboard.SetContent(pkg);
-            ShowStatus("Invite code copied.", InfoBarSeverity.Success);
+            try
+            {
+                var pkg = new DataPackage();
+                pkg.SetText(inviteResultBox.Text);
+                Clipboard.SetContent(pkg);
+                ShowStatus("Invite code copied.", InfoBarSeverity.Success);
+            }
+            catch (Exception ex)
+            {
+                ShowStatus(ex.Message, InfoBarSeverity.Error);
+            }
         };
         var createInviteBtn = new Button { Content = Loc.Get("CreateInvite") };
         createInviteBtn.Click += async (_, _) =>
         {
+            createInviteBtn.IsEnabled = false;
             try
             {
                 var created = await _api.CreateInviteAsync(emailBox.Text, ttlHours: 72);
@@ -116,6 +127,10 @@ public sealed partial class MainWindow
             catch (Exception ex)
             {
                 ShowStatus(ex.Message, InfoBarSeverity.Error);
+            }
+            finally
+            {
+                createInviteBtn.IsEnabled = true;
             }
         };
         var inviteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -135,6 +150,10 @@ public sealed partial class MainWindow
         {
             var users = await _api.GetAdminUsersAsync();
             if (version != Interlocked.Read(ref _adminRenderVersion)) return;
+            if (users.Count == 0)
+            {
+                usersPanel.Children.Add(new TextBlock { Text = Loc.Get("EmptyUsers"), Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
+            }
             foreach (var u in users)
             {
                 var row = new Grid { ColumnSpacing = 12 };
@@ -142,7 +161,7 @@ public sealed partial class MainWindow
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
                 var meta = new StackPanel();
-                meta.Children.Add(new TextBlock { Text = $"{u.Username} ({u.Role})", FontWeight = FontWeights.SemiBold });
+                meta.Children.Add(new TextBlock { Text = $"{u.Username} ({u.Role})", FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
                 meta.Children.Add(new TextBlock { Text = u.IsActive ? "Active" : "Disabled", FontSize = 12, Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
                 Grid.SetColumn(meta, 0);
                 row.Children.Add(meta);
@@ -151,6 +170,7 @@ public sealed partial class MainWindow
                 toggleBtn.IsEnabled = !string.Equals(u.Username, _tokens.CurrentSession?.Username, StringComparison.OrdinalIgnoreCase);
                 toggleBtn.Click += async (_, _) =>
                 {
+                    toggleBtn.IsEnabled = false;
                     try
                     {
                         await _api.SetUserActiveAsync(u.Id, !u.IsActive);
@@ -158,6 +178,7 @@ public sealed partial class MainWindow
                     }
                     catch (Exception ex)
                     {
+                        toggleBtn.IsEnabled = true;
                         ShowStatus(ex.Message, InfoBarSeverity.Error);
                     }
                 };
@@ -168,7 +189,8 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            usersPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
+            if (version != Interlocked.Read(ref _adminRenderVersion)) return;
+            usersPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = GetThemeBrush("TextFillColorSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
         }
         AdminContent.Children.Add(MakeCard(usersPanel));
 
@@ -179,6 +201,10 @@ public sealed partial class MainWindow
         {
             var roots = await _api.GetLibraryRootsAsync();
             if (version != Interlocked.Read(ref _adminRenderVersion)) return;
+            if (roots.Count == 0)
+            {
+                rootsPanel.Children.Add(new TextBlock { Text = Loc.Get("EmptyRoots"), Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
+            }
             foreach (var r in roots)
             {
                 rootsPanel.Children.Add(new TextBlock { Text = $"{r.Label} — {r.Path}", Foreground = GetThemeBrush("TextFillColorSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
@@ -186,7 +212,8 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            rootsPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
+            if (version != Interlocked.Read(ref _adminRenderVersion)) return;
+            rootsPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = GetThemeBrush("TextFillColorSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
         }
         AdminContent.Children.Add(MakeCard(rootsPanel));
     }
@@ -194,14 +221,18 @@ public sealed partial class MainWindow
     private void StartScanPolling(TextBlock statusText, Button startBtn)
     {
         _scanPollTimer?.Stop();
+        _isPollingScan = false;
         _scanPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _scanPollTimer.Tick += async (_, _) =>
         {
+            if (_isPollingScan) return;
             if (string.IsNullOrEmpty(_activeScanJobId))
             {
                 _scanPollTimer.Stop();
+                startBtn.IsEnabled = true;
                 return;
             }
+            _isPollingScan = true;
             try
             {
                 var job = await _api.GetScanJobAsync(_activeScanJobId);
@@ -209,6 +240,7 @@ public sealed partial class MainWindow
                 if (job.Status is "completed" or "failed")
                 {
                     _scanPollTimer.Stop();
+                    _activeScanJobId = null;
                     startBtn.IsEnabled = true;
                     if (job.Status == "completed")
                     {
@@ -220,6 +252,10 @@ public sealed partial class MainWindow
             {
                 _scanPollTimer.Stop();
                 startBtn.IsEnabled = true;
+            }
+            finally
+            {
+                _isPollingScan = false;
             }
         };
         _scanPollTimer.Start();

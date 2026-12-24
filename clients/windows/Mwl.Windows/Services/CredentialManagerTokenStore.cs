@@ -9,12 +9,146 @@ namespace Mwl.Windows.Services;
 public sealed class CredentialManagerTokenStore : ITokenStore
 {
     private const string TargetName = "MWL.PrivateMusic.Session";
+    private const string ChunkPrefix = TargetName + "#part";
+    private const int MaxCredentialBlobBytes = 2560; // CRED_MAX_CREDENTIAL_BLOB_SIZE
+    private const int MaxChunks = 64;
     private const uint CredTypeGeneric = 1;
     private const uint CredPersistLocalMachine = 2;
 
+    private sealed record ChunkManifest(int MwlChunks, int TotalBytes);
+
     public StoredSession? Load()
     {
-        if (!CredReadW(TargetName, CredTypeGeneric, 0, out var credPtr))
+        var raw = ReadBlob(TargetName);
+        if (raw is null || raw.Length == 0)
+        {
+            return null;
+        }
+
+        byte[]? combined = null;
+        try
+        {
+            var json = Encoding.UTF8.GetString(raw);
+            if (json.Contains("\"MwlChunks\"", StringComparison.Ordinal))
+            {
+                var manifest = JsonSerializer.Deserialize<ChunkManifest>(json);
+                if (manifest is null
+                    || manifest.MwlChunks <= 0
+                    || manifest.MwlChunks > MaxChunks
+                    || manifest.TotalBytes <= 0
+                    || manifest.TotalBytes > MaxChunks * MaxCredentialBlobBytes)
+                {
+                    return null;
+                }
+
+                combined = new byte[manifest.TotalBytes];
+                var offset = 0;
+                for (var i = 0; i < manifest.MwlChunks; i++)
+                {
+                    var part = ReadBlob($"{ChunkPrefix}{i}");
+                    if (part is null)
+                    {
+                        return null;
+                    }
+                    try
+                    {
+                        if (offset + part.Length > combined.Length)
+                        {
+                            return null;
+                        }
+                        Buffer.BlockCopy(part, 0, combined, offset, part.Length);
+                        offset += part.Length;
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(part);
+                    }
+                }
+                if (offset != combined.Length) return null;
+                json = Encoding.UTF8.GetString(combined);
+            }
+
+            return JsonSerializer.Deserialize<StoredSession>(json);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(raw);
+            if (combined is not null) CryptographicOperations.ZeroMemory(combined);
+        }
+    }
+
+    public void Save(StoredSession session)
+    {
+        var json = JsonSerializer.Serialize(session);
+        var bytes = Encoding.UTF8.GetBytes(json);
+        try
+        {
+            if (bytes.Length <= MaxCredentialBlobBytes)
+            {
+                WriteBlob(TargetName, bytes, session.Username);
+                DeleteChunks();
+                return;
+            }
+
+            var chunkCount = (bytes.Length + MaxCredentialBlobBytes - 1) / MaxCredentialBlobBytes;
+            if (chunkCount > MaxChunks)
+            {
+                throw new InvalidOperationException($"Session payload too large ({bytes.Length} bytes).");
+            }
+
+            for (var i = 0; i < chunkCount; i++)
+            {
+                var offset = i * MaxCredentialBlobBytes;
+                var len = Math.Min(MaxCredentialBlobBytes, bytes.Length - offset);
+                var slice = new byte[len];
+                try
+                {
+                    Buffer.BlockCopy(bytes, offset, slice, 0, len);
+                    WriteBlob($"{ChunkPrefix}{i}", slice, session.Username);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(slice);
+                }
+            }
+
+            var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(new ChunkManifest(chunkCount, bytes.Length));
+            WriteBlob(TargetName, manifestBytes, session.Username);
+            for (var i = chunkCount; i < MaxChunks; i++)
+            {
+                CredDeleteW($"{ChunkPrefix}{i}", CredTypeGeneric, 0);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+        }
+    }
+
+    public void Clear()
+    {
+        CredDeleteW(TargetName, CredTypeGeneric, 0);
+        DeleteChunks();
+    }
+
+    private static void DeleteChunks()
+    {
+        for (var i = 0; i < MaxChunks; i++)
+        {
+            if (!CredDeleteW($"{ChunkPrefix}{i}", CredTypeGeneric, 0))
+            {
+                break;
+            }
+        }
+    }
+
+    private static byte[]? ReadBlob(string target)
+    {
+        if (!CredReadW(target, CredTypeGeneric, 0, out var credPtr))
         {
             return null;
         }
@@ -29,8 +163,7 @@ public sealed class CredentialManagerTokenStore : ITokenStore
 
             var bytes = new byte[cred.CredentialBlobSize];
             Marshal.Copy(cred.CredentialBlob, bytes, 0, bytes.Length);
-            var json = Encoding.UTF8.GetString(bytes);
-            return JsonSerializer.Deserialize<StoredSession>(json);
+            return bytes;
         }
         catch
         {
@@ -42,23 +175,20 @@ public sealed class CredentialManagerTokenStore : ITokenStore
         }
     }
 
-    public void Save(StoredSession session)
+    private static void WriteBlob(string target, byte[] bytes, string userName)
     {
-        var json = JsonSerializer.Serialize(session);
-        var bytes = Encoding.UTF8.GetBytes(json);
         var blobPtr = Marshal.AllocHGlobal(bytes.Length);
-
         try
         {
             Marshal.Copy(bytes, 0, blobPtr, bytes.Length);
             var cred = new NativeCredential
             {
                 Type = CredTypeGeneric,
-                TargetName = TargetName,
+                TargetName = target,
                 CredentialBlobSize = (uint)bytes.Length,
                 CredentialBlob = blobPtr,
                 Persist = CredPersistLocalMachine,
-                UserName = session.Username,
+                UserName = userName,
             };
 
             if (!CredWriteW(ref cred, 0))
@@ -68,16 +198,10 @@ public sealed class CredentialManagerTokenStore : ITokenStore
         }
         finally
         {
-            CryptographicOperations.ZeroMemory(bytes);
             var zeros = new byte[bytes.Length];
             Marshal.Copy(zeros, 0, blobPtr, zeros.Length);
             Marshal.FreeHGlobal(blobPtr);
         }
-    }
-
-    public void Clear()
-    {
-        CredDeleteW(TargetName, CredTypeGeneric, 0);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

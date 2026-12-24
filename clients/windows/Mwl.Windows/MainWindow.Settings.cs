@@ -60,7 +60,19 @@ public sealed partial class MainWindow
                 Text = $"{rangeLabel}: {stats.PlayCount} plays · {Math.Round(stats.TotalListenedSec / 60)} min listened",
                 FontSize = 15,
                 FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap,
             }));
+
+            if (stats.TopTracks.Count == 0 && stats.TopArtists.Count == 0)
+            {
+                StatsContent.Children.Add(new TextBlock
+                {
+                    Text = Loc.Get("EmptyStats"),
+                    Foreground = GetThemeBrush("TextFillColorSecondaryBrush"),
+                    Margin = new Thickness(0, 8, 0, 0),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
 
             if (stats.TopTracks.Count > 0)
             {
@@ -113,16 +125,25 @@ public sealed partial class MainWindow
 
                     var trackId = t.Id;
                     var hash = t.CoverHash;
+                    var capturedVersion = version;
                     _ = Task.Run(async () =>
                     {
-                        var path = await _covers.GetCachedOrFetchTrackCoverPathAsync(trackId, hash, "thumb");
-                        if (path is not null)
+                        try
                         {
-                            DispatcherQueue.TryEnqueue(() =>
+                            var path = await _covers.GetCachedOrFetchTrackCoverPathAsync(trackId, hash, "thumb");
+                            if (path is not null && capturedVersion == Interlocked.Read(ref _statsRenderVersion))
                             {
-                                thumbImg.Source = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 80);
-                                thumbIcon.Visibility = Visibility.Collapsed;
-                            });
+                                DispatcherQueue.TryEnqueue(() =>
+                                {
+                                    if (capturedVersion != Interlocked.Read(ref _statsRenderVersion)) return;
+                                    thumbImg.Source = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 40);
+                                    thumbIcon.Visibility = Visibility.Collapsed;
+                                });
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore transient cover fetch failures in stats view.
                         }
                     });
                 }
@@ -149,15 +170,18 @@ public sealed partial class MainWindow
         }
         catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
         {
+            if (version != Interlocked.Read(ref _statsRenderVersion)) return;
             SetOfflineState(true);
             StatsContent.Children.Add(new TextBlock
             {
                 Text = Loc.Get("OfflineBanner"),
                 Foreground = GetThemeBrush("TextFillColorSecondaryBrush"),
+                TextWrapping = TextWrapping.Wrap,
             });
         }
         catch (Exception ex)
         {
+            if (version != Interlocked.Read(ref _statsRenderVersion)) return;
             ShowStatus(ex.Message, InfoBarSeverity.Error);
         }
     }
@@ -187,6 +211,7 @@ public sealed partial class MainWindow
         {
             Text = session?.ServerUrl ?? _api.BaseUrl,
             Foreground = GetThemeBrush("TextFillColorSecondaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
         });
         var pendingOps = _cache.GetPendingOpCount();
         var lastSync = _cache.GetSyncValue("last_sync_at") ?? "—";
@@ -195,6 +220,7 @@ public sealed partial class MainWindow
             Text = $"Last sync: {lastSync} · Pending offline ops: {pendingOps}",
             FontSize = 12,
             Foreground = GetThemeBrush("TextFillColorTertiaryBrush"),
+            TextWrapping = TextWrapping.Wrap,
         });
 
         var accountActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Margin = new Thickness(0, 6, 0, 0) };
@@ -214,6 +240,9 @@ public sealed partial class MainWindow
         var signOutBtn = new Button { Content = Loc.Get("SignOut") };
         signOutBtn.Click += async (_, _) =>
         {
+            signOutBtn.IsEnabled = false;
+            // Stop playback before clearing mirror so final play flush cannot enqueue into the next session.
+            _player.StopAndClear();
             try { await _api.LogoutAsync(); } catch { _tokens.Clear(); }
             _cache.ClearMirror();
             ShowAuthView();
@@ -231,17 +260,21 @@ public sealed partial class MainWindow
         storagePanel.Children.Add(new TextBlock { Text = $"Auto-cache: {AudioQualityFormatter.FormatBytes(stats.AutoCacheBytes)} ({stats.AutoCacheCount} tracks)", Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
         storagePanel.Children.Add(new TextBlock { Text = $"Covers & artist images: {AudioQualityFormatter.FormatBytes(stats.CoverCacheBytes)} ({stats.CoverCacheCount} files)", Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
 
-        var limitMb = Math.Clamp(_settings.Data.MaxAutoCacheBytes / (1024.0 * 1024.0), 500, 20480);
+        var minMb = AppSettingsStore.MinAutoCacheBytes / (1024.0 * 1024.0);
+        var maxMb = AppSettingsStore.MaxAutoCacheBytes / (1024.0 * 1024.0);
+        var limitMb = Math.Clamp(_settings.Data.MaxAutoCacheBytes / (1024.0 * 1024.0), minMb, maxMb);
         var limitLabel = new TextBlock { Text = $"{Loc.Get("AutoCacheLimit")}: {AudioQualityFormatter.FormatBytes(_settings.Data.MaxAutoCacheBytes)}" };
-        var limitSlider = new Slider { Minimum = 500, Maximum = 20480, StepFrequency = 500, Value = limitMb };
+        var limitSlider = new Slider { Minimum = minMb, Maximum = maxMb, StepFrequency = 500, Value = limitMb };
         limitSlider.ValueChanged += (_, args) =>
         {
+            if (!double.IsFinite(args.NewValue)) return;
             var bytes = (long)Math.Round(args.NewValue) * 1024L * 1024L;
             _settings.Data.MaxAutoCacheBytes = bytes;
             _player.MaxAutoCacheBytes = bytes;
             limitLabel.Text = $"{Loc.Get("AutoCacheLimit")}: {AudioQualityFormatter.FormatBytes(bytes)}";
-            _settings.Save();
         };
+        limitSlider.PointerCaptureLost += (_, _) => _settings.Save();
+        limitSlider.LostFocus += (_, _) => _settings.Save();
         storagePanel.Children.Add(limitLabel);
         storagePanel.Children.Add(limitSlider);
 
@@ -339,6 +372,14 @@ public sealed partial class MainWindow
         {
             var sessions = await _api.GetSessionsAsync();
             if (version != Interlocked.Read(ref _settingsRenderVersion)) return;
+            if (sessions.Count == 0)
+            {
+                sessionsPanel.Children.Add(new TextBlock
+                {
+                    Text = Loc.Get("NoSessions"),
+                    Foreground = GetThemeBrush("TextFillColorSecondaryBrush"),
+                });
+            }
             foreach (var s in sessions)
             {
                 var row = new Grid { ColumnSpacing = 12 };
@@ -347,8 +388,8 @@ public sealed partial class MainWindow
 
                 var info = new StackPanel { Spacing = 1 };
                 var title = s.IsCurrent ? $"{s.DeviceName} · {Loc.Get("CurrentDevice")}" : s.DeviceName;
-                info.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold });
-                info.Children.Add(new TextBlock { Text = $"{s.Platform} · last used {s.LastUsedAt}", FontSize = 12, Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
+                info.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap });
+                info.Children.Add(new TextBlock { Text = $"{s.Platform} · last used {s.LastUsedAt}", FontSize = 12, Foreground = GetThemeBrush("TextFillColorSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
                 Grid.SetColumn(info, 0);
                 row.Children.Add(info);
 
@@ -356,11 +397,14 @@ public sealed partial class MainWindow
                 var isCurrent = s.IsCurrent;
                 revokeBtn.Click += async (_, _) =>
                 {
+                    revokeBtn.IsEnabled = false;
                     try
                     {
                         await _api.RevokeSessionAsync(s.Id);
                         if (isCurrent)
                         {
+                            _player.StopAndClear();
+                            _cache.ClearMirror();
                             _tokens.Clear();
                             ShowAuthView();
                         }
@@ -371,6 +415,7 @@ public sealed partial class MainWindow
                     }
                     catch (Exception ex)
                     {
+                        revokeBtn.IsEnabled = true;
                         ShowStatus(ex.Message, InfoBarSeverity.Error);
                     }
                 };
@@ -381,7 +426,8 @@ public sealed partial class MainWindow
         }
         catch (Exception ex)
         {
-            sessionsPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = GetThemeBrush("TextFillColorSecondaryBrush") });
+            if (version != Interlocked.Read(ref _settingsRenderVersion)) return;
+            sessionsPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = GetThemeBrush("TextFillColorSecondaryBrush"), TextWrapping = TextWrapping.Wrap });
         }
         SettingsContent.Children.Add(MakeCard(sessionsPanel));
     }

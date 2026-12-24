@@ -112,10 +112,11 @@ public sealed class AuthTokenManager : IDisposable
 
             var versionBeforeRefresh = Interlocked.Read(ref _sessionVersion);
             var endpoint = new Uri(new Uri(latest.ServerUrl), "api/v1/auth/refresh");
+            // Never cancel the refresh exchange with caller ct so a rotated refresh token is not lost mid-flight.
             using var res = await _refreshClient.PostAsJsonAsync(
                 endpoint,
                 new { refreshToken = latest.RefreshToken },
-                ct).ConfigureAwait(false);
+                CancellationToken.None).ConfigureAwait(false);
 
             if (res.StatusCode == HttpStatusCode.Unauthorized)
             {
@@ -132,7 +133,7 @@ public sealed class AuthTokenManager : IDisposable
                 return null;
             }
 
-            var payload = await res.Content.ReadFromJsonAsync<AuthTokensResponse>(cancellationToken: ct).ConfigureAwait(false);
+            var payload = await res.Content.ReadFromJsonAsync<AuthTokensResponse>(cancellationToken: CancellationToken.None).ConfigureAwait(false);
             if (payload is null) return null;
 
             // Avoid resurrecting a session if the user logged out or switched accounts mid-refresh.
@@ -193,16 +194,15 @@ public sealed class AuthDelegatingHandler : DelegatingHandler
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
 
+        if (request.Content is not null)
+        {
+            await request.Content.LoadIntoBufferAsync(ct).ConfigureAwait(false);
+        }
+
         var response = await base.SendAsync(request, ct).ConfigureAwait(false);
         if (response.StatusCode != HttpStatusCode.Unauthorized || string.IsNullOrEmpty(token))
         {
             return response;
-        }
-
-        // Refresh once and retry safely if the body can be buffered/is empty.
-        if (request.Content is not null)
-        {
-            await request.Content.LoadIntoBufferAsync().ConfigureAwait(false);
         }
 
         var refreshed = await _tokens.GetValidAccessTokenAsync(forceRefresh: true, ct).ConfigureAwait(false);

@@ -1,4 +1,5 @@
 import { SqliteDb } from './client';
+import { backfillTrackArtists, collapseParentheticalArtistAliases, splitKnownCollaborations, mergeDuplicateAlbums } from '../utils/artists';
 
 interface Migration {
   version: number;
@@ -200,6 +201,35 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    name: 'add_track_artists',
+    sql: `
+      CREATE TABLE IF NOT EXISTS track_artists (
+        track_id  TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        artist_id TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+        position  INTEGER NOT NULL,
+        PRIMARY KEY (track_id, artist_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_track_artists_artist ON track_artists(artist_id);
+      CREATE INDEX IF NOT EXISTS idx_track_artists_track ON track_artists(track_id);
+    `,
+  },
+  {
+    version: 3,
+    name: 'split_comma_artists_and_merge_albums',
+    sql: `SELECT 1;`,
+  },
+  {
+    version: 4,
+    name: 'collapse_artist_parens_and_merge_albums_v2',
+    sql: `SELECT 1;`,
+  },
+  {
+    version: 5,
+    name: 'split_known_ampersand_collabs_and_merge',
+    sql: `SELECT 1;`,
+  },
 ];
 
 export function runMigrations(db: SqliteDb): void {
@@ -216,6 +246,7 @@ export function runMigrations(db: SqliteDb): void {
       .map((r) => r.version)
   );
 
+  const newlyApplied = new Set<number>();
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.version)) continue;
     const apply = db.transaction(() => {
@@ -224,5 +255,14 @@ export function runMigrations(db: SqliteDb): void {
         .run(migration.version, migration.name, new Date().toISOString());
     });
     apply();
+    newlyApplied.add(migration.version);
+  }
+
+  const runRefresh = newlyApplied.has(3) || newlyApplied.has(4) || newlyApplied.has(5);
+  backfillTrackArtists(db, runRefresh);
+  if (runRefresh) {
+    collapseParentheticalArtistAliases(db);
+    splitKnownCollaborations(db);
+    mergeDuplicateAlbums(db);
   }
 }

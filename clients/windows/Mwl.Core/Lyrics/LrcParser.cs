@@ -5,7 +5,7 @@ namespace Mwl.Core.Lyrics;
 
 public static partial class LrcParser
 {
-    [GeneratedRegex(@"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")]
+    [GeneratedRegex(@"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")]
     private static partial Regex TimestampRegex();
 
     [GeneratedRegex(@"^\[(ar|ti|al|au|by|length|re|ve|id):.*\]$", RegexOptions.IgnoreCase)]
@@ -21,24 +21,30 @@ public static partial class LrcParser
             return new ParsedLyrics(false, []);
         }
 
-        var lines = raw.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-        var offsetMs = 0;
-        var syncedLines = new List<LrcLine>();
+        var cleaned = raw.TrimStart('\uFEFF');
+        var lines = cleaned.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        long offsetMs = 0;
+        var syncedEntries = new List<(long TotalMs, string Text)>();
         var plainLines = new List<string>();
+
+        // Scan offset tags across the full file first so trailing [offset:...] tags apply globally.
+        foreach (var rawLine in lines)
+        {
+            var trimmed = rawLine.Trim();
+            if (trimmed.Length == 0) continue;
+            var offsetMatch = OffsetTagRegex().Match(trimmed);
+            if (offsetMatch.Success && long.TryParse(offsetMatch.Groups[1].Value, out var parsedOffset))
+            {
+                offsetMs = Math.Clamp(parsedOffset, int.MinValue, int.MaxValue);
+            }
+        }
 
         foreach (var rawLine in lines)
         {
             var trimmed = rawLine.Trim();
             if (trimmed.Length == 0) continue;
 
-            var offsetMatch = OffsetTagRegex().Match(trimmed);
-            if (offsetMatch.Success && int.TryParse(offsetMatch.Groups[1].Value, out var parsedOffset))
-            {
-                offsetMs = parsedOffset;
-                continue;
-            }
-
-            if (MetaTagRegex().IsMatch(trimmed))
+            if (OffsetTagRegex().IsMatch(trimmed) || MetaTagRegex().IsMatch(trimmed))
             {
                 continue;
             }
@@ -49,19 +55,20 @@ public static partial class LrcParser
                 var text = TimestampRegex().Replace(trimmed, string.Empty).Trim();
                 foreach (Match m in matches)
                 {
-                    var minutes = int.Parse(m.Groups[1].Value);
-                    var seconds = int.Parse(m.Groups[2].Value);
+                    var minutes = long.Parse(m.Groups[1].Value);
+                    var seconds = long.Parse(m.Groups[2].Value);
                     var fracStr = m.Groups[3].Value;
                     var ms = fracStr.Length switch
                     {
-                        0 => 0,
-                        1 => int.Parse(fracStr) * 100,
-                        2 => int.Parse(fracStr) * 10,
-                        _ => int.Parse(fracStr[..3]),
+                        0 => 0L,
+                        1 => long.Parse(fracStr) * 100L,
+                        2 => long.Parse(fracStr) * 10L,
+                        _ => long.Parse(fracStr[..3]),
                     };
 
-                    var totalMs = Math.Max(0, ((minutes * 60 + seconds) * 1000) + ms - offsetMs);
-                    syncedLines.Add(new LrcLine(TimeSpan.FromMilliseconds(totalMs), text));
+                    var rawMs = ((minutes * 60L) + seconds) * 1000L + ms;
+                    var totalMs = Math.Max(0L, rawMs - offsetMs);
+                    syncedEntries.Add((totalMs, text));
                 }
             }
             else
@@ -70,10 +77,13 @@ public static partial class LrcParser
             }
         }
 
-        if (syncedLines.Count > 0)
+        if (syncedEntries.Count > 0)
         {
-            syncedLines.Sort((a, b) => a.Time.CompareTo(b.Time));
-            return new ParsedLyrics(true, syncedLines);
+            var sorted = syncedEntries
+                .OrderBy(e => e.TotalMs)
+                .Select(e => new LrcLine(TimeSpan.FromMilliseconds(e.TotalMs), e.Text))
+                .ToList();
+            return new ParsedLyrics(true, sorted);
         }
 
         return new ParsedLyrics(

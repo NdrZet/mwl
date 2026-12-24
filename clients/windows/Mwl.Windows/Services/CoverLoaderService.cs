@@ -31,7 +31,8 @@ public sealed class CoverLoaderService : IDisposable
         _externalHttp = new HttpClient(new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-            AllowAutoRedirect = false,
+            AllowAutoRedirect = true,
+            MaxAutomaticRedirections = 5,
         })
         {
             Timeout = TimeSpan.FromSeconds(15),
@@ -63,6 +64,20 @@ public sealed class CoverLoaderService : IDisposable
             coverHash,
             size,
             token => _api.GetAlbumCoverBytesAsync(albumId, size, token),
+            ct);
+    }
+
+    public Task<string?> GetCachedOrFetchArtistCoverPathAsync(
+        string artistId,
+        string? coverHash,
+        string size = "thumb",
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(coverHash)) return Task.FromResult<string?>(null);
+        return GetOrFetchPathAsync(
+            coverHash,
+            size,
+            token => _api.GetArtistCoverBytesAsync(artistId, size, token),
             ct);
     }
 

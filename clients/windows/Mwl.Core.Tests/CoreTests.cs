@@ -58,6 +58,24 @@ public class LrcParserTests
         Assert.Equal(2, parsed.Lines.Count);
         Assert.Equal(-1, LrcParser.FindActiveIndex(parsed, TimeSpan.FromMinutes(1)));
     }
+
+    [Fact]
+    public void HandlesBomTrailingOffsetInvalidSecondsDuplicateTimestampsAndExtremeOffset()
+    {
+        const string raw = "\uFEFF[00:05.00]First\n[00:05.00]Second\n[00:65.00]Invalid seconds\n[offset:1000]\n";
+        var parsed = LrcParser.Parse(raw);
+        Assert.True(parsed.IsSynced);
+        Assert.Equal(2, parsed.Lines.Count);
+        Assert.Equal(TimeSpan.FromMilliseconds(4000), parsed.Lines[0].Time);
+        Assert.Equal("First", parsed.Lines[0].Text);
+        Assert.Equal(TimeSpan.FromMilliseconds(4000), parsed.Lines[1].Time);
+        Assert.Equal("Second", parsed.Lines[1].Text);
+
+        var extreme = LrcParser.Parse("[00:01.00]Line\n[offset:-2147483648]");
+        Assert.True(extreme.IsSynced);
+        Assert.Single(extreme.Lines);
+        Assert.Equal(TimeSpan.FromMilliseconds(1000L + 2147483648L), extreme.Lines[0].Time);
+    }
 }
 
 public class AuthAndApiTests

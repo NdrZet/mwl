@@ -109,9 +109,12 @@ public static class Romanizer
 
             if (KanaMap.TryGetValue(norm, out var romKana))
             {
-                if (sokuon && romKana.Length > 0 && !IsLatinVowel(romKana[0]))
+                if (sokuon)
                 {
-                    sb.Append(romKana[0] == 'c' ? 't' : romKana[0]);
+                    if (romKana.Length > 0 && !IsLatinVowel(romKana[0]) && romKana[0] != 'n')
+                    {
+                        sb.Append(romKana[0] == 'c' ? 't' : romKana[0]);
+                    }
                     sokuon = false;
                 }
                 sb.Append(romKana);

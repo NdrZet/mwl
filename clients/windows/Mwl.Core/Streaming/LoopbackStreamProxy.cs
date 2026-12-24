@@ -41,6 +41,7 @@ public sealed class LoopbackStreamProxy : IDisposable
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        CleanupStaleProxyPartFiles(_cache.TracksDirectory);
         _acceptLoop = Task.Run(() => AcceptLoopAsync(_cts.Token));
     }
 
@@ -49,6 +50,35 @@ public sealed class LoopbackStreamProxy : IDisposable
         _tracks[track.Id] = track;
         var encodedId = Uri.EscapeDataString(track.Id);
         return new Uri($"http://127.0.0.1:{Port}/stream/{_secret}/{encodedId}");
+    }
+
+    public void ClearTrackRegistry() => _tracks.Clear();
+
+    private static void CleanupStaleProxyPartFiles(string tracksDir)
+    {
+        try
+        {
+            if (!Directory.Exists(tracksDir)) return;
+            var cutoff = DateTime.UtcNow.AddMinutes(-5);
+            foreach (var file in Directory.EnumerateFiles(tracksDir, "*.proxy.part"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) < cutoff)
+                    {
+                        File.Delete(file);
+                    }
+                }
+                catch
+                {
+                    // Ignore files held by another live proxy instance.
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort startup cleanup.
+        }
     }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
@@ -84,16 +114,32 @@ public sealed class LoopbackStreamProxy : IDisposable
         {
             client.NoDelay = true;
             await using var stream = client.GetStream();
-            using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            CancellationTokenSource reqCts;
+            try
+            {
+                if (serverCt.IsCancellationRequested) return;
+                reqCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            using var _ = reqCts;
             var headersSent = false;
             var isHead = false;
 
             try
             {
                 var parsed = await ReadHttpRequestAsync(stream, reqCts.Token).ConfigureAwait(false);
-                if (parsed is null) return;
+                if (parsed.HeadersTooLarge)
+                {
+                    headersSent = true;
+                    await WriteSimpleResponseAsync(stream, 431, "Request Header Fields Too Large", "text/plain", [], isHead: false, reqCts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (parsed.Request is null) return;
 
-                var (method, target, headers) = parsed.Value;
+                var (method, target, headers) = parsed.Request.Value;
                 if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
                     && !string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
                 {
@@ -126,9 +172,8 @@ public sealed class LoopbackStreamProxy : IDisposable
                 var cached = _cache.GetValidTrack(trackId, trackMeta?.ContentEtag, allowStalePinned: true);
                 if (cached is not null)
                 {
-                    headersSent = true;
-                    await ServeLocalFileAsync(stream, cached.LocalFilePath, trackMeta?.MimeType ?? "application/octet-stream", cached.ContentEtag, rangeHeader, isHead, reqCts.Token).ConfigureAwait(false);
-                    return;
+                    var served = await ServeLocalFileAsync(stream, cached.LocalFilePath, trackMeta?.MimeType ?? "application/octet-stream", cached.ContentEtag, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
+                    if (served) return;
                 }
 
                 await ProxyUpstreamAsync(stream, trackId, trackMeta, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
@@ -285,10 +330,11 @@ public sealed class LoopbackStreamProxy : IDisposable
                     var finalPath = _cache.GetTrackTargetPath(trackMeta);
                     try
                     {
-                        File.Move(tempPartPath, finalPath, overwrite: true);
-                        _cache.PutTrack(trackMeta.Id, finalPath, bytesCopied, actualEtag, isPinned: false);
-                        _cache.EvictAutoCache(MaxAutoCacheBytes);
-                        tempPartPath = null;
+                        if (_cache.TryPutAutoCacheTrack(trackMeta.Id, tempPartPath, finalPath, bytesCopied, actualEtag))
+                        {
+                            _cache.EvictAutoCache(MaxAutoCacheBytes);
+                            tempPartPath = null;
+                        }
                     }
                     catch
                     {
@@ -332,17 +378,31 @@ public sealed class LoopbackStreamProxy : IDisposable
         return false;
     }
 
-    private static async Task ServeLocalFileAsync(
+    private static async Task<bool> ServeLocalFileAsync(
         NetworkStream clientStream,
         string localPath,
         string contentType,
         string contentEtag,
         string? rangeHeader,
         bool isHead,
+        Action markHeadersSent,
         CancellationToken ct)
     {
-        var fileInfo = new FileInfo(localPath);
-        var fileSize = fileInfo.Length;
+        FileStream? fs = null;
+        long fileSize;
+        try
+        {
+            // Open before sending headers so a file evicted mid-request falls back cleanly to upstream.
+            fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, useAsync: true);
+            fileSize = fs.Length;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            if (fs is not null) await fs.DisposeAsync().ConfigureAwait(false);
+            return false;
+        }
+
+        await using var ownedStream = fs;
 
         long start = 0;
         long end = fileSize - 1;
@@ -350,13 +410,18 @@ public sealed class LoopbackStreamProxy : IDisposable
 
         if (!string.IsNullOrWhiteSpace(rangeHeader))
         {
-            if (!TryParseByteRange(rangeHeader, fileSize, out start, out end))
+            var rangeResult = ParseByteRange(rangeHeader, fileSize, out start, out end);
+            if (rangeResult == ByteRangeResult.Unsatisfiable)
             {
                 var sb416 = $"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{fileSize}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                markHeadersSent();
                 await clientStream.WriteAsync(Encoding.ASCII.GetBytes(sb416), ct).ConfigureAwait(false);
-                return;
+                return true;
             }
-            isPartial = true;
+            if (rangeResult == ByteRangeResult.Partial)
+            {
+                isPartial = true;
+            }
         }
 
         var chunkLength = fileSize == 0 ? 0 : end - start + 1;
@@ -376,72 +441,91 @@ public sealed class LoopbackStreamProxy : IDisposable
         }
         sb.Append("Connection: close\r\n\r\n");
 
+        markHeadersSent();
         await clientStream.WriteAsync(Encoding.ASCII.GetBytes(sb.ToString()), ct).ConfigureAwait(false);
         if (isHead || chunkLength <= 0)
         {
             await clientStream.FlushAsync(ct).ConfigureAwait(false);
-            return;
+            return true;
         }
 
-        await using var fs = new FileStream(localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, useAsync: true);
-        if (start > 0) fs.Seek(start, SeekOrigin.Begin);
+        if (start > 0) ownedStream.Seek(start, SeekOrigin.Begin);
 
         var remaining = chunkLength;
         var buffer = new byte[65536];
         while (remaining > 0)
         {
             var toRead = (int)Math.Min(buffer.Length, remaining);
-            var read = await fs.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            var read = await ownedStream.ReadAsync(buffer.AsMemory(0, toRead), ct).ConfigureAwait(false);
             if (read <= 0) break;
             await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
             remaining -= read;
         }
         await clientStream.FlushAsync(ct).ConfigureAwait(false);
+        return true;
     }
 
-    private static bool TryParseByteRange(string header, long fileSize, out long start, out long end)
+    private enum ByteRangeResult
+    {
+        Ignore,
+        Partial,
+        Unsatisfiable,
+    }
+
+    private static ByteRangeResult ParseByteRange(string header, long fileSize, out long start, out long end)
     {
         start = 0;
         end = Math.Max(0, fileSize - 1);
         var trimmed = header.Trim();
-        if (!trimmed.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase) || fileSize <= 0)
+        // Per RFC 9110, ignore unknown range units and multi-range requests (serve 200 full representation).
+        if (!trimmed.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
         {
-            return false;
+            return ByteRangeResult.Ignore;
         }
 
-        var spec = trimmed[6..].Split(',', 2)[0].Trim();
+        var spec = trimmed[6..].Trim();
+        if (spec.Contains(','))
+        {
+            return ByteRangeResult.Ignore;
+        }
+
+        if (fileSize <= 0)
+        {
+            return ByteRangeResult.Unsatisfiable;
+        }
+
         var dash = spec.IndexOf('-');
-        if (dash < 0) return false;
+        if (dash < 0) return ByteRangeResult.Unsatisfiable;
 
         var left = spec[..dash].Trim();
         var right = spec[(dash + 1)..].Trim();
-        if (left.Length == 0 && right.Length == 0) return false;
+        if (left.Length == 0 && right.Length == 0) return ByteRangeResult.Unsatisfiable;
 
         if (left.Length == 0)
         {
             if (!long.TryParse(right, NumberStyles.None, CultureInfo.InvariantCulture, out var suffix) || suffix <= 0)
-                return false;
+                return ByteRangeResult.Unsatisfiable;
             start = Math.Max(0, fileSize - suffix);
             end = fileSize - 1;
-            return true;
+            return ByteRangeResult.Partial;
         }
 
         if (!long.TryParse(left, NumberStyles.None, CultureInfo.InvariantCulture, out start) || start >= fileSize)
-            return false;
+            return ByteRangeResult.Unsatisfiable;
 
         if (right.Length == 0)
         {
             end = fileSize - 1;
-            return true;
+            return ByteRangeResult.Partial;
         }
 
         if (!long.TryParse(right, NumberStyles.None, CultureInfo.InvariantCulture, out end))
-            return false;
+            return ByteRangeResult.Unsatisfiable;
         end = Math.Min(end, fileSize - 1);
-        return end >= start;
+        return end >= start ? ByteRangeResult.Partial : ByteRangeResult.Unsatisfiable;
     }
 
-    private static async Task<(string Method, string Target, Dictionary<string, string> Headers)?> ReadHttpRequestAsync(
+    private static async Task<((string Method, string Target, Dictionary<string, string> Headers)? Request, bool HeadersTooLarge)> ReadHttpRequestAsync(
         NetworkStream stream,
         CancellationToken ct)
     {
@@ -452,19 +536,19 @@ public sealed class LoopbackStreamProxy : IDisposable
         while (filled < buffer.Length)
         {
             var read = await stream.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), ct).ConfigureAwait(false);
-            if (read <= 0) return null;
+            if (read <= 0) return (null, false);
             filled += read;
             headerEnd = FindHeaderTerminator(buffer.AsSpan(0, filled));
             if (headerEnd >= 0) break;
         }
 
-        if (headerEnd < 0) return null;
+        if (headerEnd < 0) return (null, true);
         var raw = Encoding.ASCII.GetString(buffer, 0, headerEnd);
         var lines = raw.Split("\r\n");
-        if (lines.Length == 0) return null;
+        if (lines.Length == 0) return (null, false);
 
         var reqParts = lines[0].Split(' ', 3);
-        if (reqParts.Length < 2) return null;
+        if (reqParts.Length < 2) return (null, false);
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (var i = 1; i < lines.Length; i++)
@@ -476,7 +560,7 @@ public sealed class LoopbackStreamProxy : IDisposable
             headers[name] = value;
         }
 
-        return (reqParts[0], reqParts[1], headers);
+        return ((reqParts[0], reqParts[1], headers), false);
     }
 
     private static int FindHeaderTerminator(ReadOnlySpan<byte> data)

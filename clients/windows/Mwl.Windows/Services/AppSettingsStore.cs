@@ -36,6 +36,11 @@ public sealed class AppSettingsData
 
 public sealed class AppSettingsStore
 {
+    public const long MinAutoCacheBytes = 500L * 1024 * 1024;
+    public const long MaxAutoCacheBytes = 20L * 1024 * 1024 * 1024;
+    public const long MinCoverCacheBytes = 50L * 1024 * 1024;
+    public const long MaxCoverCacheBytes = 2L * 1024 * 1024 * 1024;
+
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "MWL.PrivateMusic";
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -54,28 +59,33 @@ public sealed class AppSettingsStore
 
     private AppSettingsData Load()
     {
-        try
+        lock (_gate)
         {
             if (!File.Exists(_settingsPath)) return new AppSettingsData();
-            var json = File.ReadAllText(_settingsPath);
-            var parsed = JsonSerializer.Deserialize<AppSettingsData>(json);
-            if (parsed is null) return new AppSettingsData();
+            try
+            {
+                var json = File.ReadAllText(_settingsPath);
+                var parsed = JsonSerializer.Deserialize<AppSettingsData>(json);
+                if (parsed is null) return new AppSettingsData();
 
-            parsed.Volume = double.IsFinite(parsed.Volume) ? Math.Clamp(parsed.Volume, 0.0, 1.0) : 0.5;
-            parsed.LastNonZeroVolume = double.IsFinite(parsed.LastNonZeroVolume) && parsed.LastNonZeroVolume > 0.01
-                ? Math.Clamp(parsed.LastNonZeroVolume, 0.01, 1.0)
-                : 0.5;
-            parsed.MaxAutoCacheBytes = Math.Clamp(parsed.MaxAutoCacheBytes, 500L * 1024 * 1024, 20L * 1024 * 1024 * 1024);
-            parsed.MaxCoverCacheBytes = Math.Clamp(parsed.MaxCoverCacheBytes, 50L * 1024 * 1024, 2L * 1024 * 1024 * 1024);
-            parsed.WindowWidth = Math.Max(960, parsed.WindowWidth);
-            parsed.WindowHeight = Math.Max(600, parsed.WindowHeight);
-            parsed.LastQueue ??= [];
-            parsed.LastOriginalQueue ??= [];
-            return parsed;
-        }
-        catch
-        {
-            return new AppSettingsData();
+                parsed.Volume = double.IsFinite(parsed.Volume) ? Math.Clamp(parsed.Volume, 0.0, 1.0) : 0.5;
+                parsed.LastNonZeroVolume = double.IsFinite(parsed.LastNonZeroVolume) && parsed.LastNonZeroVolume > 0.01
+                    ? Math.Clamp(parsed.LastNonZeroVolume, 0.01, 1.0)
+                    : 0.5;
+                parsed.MaxAutoCacheBytes = Math.Clamp(parsed.MaxAutoCacheBytes, MinAutoCacheBytes, MaxAutoCacheBytes);
+                parsed.MaxCoverCacheBytes = Math.Clamp(parsed.MaxCoverCacheBytes, MinCoverCacheBytes, MaxCoverCacheBytes);
+                parsed.WindowWidth = Math.Max(960, parsed.WindowWidth);
+                parsed.WindowHeight = Math.Max(600, parsed.WindowHeight);
+                parsed.LastQueue ??= [];
+                parsed.LastOriginalQueue ??= [];
+                return parsed;
+            }
+            catch
+            {
+                // Preserve corrupt settings for diagnostics instead of silently overwriting them.
+                try { File.Copy(_settingsPath, $"{_settingsPath}.corrupt", overwrite: true); } catch { }
+                return new AppSettingsData();
+            }
         }
     }
 
@@ -86,8 +96,12 @@ public sealed class AppSettingsStore
             try
             {
                 var tmpPath = $"{_settingsPath}.tmp";
-                var json = JsonSerializer.Serialize(Data, JsonOpts);
-                File.WriteAllText(tmpPath, json);
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(Data, JsonOpts);
+                using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes);
+                    fs.Flush(flushToDisk: true);
+                }
                 File.Move(tmpPath, _settingsPath, overwrite: true);
             }
             catch

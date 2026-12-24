@@ -11,10 +11,13 @@ public sealed record PlaybackQueueSnapshot(
 
 public sealed class PlaybackQueueManager
 {
+    private sealed record QueueEntry(long EntryId, TrackDto Track);
+
     private readonly Lock _gate = new();
     private readonly Random _rng;
-    private List<TrackDto> _original = [];
-    private List<TrackDto> _active = [];
+    private long _nextEntryId;
+    private List<QueueEntry> _original = [];
+    private List<QueueEntry> _active = [];
     private int _currentIndex = -1;
     private bool _shuffle;
     private QueueRepeatMode _repeat = QueueRepeatMode.Off;
@@ -26,7 +29,7 @@ public sealed class PlaybackQueueManager
 
     public IReadOnlyList<TrackDto> Items
     {
-        get { lock (_gate) return _active.ToList(); }
+        get { lock (_gate) return _active.Select(e => e.Track).ToList(); }
     }
 
     public int Count
@@ -45,7 +48,7 @@ public sealed class PlaybackQueueManager
         {
             lock (_gate)
             {
-                return _currentIndex >= 0 && _currentIndex < _active.Count ? _active[_currentIndex] : null;
+                return CurrentTrackLocked();
             }
         }
     }
@@ -65,7 +68,7 @@ public sealed class PlaybackQueueManager
     {
         lock (_gate)
         {
-            _original = tracks.ToList();
+            _original = tracks.Select(CreateEntryLocked).ToList();
             if (_original.Count == 0)
             {
                 _active = [];
@@ -75,7 +78,7 @@ public sealed class PlaybackQueueManager
 
             if (_shuffle)
             {
-                var startIdx = startTrackId is null ? -1 : _original.FindIndex(t => t.Id == startTrackId);
+                var startIdx = startTrackId is null ? -1 : _original.FindIndex(e => e.Track.Id == startTrackId);
                 if (startIdx >= 0)
                 {
                     var current = _original[startIdx];
@@ -96,7 +99,7 @@ public sealed class PlaybackQueueManager
                 _active = _original.ToList();
                 _currentIndex = startTrackId is null
                     ? 0
-                    : Math.Max(0, _active.FindIndex(t => t.Id == startTrackId));
+                    : Math.Max(0, _active.FindIndex(e => e.Track.Id == startTrackId));
             }
         }
     }
@@ -107,32 +110,34 @@ public sealed class PlaybackQueueManager
         {
             if (queue is not null)
             {
-                _original = queue.ToList();
-                if (!_original.Any(t => t.Id == track.Id))
+                _original = queue.Select(CreateEntryLocked).ToList();
+                if (!_original.Any(e => e.Track.Id == track.Id))
                 {
-                    _original.Add(track);
+                    _original.Add(CreateEntryLocked(track));
                 }
                 if (_shuffle)
                 {
-                    var targetIdx = _original.FindIndex(t => t.Id == track.Id);
+                    var targetIdx = _original.FindIndex(e => e.Track.Id == track.Id);
+                    var current = _original[targetIdx];
                     var rest = _original.Where((_, i) => i != targetIdx).ToList();
                     ShuffleInPlace(rest);
-                    _active = [track, .. rest];
+                    _active = [current, .. rest];
                     _currentIndex = 0;
                 }
                 else
                 {
                     _active = _original.ToList();
-                    _currentIndex = _active.FindIndex(t => t.Id == track.Id);
+                    _currentIndex = _active.FindIndex(e => e.Track.Id == track.Id);
                 }
                 return CurrentTrackLocked();
             }
 
-            var idx = _active.FindIndex(t => t.Id == track.Id);
+            var idx = _active.FindIndex(e => e.Track.Id == track.Id);
             if (idx < 0)
             {
-                _original.Add(track);
-                _active.Add(track);
+                var entry = CreateEntryLocked(track);
+                _original.Add(entry);
+                _active.Add(entry);
                 idx = _active.Count - 1;
             }
             _currentIndex = idx;
@@ -146,7 +151,7 @@ public sealed class PlaybackQueueManager
         {
             if (index < 0 || index >= _active.Count) return null;
             _currentIndex = index;
-            return _active[_currentIndex];
+            return _active[_currentIndex].Track;
         }
     }
 
@@ -158,22 +163,22 @@ public sealed class PlaybackQueueManager
             _shuffle = enabled;
             if (_active.Count <= 1) return;
 
-            var current = CurrentTrackLocked();
+            var currentEntry = CurrentEntryLocked();
             if (enabled)
             {
-                var rest = current is null
+                var rest = currentEntry is null
                     ? _active.ToList()
                     : _active.Where((_, i) => i != _currentIndex).ToList();
                 ShuffleInPlace(rest);
-                _active = current is null ? rest : [current, .. rest];
-                _currentIndex = current is null ? -1 : 0;
+                _active = currentEntry is null ? rest : [currentEntry, .. rest];
+                _currentIndex = currentEntry is null ? -1 : 0;
             }
             else
             {
                 _active = _original.ToList();
-                _currentIndex = current is null
+                _currentIndex = currentEntry is null
                     ? -1
-                    : Math.Max(0, _active.FindIndex(t => t.Id == current.Id));
+                    : Math.Max(0, _active.FindIndex(e => e.EntryId == currentEntry.EntryId));
             }
         }
     }
@@ -196,19 +201,24 @@ public sealed class PlaybackQueueManager
     {
         lock (_gate)
         {
+            var entry = CreateEntryLocked(track);
             if (_active.Count == 0)
             {
-                _original = [track];
-                _active = [track];
+                _original = [entry];
+                _active = [entry];
                 _currentIndex = 0;
                 return;
             }
 
             var insertAt = Math.Clamp(_currentIndex + 1, 0, _active.Count);
-            _active.Insert(insertAt, track);
-            if (!_original.Any(t => t.Id == track.Id))
+            _active.Insert(insertAt, entry);
+            if (!_shuffle)
             {
-                _original.Add(track);
+                _original = _active.ToList();
+            }
+            else
+            {
+                _original.Add(entry);
             }
         }
     }
@@ -217,8 +227,9 @@ public sealed class PlaybackQueueManager
     {
         lock (_gate)
         {
-            _active.Add(track);
-            _original.Add(track);
+            var entry = CreateEntryLocked(track);
+            _active.Add(entry);
+            _original.Add(entry);
             if (_currentIndex < 0) _currentIndex = 0;
         }
     }
@@ -230,7 +241,7 @@ public sealed class PlaybackQueueManager
             if (index < 0 || index >= _active.Count) return false;
             var removed = _active[index];
             _active.RemoveAt(index);
-            var origIdx = _original.FindIndex(t => t.Id == removed.Id);
+            var origIdx = _original.FindIndex(e => e.EntryId == removed.EntryId);
             if (origIdx >= 0) _original.RemoveAt(origIdx);
 
             if (_active.Count == 0)
@@ -242,10 +253,16 @@ public sealed class PlaybackQueueManager
             if (index < _currentIndex)
             {
                 _currentIndex--;
+                return false;
             }
-            else if (index == _currentIndex)
+
+            if (index == _currentIndex)
             {
-                _currentIndex = Math.Min(_currentIndex, _active.Count - 1);
+                if (index >= _active.Count)
+                {
+                    // Removed the last track while others remain; stop playback instead of jumping backward.
+                    _currentIndex = -1;
+                }
                 return true;
             }
             return false;
@@ -263,6 +280,11 @@ public sealed class PlaybackQueueManager
             var item = _active[fromIndex];
             _active.RemoveAt(fromIndex);
             _active.Insert(toIndex, item);
+
+            if (!_shuffle)
+            {
+                _original = _active.ToList();
+            }
 
             if (_currentIndex == fromIndex)
             {
@@ -295,11 +317,11 @@ public sealed class PlaybackQueueManager
         {
             for (var i = 0; i < _active.Count; i++)
             {
-                if (_active[i].Id == updated.Id) _active[i] = updated;
+                if (_active[i].Track.Id == updated.Id) _active[i] = _active[i] with { Track = updated };
             }
             for (var i = 0; i < _original.Count; i++)
             {
-                if (_original[i].Id == updated.Id) _original[i] = updated;
+                if (_original[i].Track.Id == updated.Id) _original[i] = _original[i] with { Track = updated };
             }
         }
     }
@@ -315,8 +337,10 @@ public sealed class PlaybackQueueManager
             }
 
             var nextIdx = _currentIndex + 1;
-            if (nextIdx < _active.Count) return _active[nextIdx];
-            return _repeat == QueueRepeatMode.All ? _active[0] : null;
+            if (nextIdx < _active.Count) return _active[nextIdx].Track;
+            return _repeat == QueueRepeatMode.All || (!forAutoAdvance && _active.Count > 0)
+                ? _active[0].Track
+                : null;
         }
     }
 
@@ -334,13 +358,13 @@ public sealed class PlaybackQueueManager
             if (nextIdx < _active.Count)
             {
                 _currentIndex = nextIdx;
-                return _active[_currentIndex];
+                return _active[_currentIndex].Track;
             }
 
             if (_repeat == QueueRepeatMode.All || (!forAutoAdvance && _active.Count > 0))
             {
                 _currentIndex = 0;
-                return _active[0];
+                return _active[0].Track;
             }
 
             return null;
@@ -353,7 +377,7 @@ public sealed class PlaybackQueueManager
         {
             if (_active.Count == 0) return null;
             _currentIndex = (_currentIndex - 1 + _active.Count) % _active.Count;
-            return _active[_currentIndex];
+            return _active[_currentIndex].Track;
         }
     }
 
@@ -362,8 +386,8 @@ public sealed class PlaybackQueueManager
         lock (_gate)
         {
             return new PlaybackQueueSnapshot(
-                _active.ToList(),
-                _original.ToList(),
+                _active.Select(e => e.Track).ToList(),
+                _original.Select(e => e.Track).ToList(),
                 _currentIndex,
                 _shuffle,
                 _repeat);
@@ -374,20 +398,41 @@ public sealed class PlaybackQueueManager
     {
         lock (_gate)
         {
-            _active = snapshot.Queue.ToList();
-            _original = snapshot.OriginalOrder.Count > 0 ? snapshot.OriginalOrder.ToList() : _active.ToList();
+            _active = snapshot.Queue.Select(CreateEntryLocked).ToList();
+            if (snapshot.OriginalOrder.Count > 0)
+            {
+                var pool = _active
+                    .GroupBy(e => e.Track.Id, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => new Queue<QueueEntry>(g), StringComparer.Ordinal);
+                _original = snapshot.OriginalOrder
+                    .Select(track => pool.TryGetValue(track.Id, out var q) && q.Count > 0
+                        ? q.Dequeue()
+                        : CreateEntryLocked(track))
+                    .ToList();
+            }
+            else
+            {
+                _original = _active.ToList();
+            }
+
             _shuffle = snapshot.IsShuffleEnabled;
             _repeat = snapshot.RepeatMode;
             _currentIndex = _active.Count == 0
                 ? -1
-                : Math.Clamp(snapshot.CurrentIndex, 0, _active.Count - 1);
+                : snapshot.CurrentIndex < 0
+                    ? -1
+                    : Math.Clamp(snapshot.CurrentIndex, 0, _active.Count - 1);
         }
     }
 
-    private TrackDto? CurrentTrackLocked() =>
+    private QueueEntry CreateEntryLocked(TrackDto track) => new(++_nextEntryId, track);
+
+    private QueueEntry? CurrentEntryLocked() =>
         _currentIndex >= 0 && _currentIndex < _active.Count ? _active[_currentIndex] : null;
 
-    private void ShuffleInPlace(List<TrackDto> list)
+    private TrackDto? CurrentTrackLocked() => CurrentEntryLocked()?.Track;
+
+    private void ShuffleInPlace(List<QueueEntry> list)
     {
         for (var i = list.Count - 1; i > 0; i--)
         {

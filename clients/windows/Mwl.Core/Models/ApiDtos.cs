@@ -59,7 +59,8 @@ public sealed record TrackDto(
     [property: JsonPropertyName("coverHash")] string? CoverHash,
     [property: JsonPropertyName("isAvailable")] bool IsAvailable,
     [property: JsonPropertyName("isLiked")] bool IsLiked,
-    [property: JsonPropertyName("updatedAt")] string UpdatedAt);
+    [property: JsonPropertyName("updatedAt")] string UpdatedAt,
+    [property: JsonPropertyName("createdAt")] string? CreatedAt = null);
 
 public sealed record AlbumDto(
     [property: JsonPropertyName("id")] string Id,
@@ -69,7 +70,8 @@ public sealed record AlbumDto(
     [property: JsonPropertyName("coverHash")] string? CoverHash,
     [property: JsonPropertyName("trackCount")] int TrackCount,
     [property: JsonPropertyName("totalDurationSec")] double TotalDurationSec,
-    [property: JsonPropertyName("updatedAt")] string UpdatedAt);
+    [property: JsonPropertyName("updatedAt")] string UpdatedAt,
+    [property: JsonPropertyName("albumArtistId")] string? AlbumArtistId = null);
 
 public sealed record AlbumDetailDto(
     [property: JsonPropertyName("id")] string Id,
@@ -80,7 +82,8 @@ public sealed record AlbumDetailDto(
     [property: JsonPropertyName("trackCount")] int TrackCount,
     [property: JsonPropertyName("totalDurationSec")] double TotalDurationSec,
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
-    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks);
+    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks,
+    [property: JsonPropertyName("albumArtistId")] string? AlbumArtistId = null);
 
 public sealed record ArtistDto(
     [property: JsonPropertyName("id")] string Id,
@@ -90,7 +93,8 @@ public sealed record ArtistDto(
     [property: JsonPropertyName("genre")] string? Genre,
     [property: JsonPropertyName("albumCount")] int AlbumCount,
     [property: JsonPropertyName("trackCount")] int TrackCount,
-    [property: JsonPropertyName("updatedAt")] string UpdatedAt);
+    [property: JsonPropertyName("updatedAt")] string UpdatedAt,
+    [property: JsonPropertyName("coverHash")] string? CoverHash = null);
 
 public sealed record ArtistDetailDto(
     [property: JsonPropertyName("id")] string Id,
@@ -102,7 +106,8 @@ public sealed record ArtistDetailDto(
     [property: JsonPropertyName("genre")] string? Genre,
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
     [property: JsonPropertyName("albums")] IReadOnlyList<AlbumDto> Albums,
-    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks);
+    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks,
+    [property: JsonPropertyName("coverHash")] string? CoverHash = null);
 
 public sealed record ArtistInfoDto(
     [property: JsonPropertyName("id")] string Id,
@@ -161,7 +166,8 @@ public sealed record PlaylistDetailDto(
 public sealed record PlaylistTracksUpdatedDto(
     [property: JsonPropertyName("id")] string Id,
     [property: JsonPropertyName("trackCount")] int TrackCount,
-    [property: JsonPropertyName("updatedAt")] string UpdatedAt);
+    [property: JsonPropertyName("updatedAt")] string UpdatedAt,
+    [property: JsonPropertyName("coverHash")] string? CoverHash = null);
 
 public sealed record TopTrackStatDto(
     [property: JsonPropertyName("id")] string Id,

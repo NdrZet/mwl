@@ -42,10 +42,11 @@ public sealed class OfflineSyncService
         _cache.EnqueuePendingOp(OpSetLike, JsonSerializer.Serialize(new SetLikePayload(trackId, liked)));
     }
 
-    public void QueuePlay(string trackId, double listenedSec)
+    public void QueuePlay(string trackId, double listenedSec, DateTimeOffset? playedAt = null)
     {
         if (!double.IsFinite(listenedSec) || listenedSec <= 0) return;
-        _cache.EnqueuePendingOp(OpRecordPlay, JsonSerializer.Serialize(new RecordPlayPayload(trackId, listenedSec)));
+        var timestamp = playedAt?.ToUniversalTime();
+        _cache.EnqueuePendingOp(OpRecordPlay, JsonSerializer.Serialize(new RecordPlayPayload(trackId, listenedSec, timestamp)));
     }
 
     public void QueuePlaylistUpdate(string playlistId, string? name, string? description)
@@ -85,16 +86,19 @@ public sealed class OfflineSyncService
 
             var since = _cache.GetSyncValue("last_sync_at");
             var delta = await _api.SyncAsync(since, ct).ConfigureAwait(false);
-            _cache.ApplySyncDelta(delta);
 
+            IReadOnlyList<AlbumDto>? albums = null;
+            IReadOnlyList<ArtistDto>? artists = null;
             if (includeCatalog)
             {
-                var albums = await _api.GetAllAlbumsAsync(ct).ConfigureAwait(false);
-                _cache.UpsertAlbums(albums, replaceAll: true);
-
-                var artists = await _api.GetAllArtistsAsync(ct).ConfigureAwait(false);
-                _cache.UpsertArtists(artists, replaceAll: true);
+                albums = await _api.GetAllAlbumsAsync(ct).ConfigureAwait(false);
+                artists = await _api.GetAllArtistsAsync(ct).ConfigureAwait(false);
             }
+
+            // Advance last_sync_at only after all catalog fetches succeed so partial failures retry cleanly.
+            _cache.ApplySyncDelta(delta);
+            if (albums is not null) _cache.UpsertAlbums(albums, replaceAll: true);
+            if (artists is not null) _cache.UpsertArtists(artists, replaceAll: true);
 
             return new OfflineSyncResult(true, false, replayed, _cache.GetPendingOpCount(), delta.Tracks.Count, null);
         }
@@ -131,12 +135,7 @@ public sealed class OfflineSyncService
                 // Drop permanently invalid or deleted-target mutations so the queue never deadlocks.
                 _cache.DeletePendingOp(op.Id);
             }
-            catch (MwlApiException ex) when (ex.StatusCode == 500)
-            {
-                // Skip server-side internal error for a single op rather than deadlocking the entire queue offline.
-                _cache.DeletePendingOp(op.Id);
-            }
-            catch (Exception ex) when (IsNetworkError(ex) || (ex is OperationCanceledException && !ct.IsCancellationRequested) || ex is MwlApiException { StatusCode: 408 or 429 or 502 or 503 or 504 })
+            catch (Exception ex) when (IsNetworkError(ex) || (ex is OperationCanceledException && !ct.IsCancellationRequested) || ex is MwlApiException { StatusCode: 408 or 429 or >= 500 })
             {
                 return (replayed, true);
             }
@@ -156,7 +155,7 @@ public sealed class OfflineSyncService
 
             case OpRecordPlay:
                 var play = JsonSerializer.Deserialize<RecordPlayPayload>(op.PayloadJson);
-                if (play is not null) await _api.RecordPlayAsync(play.TrackId, play.ListenedSec, ct).ConfigureAwait(false);
+                if (play is not null) await _api.RecordPlayAsync(play.TrackId, play.ListenedSec, ct, play.PlayedAt).ConfigureAwait(false);
                 break;
 
             case OpPlaylistUpdate:
@@ -177,7 +176,7 @@ public sealed class OfflineSyncService
     }
 
     private sealed record SetLikePayload(string TrackId, bool Liked);
-    private sealed record RecordPlayPayload(string TrackId, double ListenedSec);
+    private sealed record RecordPlayPayload(string TrackId, double ListenedSec, DateTimeOffset? PlayedAt = null);
     private sealed record PlaylistUpdatePayload(string PlaylistId, string? Name, string? Description);
     private sealed record PlaylistDeletePayload(string PlaylistId);
     private sealed record PlaylistReplaceTracksPayload(string PlaylistId, List<string> TrackIds);

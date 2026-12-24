@@ -117,6 +117,22 @@ public class TranslationAlignerTests
     }
 
     [Fact]
+    public void UnambiguousMarkersIgnoreLiteralBracketsInsideLyrics()
+    {
+        var original = new[] { "Line one [2] chorus", "Line two", "Line three" };
+        var batch = TranslationAligner.Prepare(original);
+        var translated = batch.PayloadText
+            .Replace("Line one [2] chorus", "Строка один [2] припев")
+            .Replace("Line two", "Строка два")
+            .Replace("Line three", "Строка три");
+
+        var aligned = TranslationAligner.Align(original.Length, batch, translated);
+        Assert.Equal("Строка один [2] припев", aligned[0]);
+        Assert.Equal("Строка два", aligned[1]);
+        Assert.Equal("Строка три", aligned[2]);
+    }
+
+    [Fact]
     public void RomanizerDetectsScriptsAndTransliteratesKanaAndCyrillicOffline()
     {
         Assert.False(Romanizer.NeedsRomanization("Show / Usseewa"));
@@ -127,6 +143,8 @@ public class TranslationAlignerTests
         Assert.Equal("usseewa", Romanizer.RomanizeOffline("うっせぇわ"));
         Assert.Equal("shoo", Romanizer.RomanizeOffline("ショー"));
         Assert.Equal("Privet mir", Romanizer.RomanizeOffline("Привет мир"));
+        Assert.Equal("aka", Romanizer.RomanizeOffline("っあか"));
+        Assert.Equal("nka", Romanizer.RomanizeOffline("っんか"));
     }
 }
 
@@ -183,6 +201,42 @@ public class PlaybackQueueManagerTests
         var removedCurrent = mgr.RemoveAt(0);
         Assert.True(removedCurrent);
         Assert.Equal("t1", mgr.CurrentTrack?.Id);
+    }
+
+    [Fact]
+    public void HandlesDuplicatesMoveShuffleRoundtripLastItemRemovalAndNegativeOneSnapshot()
+    {
+        var a = TestFixtures.MakeTrack("dup", "Dup");
+        var b = TestFixtures.MakeTrack("b", "B");
+        var c = TestFixtures.MakeTrack("c", "C");
+        var mgr = new PlaybackQueueManager(new Random(1));
+        mgr.SetQueue([a, b, a, c]);
+        mgr.SelectIndex(2); // Second instance of "dup"
+
+        mgr.SetShuffle(true);
+        Assert.Equal("dup", mgr.CurrentTrack?.Id);
+        Assert.Equal(0, mgr.CurrentIndex);
+        mgr.SetShuffle(false);
+        Assert.Equal(2, mgr.CurrentIndex);
+
+        mgr.Move(3, 0);
+        Assert.Equal(["c", "dup", "b", "dup"], mgr.Items.Select(t => t.Id).ToArray());
+        mgr.SetShuffle(true);
+        mgr.SetShuffle(false);
+        Assert.Equal(["c", "dup", "b", "dup"], mgr.Items.Select(t => t.Id).ToArray());
+
+        // Removing the last current track while others remain returns true so playback stops without jumping backward.
+        mgr.SelectIndex(3);
+        Assert.Equal(mgr.Items[0].Id, mgr.PeekNext(forAutoAdvance: false)?.Id);
+        Assert.True(mgr.RemoveAt(3));
+        Assert.Equal(-1, mgr.CurrentIndex);
+        Assert.Equal(3, mgr.Count);
+
+        // Restoring a snapshot with CurrentIndex == -1 preserves -1 even when queue is non-empty.
+        var snap = new PlaybackQueueSnapshot([a, b], [a, b], -1, false, QueueRepeatMode.Off);
+        mgr.RestoreSnapshot(snap);
+        Assert.Equal(-1, mgr.CurrentIndex);
+        Assert.Equal(2, mgr.Count);
     }
 }
 
@@ -273,6 +327,57 @@ public class LoopbackStreamProxyTests : IDisposable
         Assert.Equal(HttpStatusCode.PartialContent, cachedRangeRes.StatusCode);
         Assert.Equal(payload[10..20], await cachedRangeRes.Content.ReadAsByteArrayAsync());
         Assert.Equal(callsBefore, handler.CallCount);
+
+        // Non-bytes and multi-range headers must be ignored (200 OK full representation per RFC 9110).
+        using var unitRangeReq = new HttpRequestMessage(HttpMethod.Get, uri);
+        unitRangeReq.Headers.TryAddWithoutValidation("Range", "items=0-5");
+        using var unitRangeRes = await client.SendAsync(unitRangeReq);
+        Assert.Equal(HttpStatusCode.OK, unitRangeRes.StatusCode);
+        Assert.Equal(payload, await unitRangeRes.Content.ReadAsByteArrayAsync());
+
+        using var multiRangeReq = new HttpRequestMessage(HttpMethod.Get, uri);
+        multiRangeReq.Headers.TryAddWithoutValidation("Range", "bytes=0-5,10-15");
+        using var multiRangeRes = await client.SendAsync(multiRangeReq);
+        Assert.Equal(HttpStatusCode.OK, multiRangeRes.StatusCode);
+        Assert.Equal(payload, await multiRangeRes.Content.ReadAsByteArrayAsync());
+    }
+
+    [Fact]
+    public async Task DoesNotOverwritePinnedTrackDuringUpstreamTeeAndReturns431ForOversizedHeaders()
+    {
+        var pinnedTrack = TestFixtures.MakeTrack("t-pin-proxy", mime: "audio/flac", etag: "new-etag");
+        var pinnedPath = Path.Combine(_cache.TracksDirectory, "t-pin-proxy.flac");
+        var pinnedBytes = new byte[] { 10, 20, 30, 40 };
+        File.WriteAllBytes(pinnedPath, pinnedBytes);
+        _cache.PutTrack(pinnedTrack.Id, pinnedPath, pinnedBytes.Length, "old-etag", isPinned: true);
+
+        var upstreamBytes = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        var handler = new StubHandler(_ =>
+        {
+            var res = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(upstreamBytes),
+            };
+            res.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/flac");
+            res.Headers.ETag = new EntityTagHeaderValue("\"new-etag\"");
+            return res;
+        });
+
+        using var tokens = TestFixtures.CreateAuthenticatedManager();
+        using var api = new MwlApiClient("https://music.local", tokens, handler);
+        using var proxy = new LoopbackStreamProxy(api, _cache, maxAutoCacheBytes: 1024 * 1024);
+        using var client = new HttpClient();
+
+        var uri = proxy.RegisterAndBuildUri(pinnedTrack);
+        // Pin exists with old-etag; proxy serves stale pinned copy, or if TryPutAutoCacheTrack runs, pinned file stays intact.
+        Assert.False(_cache.TryPutAutoCacheTrack(pinnedTrack.Id, pinnedPath, pinnedPath, upstreamBytes.Length, "new-etag"));
+        Assert.Equal(pinnedBytes, File.ReadAllBytes(pinnedPath));
+        Assert.Equal("old-etag", _cache.GetValidTrack(pinnedTrack.Id, "new-etag", allowStalePinned: true)?.ContentEtag);
+
+        using var bigHeaderReq = new HttpRequestMessage(HttpMethod.Get, uri);
+        bigHeaderReq.Headers.TryAddWithoutValidation("X-Large", new string('a', 9000));
+        using var bigHeaderRes = await client.SendAsync(bigHeaderReq);
+        Assert.Equal(HttpStatusCode.RequestHeaderFieldsTooLarge, bigHeaderRes.StatusCode);
     }
 
     public void Dispose()
@@ -386,6 +491,110 @@ public class OfflineSyncAndExtendedCacheTests : IDisposable
         Assert.Equal("Русская биография", restored?.BioRu);
         Assert.Equal("English bio", restored?.BioEn);
         Assert.Single(_cache.SearchMirror("кино").Artists);
+    }
+
+    [Fact]
+    public void PreservesGlobalAlbumCountsArtistMetadataCreatedAtSortAndPendingOps()
+    {
+        var globalAlbum = new AlbumDto("al-comp", "Compilation", "Various Artists", 2024, "cover-abc", 10, 2400, "2026-01-01T00:00:00Z", "ar-va");
+        _cache.UpsertAlbums([globalAlbum], replaceAll: true);
+        _cache.UpsertArtists([new ArtistDto("ar1", "Artist One", "thumb-1", "banner-1", "Indie", 1, 2, "2026-01-01T00:00:00Z")], replaceAll: true);
+        _cache.UpsertArtistInfo(new ArtistInfoDto("ar1", "Artist One", null, null, "Bio EN", "Bio RU", null));
+
+        var disc2Track = TestFixtures.MakeTrack("t-d2", "Disc 2", artistId: "ar1", albumId: "al-comp", albumTitle: "Compilation") with
+        {
+            DiscNumber = 2,
+            TrackNumber = 1,
+            Year = 1999,
+            CoverHash = "wrong-cover",
+            CreatedAt = "2026-05-01T00:00:00Z",
+        };
+        var disc1Track = TestFixtures.MakeTrack("t-d1", "Disc 1", artistId: "ar1", albumId: "al-comp", albumTitle: "Compilation") with
+        {
+            DiscNumber = 1,
+            TrackNumber = 1,
+            Year = 1999,
+            CoverHash = "wrong-cover",
+            CreatedAt = "2026-06-01T00:00:00Z",
+        };
+
+        // Artist detail carries artist-scoped album counts (2 tracks instead of 10) and null bio/images.
+        var scopedAlbum = new AlbumDto("al-comp", "Compilation", "Various Artists", 2024, "cover-abc", 2, 360, "2026-01-02T00:00:00Z", "ar-va");
+        _cache.UpsertArtistDetail(new ArtistDetailDto("ar1", "Artist One", null, null, null, null, null, "2026-01-02T00:00:00Z", [scopedAlbum], [disc2Track, disc1Track]));
+
+        var storedAlbum = Assert.Single(_cache.GetMirrorAlbums());
+        Assert.Equal(10, storedAlbum.TrackCount);
+        Assert.Equal(2400, storedAlbum.TotalDurationSec);
+        Assert.Equal("ar-va", storedAlbum.AlbumArtistId);
+
+        var detail = _cache.GetMirrorArtistDetail("ar1");
+        Assert.NotNull(detail);
+        Assert.Equal("Bio EN", detail.BioEn);
+        Assert.Equal("Bio RU", detail.BioRu);
+        Assert.Equal("thumb-1", detail.ThumbUrl);
+        Assert.Equal("banner-1", detail.BannerUrl);
+        Assert.Equal(["t-d1", "t-d2"], detail.Tracks.Select(t => t.Id).ToArray());
+        var detailAlbum = Assert.Single(detail.Albums);
+        Assert.Equal("Various Artists", detailAlbum.AlbumArtist);
+        Assert.Equal(2024, detailAlbum.Year);
+        Assert.Equal("cover-abc", detailAlbum.CoverHash);
+        Assert.Equal(2, detailAlbum.TrackCount);
+        Assert.Equal(360, detailAlbum.TotalDurationSec);
+
+        // Sort "added" uses created_at DESC.
+        var addedOrder = _cache.GetMirrorTracks(sort: "added").Select(t => t.Id).ToArray();
+        Assert.Equal(["t-d1", "t-d2"], addedOrder);
+
+        // UpsertTracks preserves pending set_like override.
+        var api = new MwlApiClient("https://music.local", TestFixtures.CreateAuthenticatedManager(), new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.InternalServerError)));
+        using (api)
+        {
+            var sync = new OfflineSyncService(api, _cache);
+            sync.QueueLike("t-d1", true);
+            _cache.UpsertTracks([disc1Track with { IsLiked = false }]);
+            Assert.True(_cache.GetMirrorTracks().First(t => t.Id == "t-d1").IsLiked);
+
+            // ApplySyncDelta reapplies pending playlist_replace_tracks.
+            var pl = new PlaylistDto("pl1", "Mix", "", null, 1, "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z");
+            _cache.UpsertPlaylist(pl);
+            sync.QueuePlaylistReplaceTracks("pl1", ["t-d2", "t-d1"]);
+            Assert.False(_cache.IsPlaylistCompleteLocally("pl1", 3));
+            Assert.False(_cache.IsPlaylistCompleteLocally("pl1", 1));
+            Assert.True(_cache.IsPlaylistCompleteLocally("pl1", 2));
+            _cache.ApplySyncDelta(new SyncResponseDto("2026-01-03T00:00:00Z", [], [], [pl with { TrackCount = 0 }]));
+            var plDetail = _cache.GetMirrorPlaylistDetail("pl1");
+            Assert.Equal(["t-d2", "t-d1"], plDetail!.Tracks.Select(t => t.Id).ToArray());
+        }
+    }
+
+    [Fact]
+    public async Task SyncKeepsOpsOn500AndDoesNotAdvanceCursorOnCatalogFailure()
+    {
+        var handler = new StubHandler(req => req.RequestUri!.AbsolutePath switch
+        {
+            "/api/v1/me/likes/t1" => new HttpResponseMessage(HttpStatusCode.InternalServerError),
+            "/api/v1/sync" => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new SyncResponseDto("2026-12-22T00:00:00Z", [], [], [])),
+            },
+            "/api/v1/albums" => new HttpResponseMessage(HttpStatusCode.BadGateway),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound),
+        });
+
+        using var tokens = TestFixtures.CreateAuthenticatedManager();
+        using var api = new MwlApiClient("https://music.local", tokens, handler);
+        var sync = new OfflineSyncService(api, _cache);
+
+        sync.QueueLike("t1", true);
+        var replayResult = await sync.ReplayPendingOpsAsync();
+        Assert.True(replayResult.StoppedOffline);
+        Assert.Equal(1, _cache.GetPendingOpCount());
+
+        // Remove the pending op to test catalog failure cursor protection.
+        foreach (var op in _cache.GetPendingOps()) _cache.DeletePendingOp(op.Id);
+        var syncResult = await sync.SyncNowAsync(includeCatalog: true);
+        Assert.False(syncResult.Succeeded);
+        Assert.Null(_cache.GetSyncValue("last_sync_at"));
     }
 
     public void Dispose()

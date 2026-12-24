@@ -13,5 +13,9 @@ export function generateId(): string {
 }
 
 export function normalizeKey(value: string): string {
-  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+  return value.normalize('NFC').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
 }

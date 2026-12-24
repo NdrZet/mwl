@@ -29,19 +29,24 @@ public sealed class AudioPlayerService : IDisposable
     private readonly SystemMediaTransportControls _smtc;
     private readonly Lock _listGate = new();
     private readonly Lock _statsLock = new();
+    private readonly Lock _smtcLock = new();
     private readonly ConcurrentDictionary<MediaPlaybackItem, string> _itemTrackIds = new();
 
     private MediaPlaybackList? _playbackList;
     private MediaPlaybackItem? _activeItem;
     private MediaPlaybackItem? _nextPreloadedItem;
     private bool _suppressListChange;
+    private volatile bool _queueExhausted;
+    private long _deviceSelectionVersion;
 
     private DateTimeOffset? _currentTrackStartedAt;
+    private DateTimeOffset? _currentTrackPlayedAt;
     private double _accumulatedListenedSec;
     private string? _lastFlushedTrackId;
+    private long _sessionVersion;
     private DateTimeOffset _lastTimelineUpdate = DateTimeOffset.MinValue;
     private TimeSpan? _pendingInitialSeek;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event EventHandler<TrackDto?>? TrackChanged;
     public event EventHandler<bool>? IsPlayingChanged;
@@ -118,21 +123,60 @@ public sealed class AudioPlayerService : IDisposable
 
     public void SaveState(AppSettingsData settings)
     {
+        const int maxSaved = 200;
         var snapshot = _queue.GetSnapshot();
         settings.Volume = Volume;
         settings.IsShuffleEnabled = snapshot.IsShuffleEnabled;
         settings.RepeatMode = snapshot.RepeatMode;
-        settings.LastQueue = snapshot.Queue.Take(200).ToList();
-        settings.LastOriginalQueue = snapshot.OriginalOrder.Take(200).ToList();
-        if (snapshot.CurrentIndex >= 0 && snapshot.CurrentIndex < 200)
+
+        if (snapshot.Queue.Count <= maxSaved)
         {
-            settings.LastQueueIndex = snapshot.CurrentIndex;
+            settings.LastQueue = snapshot.Queue.ToList();
+            settings.LastQueueIndex = snapshot.CurrentIndex >= 0 && snapshot.CurrentIndex < snapshot.Queue.Count
+                ? snapshot.CurrentIndex
+                : -1;
+        }
+        else if (snapshot.CurrentIndex >= 0 && snapshot.CurrentIndex < snapshot.Queue.Count)
+        {
+            var start = Math.Clamp(snapshot.CurrentIndex - (maxSaved / 2), 0, snapshot.Queue.Count - maxSaved);
+            settings.LastQueue = snapshot.Queue.Skip(start).Take(maxSaved).ToList();
+            settings.LastQueueIndex = snapshot.CurrentIndex - start;
+        }
+        else
+        {
+            settings.LastQueue = snapshot.Queue.Take(maxSaved).ToList();
+            settings.LastQueueIndex = -1;
+        }
+
+        if (!snapshot.IsShuffleEnabled)
+        {
+            settings.LastOriginalQueue = settings.LastQueue.ToList();
+        }
+        else if (snapshot.OriginalOrder.Count <= maxSaved)
+        {
+            settings.LastOriginalQueue = snapshot.OriginalOrder.ToList();
+        }
+        else
+        {
+            var currentId = snapshot.CurrentIndex >= 0 && snapshot.CurrentIndex < snapshot.Queue.Count
+                ? snapshot.Queue[snapshot.CurrentIndex].Id
+                : null;
+            var origIdx = currentId is null
+                ? -1
+                : snapshot.OriginalOrder.ToList().FindIndex(t => t.Id == currentId);
+            var origStart = origIdx >= 0
+                ? Math.Clamp(origIdx - (maxSaved / 2), 0, snapshot.OriginalOrder.Count - maxSaved)
+                : 0;
+            settings.LastOriginalQueue = snapshot.OriginalOrder.Skip(origStart).Take(maxSaved).ToList();
+        }
+
+        if (settings.LastQueueIndex >= 0)
+        {
             var pos = Position;
             settings.LastPositionSec = pos > TimeSpan.Zero && double.IsFinite(pos.TotalSeconds) ? pos.TotalSeconds : 0;
         }
         else
         {
-            settings.LastQueueIndex = -1;
             settings.LastPositionSec = 0;
         }
     }
@@ -157,15 +201,21 @@ public sealed class AudioPlayerService : IDisposable
 
     public async Task SetAudioDeviceAsync(string? deviceId)
     {
-        SelectedAudioDeviceId = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
+        if (_disposed) return;
+        var version = Interlocked.Increment(ref _deviceSelectionVersion);
+        var normalized = string.IsNullOrWhiteSpace(deviceId) ? null : deviceId;
+        SelectedAudioDeviceId = normalized;
         try
         {
-            _player.AudioDevice = SelectedAudioDeviceId is null
+            var device = normalized is null
                 ? null
-                : await DeviceInformation.CreateFromIdAsync(SelectedAudioDeviceId).AsTask().ConfigureAwait(false);
+                : await DeviceInformation.CreateFromIdAsync(normalized).AsTask().ConfigureAwait(false);
+            if (_disposed || version != Interlocked.Read(ref _deviceSelectionVersion)) return;
+            _player.AudioDevice = device;
         }
         catch
         {
+            if (_disposed || version != Interlocked.Read(ref _deviceSelectionVersion)) return;
             SelectedAudioDeviceId = null;
             _player.AudioDevice = null;
         }
@@ -294,7 +344,7 @@ public sealed class AudioPlayerService : IDisposable
         }
         else
         {
-            if (_playbackList is null)
+            if (_playbackList is null || _queueExhausted)
             {
                 StartCurrentTrack(autoPlay: true);
             }
@@ -312,13 +362,16 @@ public sealed class AudioPlayerService : IDisposable
 
     public void StopAndClear()
     {
+        Interlocked.Increment(ref _sessionVersion);
         FlushListenedTime();
         DetachPlaybackList();
         _player.Pause();
         _player.Source = null;
         _queue.Clear();
+        _proxy.ClearTrackRegistry();
         _pendingInitialSeek = null;
-        _smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
+        _queueExhausted = false;
+        lock (_smtcLock) _smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
         TrackChanged?.Invoke(this, null);
         IsPlayingChanged?.Invoke(this, false);
         QueueChanged?.Invoke(this, EventArgs.Empty);
@@ -388,9 +441,13 @@ public sealed class AudioPlayerService : IDisposable
             }
 
             if (_disposed || CurrentTrack?.Id != trackId) return;
-            var updater = _smtc.DisplayUpdater;
-            updater.Thumbnail = thumb;
-            updater.Update();
+            lock (_smtcLock)
+            {
+                if (_disposed || CurrentTrack?.Id != trackId) return;
+                var updater = _smtc.DisplayUpdater;
+                updater.Thumbnail = thumb;
+                updater.Update();
+            }
         }
         catch
         {
@@ -401,25 +458,29 @@ public sealed class AudioPlayerService : IDisposable
     public void UpdateSmtcTimeline(TimeSpan position, TimeSpan duration, bool force = false)
     {
         if (_disposed || duration <= TimeSpan.Zero || !double.IsFinite(duration.TotalSeconds)) return;
-        var now = DateTimeOffset.UtcNow;
-        if (!force && now - _lastTimelineUpdate < TimeSpan.FromMilliseconds(950)) return;
-        _lastTimelineUpdate = now;
+        lock (_smtcLock)
+        {
+            if (_disposed) return;
+            var now = DateTimeOffset.UtcNow;
+            if (!force && now - _lastTimelineUpdate < TimeSpan.FromMilliseconds(950)) return;
+            _lastTimelineUpdate = now;
 
-        try
-        {
-            var props = new SystemMediaTransportControlsTimelineProperties
+            try
             {
-                StartTime = TimeSpan.Zero,
-                MinSeekTime = TimeSpan.Zero,
-                EndTime = duration,
-                MaxSeekTime = duration,
-                Position = TimeSpan.FromMilliseconds(Math.Clamp(position.TotalMilliseconds, 0, duration.TotalMilliseconds)),
-            };
-            _smtc.UpdateTimelineProperties(props);
-        }
-        catch
-        {
-            // Ignore SMTC timeline update errors.
+                var props = new SystemMediaTransportControlsTimelineProperties
+                {
+                    StartTime = TimeSpan.Zero,
+                    MinSeekTime = TimeSpan.Zero,
+                    EndTime = duration,
+                    MaxSeekTime = duration,
+                    Position = TimeSpan.FromMilliseconds(Math.Clamp(position.TotalMilliseconds, 0, duration.TotalMilliseconds)),
+                };
+                _smtc.UpdateTimelineProperties(props);
+            }
+            catch
+            {
+                // Ignore SMTC timeline update errors.
+            }
         }
     }
 
@@ -429,6 +490,7 @@ public sealed class AudioPlayerService : IDisposable
         if (track is null) return;
 
         _pendingInitialSeek = initialSeek;
+        _queueExhausted = false;
         TrackChanged?.Invoke(this, track);
         UpdateSmtcMetadata(track);
 
@@ -467,7 +529,9 @@ public sealed class AudioPlayerService : IDisposable
 
             lock (_statsLock)
             {
-                _currentTrackStartedAt = autoPlay ? DateTimeOffset.UtcNow : null;
+                var now = DateTimeOffset.UtcNow;
+                _currentTrackStartedAt = autoPlay ? now : null;
+                _currentTrackPlayedAt = autoPlay ? now : null;
                 _accumulatedListenedSec = 0;
                 _lastFlushedTrackId = track.Id;
             }
@@ -494,12 +558,15 @@ public sealed class AudioPlayerService : IDisposable
 
     private void OnPlaybackListCurrentItemChanged(MediaPlaybackList sender, CurrentMediaPlaybackItemChangedEventArgs args)
     {
+        if (_disposed) return;
         bool queueExhausted = false;
+        bool shouldFlushBeforeAdvance = false;
+        MediaPlaybackItem? itemToDispose = null;
         TrackDto? newTrack = null;
 
         lock (_listGate)
         {
-            if (_suppressListChange || sender != _playbackList) return;
+            if (_disposed || _suppressListChange || sender != _playbackList) return;
             var next = args.NewItem;
             if (next is null)
             {
@@ -520,18 +587,13 @@ public sealed class AudioPlayerService : IDisposable
                 {
                     sender.Items.Remove(previous);
                     _itemTrackIds.TryRemove(previous, out _);
+                    itemToDispose = previous;
                 }
 
-                FlushListenedTime();
+                shouldFlushBeforeAdvance = true;
                 newTrack = _queue.MoveNext(forAutoAdvance: true);
                 if (newTrack is not null)
                 {
-                    lock (_statsLock)
-                    {
-                        _currentTrackStartedAt = DateTimeOffset.UtcNow;
-                        _accumulatedListenedSec = 0;
-                        _lastFlushedTrackId = newTrack.Id;
-                    }
                     RefreshNextGaplessItemLocked();
                 }
             }
@@ -541,6 +603,28 @@ public sealed class AudioPlayerService : IDisposable
             }
         }
 
+        if (itemToDispose is not null)
+        {
+            try { itemToDispose.Source?.Dispose(); } catch { }
+        }
+
+        if (shouldFlushBeforeAdvance)
+        {
+            FlushListenedTime();
+            if (newTrack is not null)
+            {
+                lock (_statsLock)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    _currentTrackStartedAt = now;
+                    _currentTrackPlayedAt = now;
+                    _accumulatedListenedSec = 0;
+                    _lastFlushedTrackId = newTrack.Id;
+                }
+            }
+        }
+
+        if (_disposed) return;
         if (newTrack is not null)
         {
             TrackChanged?.Invoke(this, newTrack);
@@ -549,8 +633,9 @@ public sealed class AudioPlayerService : IDisposable
         }
         else if (queueExhausted)
         {
+            _queueExhausted = true;
             FlushListenedTime();
-            _smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
+            lock (_smtcLock) _smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
             IsPlayingChanged?.Invoke(this, false);
         }
     }
@@ -573,6 +658,7 @@ public sealed class AudioPlayerService : IDisposable
             _playbackList.Items.Remove(old);
             _itemTrackIds.TryRemove(old, out _);
             _nextPreloadedItem = null;
+            try { old.Source?.Dispose(); } catch { }
         }
 
         if (nextTrack is not null)
@@ -585,6 +671,13 @@ public sealed class AudioPlayerService : IDisposable
 
     private void OnPlaybackListItemFailed(MediaPlaybackList sender, MediaPlaybackItemFailedEventArgs args)
     {
+        if (_disposed) return;
+        StopListeningTimer();
+        lock (_smtcLock)
+        {
+            if (!_disposed) _smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
+        }
+        IsPlayingChanged?.Invoke(this, false);
         PlaybackError?.Invoke(this, $"Playback failed: {args.Error.ErrorCode}");
     }
 
@@ -608,15 +701,20 @@ public sealed class AudioPlayerService : IDisposable
 
     private void UpdateSmtcMetadata(TrackDto track)
     {
+        if (_disposed) return;
         try
         {
-            var updater = _smtc.DisplayUpdater;
-            updater.Type = MediaPlaybackType.Music;
-            updater.MusicProperties.Title = track.Title;
-            updater.MusicProperties.Artist = track.ArtistName;
-            updater.MusicProperties.AlbumTitle = track.AlbumTitle;
-            updater.Thumbnail = null;
-            updater.Update();
+            lock (_smtcLock)
+            {
+                if (_disposed) return;
+                var updater = _smtc.DisplayUpdater;
+                updater.Type = MediaPlaybackType.Music;
+                updater.MusicProperties.Title = track.Title;
+                updater.MusicProperties.Artist = track.ArtistName;
+                updater.MusicProperties.AlbumTitle = track.AlbumTitle;
+                updater.Thumbnail = null;
+                updater.Update();
+            }
 
             var coverPath = _cache.GetCachedCoverPath(track.CoverHash, "thumb");
             if (coverPath is not null)
@@ -632,10 +730,12 @@ public sealed class AudioPlayerService : IDisposable
 
     private void OnSmtcButtonPressed(SystemMediaTransportControls sender, SystemMediaTransportControlsButtonPressedEventArgs args)
     {
+        if (_disposed) return;
         switch (args.Button)
         {
             case SystemMediaTransportControlsButton.Play:
-                _player.Play();
+                if (_playbackList is null || _queueExhausted) StartCurrentTrack(autoPlay: true);
+                else _player.Play();
                 break;
             case SystemMediaTransportControlsButton.Pause:
                 _player.Pause();
@@ -651,41 +751,55 @@ public sealed class AudioPlayerService : IDisposable
 
     private void OnSmtcPositionChangeRequested(SystemMediaTransportControls sender, PlaybackPositionChangeRequestedEventArgs args)
     {
+        if (_disposed) return;
         Seek(args.RequestedPlaybackPosition);
     }
 
     private void OnMediaOpened(MediaPlayer sender, object args)
     {
+        if (_disposed) return;
         var pending = _pendingInitialSeek;
         _pendingInitialSeek = null;
+        var dur = Duration;
         if (pending.HasValue && pending.Value > TimeSpan.Zero)
         {
             Seek(pending.Value);
+            UpdateSmtcTimeline(pending.Value, dur, force: true);
+            return;
         }
-        UpdateSmtcTimeline(Position, Duration, force: true);
+        UpdateSmtcTimeline(Position, dur, force: true);
     }
 
     private void OnPlaybackStateChanged(MediaPlaybackSession sender, object args)
     {
+        if (_disposed) return;
         var playing = sender.PlaybackState == MediaPlaybackState.Playing;
         if (playing)
         {
-            _smtc.PlaybackStatus = MediaPlaybackStatus.Playing;
-            lock (_statsLock) _currentTrackStartedAt ??= DateTimeOffset.UtcNow;
+            _queueExhausted = false;
+            lock (_smtcLock)
+            {
+                if (!_disposed) _smtc.PlaybackStatus = MediaPlaybackStatus.Playing;
+            }
+            lock (_statsLock)
+            {
+                var now = DateTimeOffset.UtcNow;
+                _currentTrackStartedAt ??= now;
+                _currentTrackPlayedAt ??= now;
+            }
         }
         else
         {
-            lock (_statsLock)
+            StopListeningTimer();
+            lock (_smtcLock)
             {
-                if (_currentTrackStartedAt is not null)
+                if (!_disposed)
                 {
-                    _accumulatedListenedSec += (DateTimeOffset.UtcNow - _currentTrackStartedAt.Value).TotalSeconds;
-                    _currentTrackStartedAt = null;
+                    _smtc.PlaybackStatus = sender.PlaybackState == MediaPlaybackState.Paused
+                        ? MediaPlaybackStatus.Paused
+                        : MediaPlaybackStatus.Stopped;
                 }
             }
-            _smtc.PlaybackStatus = sender.PlaybackState == MediaPlaybackState.Paused
-                ? MediaPlaybackStatus.Paused
-                : MediaPlaybackStatus.Stopped;
         }
         UpdateSmtcTimeline(Position, Duration, force: true);
         IsPlayingChanged?.Invoke(this, playing);
@@ -693,13 +807,33 @@ public sealed class AudioPlayerService : IDisposable
 
     private void OnMediaFailed(MediaPlayer sender, MediaPlayerFailedEventArgs args)
     {
+        if (_disposed) return;
+        StopListeningTimer();
+        lock (_smtcLock)
+        {
+            if (!_disposed) _smtc.PlaybackStatus = MediaPlaybackStatus.Stopped;
+        }
+        IsPlayingChanged?.Invoke(this, false);
         PlaybackError?.Invoke(this, $"Playback failed: {args.ErrorMessage}");
+    }
+
+    private void StopListeningTimer()
+    {
+        lock (_statsLock)
+        {
+            if (_currentTrackStartedAt is not null)
+            {
+                _accumulatedListenedSec += (DateTimeOffset.UtcNow - _currentTrackStartedAt.Value).TotalSeconds;
+                _currentTrackStartedAt = null;
+            }
+        }
     }
 
     private void FlushListenedTime(bool persistSynchronously = false)
     {
         string? trackId;
         double total;
+        DateTimeOffset? playedAt;
         lock (_statsLock)
         {
             trackId = _lastFlushedTrackId ?? CurrentTrack?.Id;
@@ -710,15 +844,18 @@ public sealed class AudioPlayerService : IDisposable
             {
                 total += (DateTimeOffset.UtcNow - _currentTrackStartedAt.Value).TotalSeconds;
             }
+            playedAt = _currentTrackPlayedAt;
             _currentTrackStartedAt = null;
+            _currentTrackPlayedAt = null;
             _accumulatedListenedSec = 0;
         }
 
         if (total < 5) return;
 
+        var sessionVersion = Interlocked.Read(ref _sessionVersion);
         if (persistSynchronously)
         {
-            _sync.QueuePlay(trackId, total);
+            _sync.QueuePlay(trackId, total, playedAt: playedAt);
             return;
         }
 
@@ -726,11 +863,13 @@ public sealed class AudioPlayerService : IDisposable
         {
             try
             {
-                await _api.RecordPlayAsync(trackId, total).ConfigureAwait(false);
+                if (sessionVersion != Interlocked.Read(ref _sessionVersion)) return;
+                await _api.RecordPlayAsync(trackId, total, playedAt: playedAt).ConfigureAwait(false);
             }
             catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
             {
-                _sync.QueuePlay(trackId, total);
+                if (sessionVersion != Interlocked.Read(ref _sessionVersion)) return;
+                _sync.QueuePlay(trackId, total, playedAt: playedAt);
             }
             catch
             {

@@ -8,6 +8,9 @@ public sealed record TranslationBatch(
 
 public static partial class TranslationAligner
 {
+    [GeneratedRegex(@"\[\s*\[\s*MWL\s*:\s*(\d+)\s*\]\s*\]", RegexOptions.IgnoreCase)]
+    private static partial Regex MwlMarkerRegex();
+
     [GeneratedRegex(@"\[\s*(\d+)\s*\]")]
     private static partial Regex InlineMarkerRegex();
 
@@ -21,8 +24,8 @@ public static partial class TranslationAligner
             var trimmed = (lines[i] ?? string.Empty).Trim();
             if (trimmed.Length == 0) continue;
             indices.Add(i);
-            // Prefixing each non-empty line with a numeric marker stops MT engines from merging adjacent lines.
-            payloadLines.Add($"[{indices.Count - 1}] {trimmed}");
+            // Prefixing each non-empty line with an unambiguous marker stops MT engines from merging lines or colliding with lyric brackets like "[2]".
+            payloadLines.Add($"[[MWL:{indices.Count - 1}]] {trimmed}");
         }
 
         return new TranslationBatch(indices, string.Join('\n', payloadLines));
@@ -37,30 +40,22 @@ public static partial class TranslationAligner
         }
 
         var normalized = translatedText.Replace("\r\n", "\n").Replace('\r', '\n');
+        var minRequired = Math.Max(1, batch.OriginalIndices.Count / 2);
 
-        // Handle translators/romanizers (e.g. Google dt=rm) that strip newlines and add spaces inside "[0 ]".
-        var inlineMatches = new List<(int Slot, int Start, int End)>();
-        var lastSlot = -1;
-        foreach (Match m in InlineMarkerRegex().Matches(normalized))
+        // Prefer explicit [[MWL:n]] tokens; fall back to legacy [n] only if no unambiguous markers are present.
+        var matches = ExtractSequentialMarkers(MwlMarkerRegex(), normalized, batch.OriginalIndices.Count);
+        if (matches.Count < minRequired)
         {
-            if (int.TryParse(m.Groups[1].Value, out var slot)
-                && slot >= 0
-                && slot < batch.OriginalIndices.Count
-                && slot > lastSlot)
-            {
-                inlineMatches.Add((slot, m.Index, m.Index + m.Length));
-                lastSlot = slot;
-            }
+            matches = ExtractSequentialMarkers(InlineMarkerRegex(), normalized, batch.OriginalIndices.Count);
         }
 
-        if (inlineMatches.Count >= Math.Max(1, batch.OriginalIndices.Count / 2))
+        if (matches.Count >= minRequired)
         {
-            for (var i = 0; i < inlineMatches.Count; i++)
+            for (var i = 0; i < matches.Count; i++)
             {
-                var current = inlineMatches[i];
-                var textEnd = i + 1 < inlineMatches.Count ? inlineMatches[i + 1].Start : normalized.Length;
+                var current = matches[i];
+                var textEnd = i + 1 < matches.Count ? matches[i + 1].Start : normalized.Length;
                 var segment = normalized[current.End..textEnd].Trim();
-                // Clean any accidental leading space before Japanese suffixes like "[16]-kun".
                 if (segment.Length > 0)
                 {
                     result[batch.OriginalIndices[current.Slot]] = segment;
@@ -82,5 +77,23 @@ public static partial class TranslationAligner
             result[batch.OriginalIndices[i]] = rawLines[i];
         }
         return result;
+    }
+
+    private static List<(int Slot, int Start, int End)> ExtractSequentialMarkers(Regex regex, string normalized, int expectedCount)
+    {
+        var inlineMatches = new List<(int Slot, int Start, int End)>();
+        var lastSlot = -1;
+        foreach (Match m in regex.Matches(normalized))
+        {
+            if (int.TryParse(m.Groups[1].Value, out var slot)
+                && slot >= 0
+                && slot < expectedCount
+                && slot > lastSlot)
+            {
+                inlineMatches.Add((slot, m.Index, m.Index + m.Length));
+                lastSlot = slot;
+            }
+        }
+        return inlineMatches;
     }
 }

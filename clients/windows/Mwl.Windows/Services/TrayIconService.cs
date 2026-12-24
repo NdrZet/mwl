@@ -10,6 +10,9 @@ public sealed class TrayIconService : IDisposable
     private const uint WmRButtonUp = 0x0205;
     private const uint WmContextMenu = 0x007B;
     private const uint WmCommand = 0x0111;
+    private const uint WmNull = 0x0000;
+    private const int SmCxSmIcon = 49;
+    private const int SmCySmIcon = 50;
 
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
@@ -39,6 +42,8 @@ public sealed class TrayIconService : IDisposable
     private readonly bool _ownsIcon;
     private readonly Func<bool> _isPlayingProvider;
     private bool _iconAdded;
+    private bool _classRegistered;
+    private string _lastTooltip = "MWL Music";
     private bool _disposed;
 
     public event Action? OpenRequested;
@@ -56,7 +61,8 @@ public sealed class TrayIconService : IDisposable
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "mwl.ico");
         if (File.Exists(iconPath))
         {
-            _hIcon = LoadImageW(IntPtr.Zero, iconPath, ImageIcon, 16, 16, LrLoadFromFile);
+            var (cx, cy) = GetSmallIconMetrics();
+            _hIcon = LoadImageW(IntPtr.Zero, iconPath, ImageIcon, cx, cy, LrLoadFromFile);
             _ownsIcon = _hIcon != IntPtr.Zero;
         }
         if (_hIcon == IntPtr.Zero)
@@ -72,12 +78,15 @@ public sealed class TrayIconService : IDisposable
             hInstance = hInstance,
             lpszClassName = _className,
         };
-        RegisterClassExW(ref wc);
-
-        _hwnd = CreateWindowExW(0, _className, "MWL Tray Host", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
-        if (_hwnd != IntPtr.Zero)
+        var atom = RegisterClassExW(ref wc);
+        _classRegistered = atom != 0;
+        if (_classRegistered)
         {
-            AddOrModifyIcon("MWL Music", NimAdd);
+            _hwnd = CreateWindowExW(0, _className, "MWL Tray Host", 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
+            if (_hwnd != IntPtr.Zero)
+            {
+                AddOrModifyIcon(_lastTooltip, NimAdd);
+            }
         }
     }
 
@@ -85,6 +94,7 @@ public sealed class TrayIconService : IDisposable
     {
         if (_disposed || _hwnd == IntPtr.Zero) return;
         var clipped = text.Length > 120 ? text[..117] + "..." : text;
+        _lastTooltip = clipped;
         AddOrModifyIcon(clipped, _iconAdded ? NimModify : NimAdd);
     }
 
@@ -124,6 +134,8 @@ public sealed class TrayIconService : IDisposable
             GetCursorPos(out var pt);
             SetForegroundWindow(_hwnd);
             var cmd = TrackPopupMenuEx(menu, TpmRightButton | TpmReturnCmd, pt.X, pt.Y, _hwnd, IntPtr.Zero);
+            // Required by Win32 so the tray popup dismisses reliably when clicking outside.
+            PostMessageW(_hwnd, WmNull, IntPtr.Zero, IntPtr.Zero);
             HandleCommand((int)cmd);
         }
         finally
@@ -149,7 +161,7 @@ public sealed class TrayIconService : IDisposable
         if (msg == _taskbarCreatedMsg && _taskbarCreatedMsg != 0)
         {
             _iconAdded = false;
-            AddOrModifyIcon("MWL Music", NimAdd);
+            AddOrModifyIcon(_lastTooltip, NimAdd);
             return IntPtr.Zero;
         }
 
@@ -197,7 +209,11 @@ public sealed class TrayIconService : IDisposable
         {
             DestroyWindow(_hwnd);
         }
-        UnregisterClassW(_className, GetModuleHandleW(null));
+        if (_classRegistered)
+        {
+            UnregisterClassW(_className, GetModuleHandleW(null));
+            _classRegistered = false;
+        }
         if (_ownsIcon && _hIcon != IntPtr.Zero)
         {
             DestroyIcon(_hIcon);
@@ -298,8 +314,39 @@ public sealed class TrayIconService : IDisposable
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out PointStruct lpPoint);
 
+    private static (int Width, int Height) GetSmallIconMetrics()
+    {
+        try
+        {
+            var dpi = GetDpiForSystem();
+            if (dpi == 0) dpi = 96;
+            var cx = GetSystemMetricsForDpi(SmCxSmIcon, dpi);
+            var cy = GetSystemMetricsForDpi(SmCySmIcon, dpi);
+            if (cx > 0 && cy > 0) return (cx, cy);
+        }
+        catch
+        {
+            // Fall back to system-default metrics on older OS builds.
+        }
+        var fallbackX = GetSystemMetrics(SmCxSmIcon);
+        var fallbackY = GetSystemMetrics(SmCySmIcon);
+        return (fallbackX > 0 ? fallbackX : 16, fallbackY > 0 ? fallbackY : 16);
+    }
+
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandleW(string? lpModuleName);

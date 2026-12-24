@@ -31,7 +31,10 @@ internal static class ThemeBrushes
             : new SolidColorBrush(Microsoft.UI.Colors.Gray);
 }
 
-public sealed record PlaylistRowItem(string Id, string Name, string TrackCountLabel, PlaylistDto Playlist);
+public sealed record PlaylistRowItem(string Id, string Name, string TrackCountLabel, PlaylistDto Playlist)
+{
+    public string DeleteLabel => Loc.Get("Delete");
+}
 
 public sealed class TrackRowViewModel : ObservableObject
 {
@@ -127,9 +130,22 @@ public sealed class TrackRowViewModel : ObservableObject
     public string LikeGlyph => _isLiked ? "\uEB52" : "\uEB51";
     public Brush LikeBrush => ThemeBrushes.Get(_isLiked ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
     public string OfflineGlyph => _isPinned ? "\uE73E" : "\uE896";
-    public string OfflineTooltip => _isPinned ? "Saved offline (click to unpin)" : "Save offline";
+    public string OfflineTooltip => Loc.Get(_isPinned ? "SavedOfflineTooltip" : "SaveOfflineTooltip");
     public Brush OfflineBrush => ThemeBrushes.Get(_isPinned ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
     public Brush TitleBrush => ThemeBrushes.Get(_isCurrent ? "AccentTextFillColorPrimaryBrush" : "TextFillColorPrimaryBrush");
+
+    public void RefreshThemeBrushes()
+    {
+        RaisePropertyChanged(nameof(LikeBrush));
+        RaisePropertyChanged(nameof(OfflineBrush));
+        RaisePropertyChanged(nameof(TitleBrush));
+        RaisePropertyChanged(nameof(OfflineTooltip));
+        RaisePropertyChanged(nameof(LikeTooltip));
+        RaisePropertyChanged(nameof(MoreActionsTooltip));
+    }
+
+    public string LikeTooltip => Loc.Get("Like");
+    public string MoreActionsTooltip => Loc.Get("MoreActions");
 
     public static string FormatTime(TimeSpan time)
     {
@@ -168,6 +184,14 @@ public sealed class QueueItemViewModel : ObservableObject
     }
 
     public Brush TitleBrush => ThemeBrushes.Get(_isCurrent ? "AccentTextFillColorPrimaryBrush" : "TextFillColorPrimaryBrush");
+
+    public void RefreshThemeBrushes()
+    {
+        RaisePropertyChanged(nameof(TitleBrush));
+        RaisePropertyChanged(nameof(RemoveTooltip));
+    }
+
+    public string RemoveTooltip => Loc.Get("Remove");
 
     public QueueItemViewModel(TrackDto track, int queueIndex, bool isCurrent)
     {
