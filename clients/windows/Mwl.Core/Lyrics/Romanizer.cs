@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 
@@ -7,13 +8,36 @@ public static class Romanizer
 {
     public const string CacheLangKey = "romaji";
 
-    private static readonly HttpClient FallbackHttp = new(new SocketsHttpHandler
+    private static readonly Lock ClientGate = new();
+    private static readonly SemaphoreSlim RateGate = new(1, 1);
+    private static readonly TimeSpan MinRequestInterval = TimeSpan.FromMilliseconds(350);
+    private static HttpClient? _fallbackHttp;
+    private static DateTimeOffset _lastRequestUtc = DateTimeOffset.MinValue;
+    private static DateTimeOffset _cooldownUntilUtc = DateTimeOffset.MinValue;
+
+    private static HttpClient GetClient()
     {
-        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
-    })
+        lock (ClientGate)
+        {
+            _fallbackHttp ??= new HttpClient(new SocketsHttpHandler
+            {
+                PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            })
+            {
+                Timeout = TimeSpan.FromSeconds(15),
+            };
+            return _fallbackHttp;
+        }
+    }
+
+    public static void DisposeHttpClient()
     {
-        Timeout = TimeSpan.FromSeconds(15),
-    };
+        lock (ClientGate)
+        {
+            _fallbackHttp?.Dispose();
+            _fallbackHttp = null;
+        }
+    }
 
     public static bool NeedsRomanization(string? text)
     {
@@ -28,36 +52,82 @@ public static class Romanizer
         return false;
     }
 
-    public static async Task<string> RomanizeViaTranslateEndpointAsync(string text, CancellationToken ct = default)
+    public static Task<string> RomanizeViaTranslateEndpointAsync(string text, CancellationToken ct = default) =>
+        RomanizeViaTranslateEndpointAsync(text, GetClient(), ct);
+
+    internal static async Task<string> RomanizeViaTranslateEndpointAsync(
+        string text,
+        HttpClient httpClient,
+        CancellationToken ct = default)
     {
-        using var content = new FormUrlEncodedContent([new KeyValuePair<string, string>("q", text)]);
-        using var res = await FallbackHttp.PostAsync(
-            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=rm",
-            content,
-            ct).ConfigureAwait(false);
-        res.EnsureSuccessStatusCode();
-
-        await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+        await RateGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            return string.Empty;
-        }
-
-        var segments = doc.RootElement[0];
-        if (segments.ValueKind != JsonValueKind.Array) return string.Empty;
-
-        var sb = new StringBuilder();
-        foreach (var seg in segments.EnumerateArray())
-        {
-            if (seg.ValueKind == JsonValueKind.Array
-                && seg.GetArrayLength() > 3
-                && seg[3].ValueKind == JsonValueKind.String)
+            var now = DateTimeOffset.UtcNow;
+            if (now < _cooldownUntilUtc)
             {
-                sb.Append(seg[3].GetString());
+                throw new HttpRequestException(
+                    $"Romanizer endpoint is rate-limited until {_cooldownUntilUtc:O}.",
+                    inner: null,
+                    statusCode: HttpStatusCode.TooManyRequests);
             }
+
+            var elapsed = now - _lastRequestUtc;
+            if (elapsed < MinRequestInterval)
+            {
+                await Task.Delay(MinRequestInterval - elapsed, ct).ConfigureAwait(false);
+            }
+            _lastRequestUtc = DateTimeOffset.UtcNow;
+
+            using var content = new FormUrlEncodedContent([new KeyValuePair<string, string>("q", text)]);
+            using var res = await httpClient.PostAsync(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=rm",
+                content,
+                ct).ConfigureAwait(false);
+
+            if (res.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                var retryAfter = res.Headers.RetryAfter?.Delta
+                    ?? (res.Headers.RetryAfter?.Date is { } retryDate ? retryDate - DateTimeOffset.UtcNow : (TimeSpan?)null)
+                    ?? TimeSpan.FromSeconds(60);
+                var clamped = TimeSpan.FromSeconds(Math.Clamp(retryAfter.TotalSeconds, 5, 300));
+                _cooldownUntilUtc = DateTimeOffset.UtcNow + clamped;
+            }
+
+            res.EnsureSuccessStatusCode();
+
+            await using var stream = await res.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+            {
+                return string.Empty;
+            }
+
+            var segments = doc.RootElement[0];
+            if (segments.ValueKind != JsonValueKind.Array) return string.Empty;
+
+            var sb = new StringBuilder();
+            foreach (var seg in segments.EnumerateArray())
+            {
+                if (seg.ValueKind == JsonValueKind.Array
+                    && seg.GetArrayLength() > 3
+                    && seg[3].ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(seg[3].GetString());
+                }
+            }
+            return sb.ToString();
         }
-        return sb.ToString();
+        finally
+        {
+            RateGate.Release();
+        }
+    }
+
+    internal static void ResetRateLimitStateForTests()
+    {
+        _lastRequestUtc = DateTimeOffset.MinValue;
+        _cooldownUntilUtc = DateTimeOffset.MinValue;
     }
 
     /// <summary>

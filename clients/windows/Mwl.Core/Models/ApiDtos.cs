@@ -60,7 +60,59 @@ public sealed record TrackDto(
     [property: JsonPropertyName("isAvailable")] bool IsAvailable,
     [property: JsonPropertyName("isLiked")] bool IsLiked,
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
-    [property: JsonPropertyName("createdAt")] string? CreatedAt = null);
+    [property: JsonPropertyName("createdAt")] string? CreatedAt = null,
+    [property: JsonPropertyName("playCount")] int? PlayCount = null,
+    [property: JsonPropertyName("isExternal")] bool IsExternal = false,
+    [property: JsonPropertyName("externalId")] string? ExternalId = null,
+    [property: JsonPropertyName("provider")] string? Provider = null,
+    [property: JsonPropertyName("isPreview")] bool IsPreview = false,
+    [property: JsonPropertyName("streamUrl")] string? StreamUrl = null,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null,
+    [property: JsonPropertyName("canImport")] bool CanImport = false,
+    [property: JsonPropertyName("inLibrary")] bool InLibrary = false,
+    [property: JsonPropertyName("localTrackId")] string? LocalTrackId = null,
+    [property: JsonPropertyName("releaseYear")] int? ReleaseYear = null,
+    [property: JsonPropertyName("explicit")] bool Explicit = false,
+    [property: JsonPropertyName("artist")] string? Artist = null,
+    [property: JsonPropertyName("album")] string? Album = null)
+{
+    public string ResolvedId =>
+        !string.IsNullOrWhiteSpace(Id)
+            ? Id
+            : !string.IsNullOrWhiteSpace(Provider) && !string.IsNullOrWhiteSpace(ExternalId)
+                ? ExternalTrackDto.BuildStableId(Provider, ExternalId)
+                : Id ?? string.Empty;
+
+    public TrackDto Normalize()
+    {
+        var isExt = IsExternal || (!string.IsNullOrWhiteSpace(Provider) && !string.IsNullOrWhiteSpace(ExternalId));
+        var resolvedId = ResolvedId;
+        var resolvedArtist = !string.IsNullOrWhiteSpace(ArtistName) ? ArtistName : (Artist ?? string.Empty);
+        var resolvedAlbum = !string.IsNullOrWhiteSpace(AlbumTitle) ? AlbumTitle : (Album ?? string.Empty);
+        var resolvedMime = !string.IsNullOrWhiteSpace(MimeType)
+            ? MimeType
+            : isExt
+                ? (string.Equals(Provider, "itunes", StringComparison.OrdinalIgnoreCase) ? "audio/mp4" : "audio/mpeg")
+                : string.Empty;
+
+        return this with
+        {
+            Id = resolvedId,
+            Title = Title ?? string.Empty,
+            ArtistId = ArtistId ?? string.Empty,
+            ArtistName = resolvedArtist,
+            AlbumId = AlbumId ?? string.Empty,
+            AlbumTitle = resolvedAlbum,
+            Year = Year ?? ReleaseYear,
+            MimeType = resolvedMime,
+            ContentEtag = ContentEtag ?? string.Empty,
+            IsAvailable = isExt ? true : IsAvailable,
+            IsExternal = isExt,
+            UpdatedAt = UpdatedAt ?? string.Empty,
+            ReleaseYear = ReleaseYear ?? Year,
+        };
+    }
+}
 
 public sealed record AlbumDto(
     [property: JsonPropertyName("id")] string Id,
@@ -215,7 +267,9 @@ public sealed record OfflineStorageStats(
     long AutoCacheBytes,
     int AutoCacheCount,
     long CoverCacheBytes,
-    int CoverCacheCount);
+    int CoverCacheCount,
+    long TempPartBytes = 0,
+    int TempPartCount = 0);
 
 public sealed record PinnedTrackItem(
     CachedTrackEntry CacheEntry,
@@ -256,6 +310,246 @@ public sealed record ScanJobDto(
     [property: JsonPropertyName("startedAt")] string? StartedAt,
     [property: JsonPropertyName("finishedAt")] string? FinishedAt,
     [property: JsonPropertyName("createdAt")] string CreatedAt);
+
+public sealed record ExternalTrackDto(
+    [property: JsonPropertyName("externalId")] string ExternalId,
+    [property: JsonPropertyName("provider")] string Provider,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("artist")] string? Artist = null,
+    [property: JsonPropertyName("artistName")] string? ArtistName = null,
+    [property: JsonPropertyName("album")] string? Album = null,
+    [property: JsonPropertyName("albumTitle")] string? AlbumTitle = null,
+    [property: JsonPropertyName("durationSec")] double DurationSec = 0,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null,
+    [property: JsonPropertyName("isPreview")] bool IsPreview = true,
+    [property: JsonPropertyName("streamUrl")] string? StreamUrl = null,
+    [property: JsonPropertyName("canImport")] bool CanImport = false,
+    [property: JsonPropertyName("inLibrary")] bool InLibrary = false,
+    [property: JsonPropertyName("localTrackId")] string? LocalTrackId = null,
+    [property: JsonPropertyName("releaseYear")] int? ReleaseYear = null,
+    [property: JsonPropertyName("genre")] string? Genre = null,
+    [property: JsonPropertyName("explicit")] bool Explicit = false,
+    [property: JsonPropertyName("isExternal")] bool IsExternal = true,
+    [property: JsonPropertyName("id")] string? Id = null)
+{
+    public static string BuildStableId(string provider, string externalId) =>
+        $"ext:{provider.Trim().ToLowerInvariant()}:{externalId.Trim()}";
+
+    public TrackDto ToTrackDto()
+    {
+        var safeProvider = (Provider ?? string.Empty).Trim().ToLowerInvariant();
+        var safeExternalId = (ExternalId ?? string.Empty).Trim();
+        var resolvedId = !string.IsNullOrWhiteSpace(Id)
+            ? Id
+            : !string.IsNullOrWhiteSpace(safeProvider) && !string.IsNullOrWhiteSpace(safeExternalId)
+                ? BuildStableId(safeProvider, safeExternalId)
+                : string.Empty;
+        var resolvedArtist = !string.IsNullOrWhiteSpace(ArtistName) ? ArtistName : (Artist ?? string.Empty);
+        var resolvedAlbum = !string.IsNullOrWhiteSpace(AlbumTitle) ? AlbumTitle : (Album ?? string.Empty);
+        var mime = safeProvider == "itunes" ? "audio/mp4" : "audio/mpeg";
+
+        return new TrackDto(
+            Id: resolvedId,
+            Title: Title ?? string.Empty,
+            ArtistId: string.Empty,
+            ArtistName: resolvedArtist,
+            AlbumId: string.Empty,
+            AlbumTitle: resolvedAlbum,
+            TrackNumber: null,
+            DiscNumber: null,
+            Year: ReleaseYear,
+            Genre: Genre,
+            DurationSec: DurationSec,
+            BitrateKbps: null,
+            SampleRate: null,
+            MimeType: mime,
+            FileSize: 0,
+            ContentEtag: string.Empty,
+            CoverHash: null,
+            IsAvailable: true,
+            IsLiked: false,
+            UpdatedAt: string.Empty,
+            CreatedAt: null,
+            PlayCount: null,
+            IsExternal: true,
+            ExternalId: safeExternalId,
+            Provider: safeProvider,
+            IsPreview: IsPreview,
+            StreamUrl: StreamUrl,
+            CoverUrl: CoverUrl,
+            CanImport: CanImport,
+            InLibrary: InLibrary,
+            LocalTrackId: LocalTrackId,
+            ReleaseYear: ReleaseYear,
+            Explicit: Explicit,
+            Artist: Artist ?? resolvedArtist,
+            Album: Album ?? resolvedAlbum);
+    }
+}
+
+public sealed record ExternalArtistDto(
+    [property: JsonPropertyName("externalId")] string ExternalId,
+    [property: JsonPropertyName("provider")] string Provider,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("imageUrl")] string? ImageUrl = null,
+    [property: JsonPropertyName("genre")] string? Genre = null,
+    [property: JsonPropertyName("inLibrary")] bool InLibrary = false,
+    [property: JsonPropertyName("localArtistId")] string? LocalArtistId = null);
+
+public sealed record ExternalAlbumDto(
+    [property: JsonPropertyName("externalId")] string ExternalId,
+    [property: JsonPropertyName("provider")] string Provider,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("artistName")] string? ArtistName = null,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null,
+    [property: JsonPropertyName("releaseYear")] int? ReleaseYear = null,
+    [property: JsonPropertyName("trackCount")] int? TrackCount = null,
+    [property: JsonPropertyName("inLibrary")] bool InLibrary = false,
+    [property: JsonPropertyName("localAlbumId")] string? LocalAlbumId = null);
+
+public sealed record MixCardDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("subtitle")] string Subtitle,
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("accentColor")] string? AccentColor,
+    [property: JsonPropertyName("coverHash")] string? CoverHash,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl,
+    [property: JsonPropertyName("trackIds")] IReadOnlyList<string> TrackIds,
+    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks);
+
+public sealed record BecauseYouListenedToDto(
+    [property: JsonPropertyName("seedArtist")] ArtistDto? SeedArtist,
+    [property: JsonPropertyName("seedTrack")] TrackDto? SeedTrack,
+    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks);
+
+public sealed record HomeRecommendationsDto(
+    [property: JsonPropertyName("quickPicks")] IReadOnlyList<TrackDto> QuickPicks,
+    [property: JsonPropertyName("recentlyPlayed")] IReadOnlyList<TrackDto> RecentlyPlayed,
+    [property: JsonPropertyName("madeForYou")] IReadOnlyList<MixCardDto> MadeForYou,
+    [property: JsonPropertyName("recommendedTracks")] IReadOnlyList<TrackDto> RecommendedTracks,
+    [property: JsonPropertyName("becauseYouListenedTo")] BecauseYouListenedToDto? BecauseYouListenedTo,
+    [property: JsonPropertyName("topArtists")] IReadOnlyList<ArtistDto> TopArtists,
+    [property: JsonPropertyName("discoverOnline")] IReadOnlyList<ExternalTrackDto> DiscoverOnline);
+
+public sealed record RadioSeedDto(
+    [property: JsonPropertyName("type")] string Type,
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("title")] string Title);
+
+public sealed record RadioResponseDto(
+    [property: JsonPropertyName("seed")] RadioSeedDto Seed,
+    [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks);
+
+public sealed record SimilarArtistsResponseDto(
+    [property: JsonPropertyName("local")] IReadOnlyList<ArtistDto> Local,
+    [property: JsonPropertyName("external")] IReadOnlyList<ExternalArtistDto> External);
+
+public sealed record DiscoverCapabilitiesDto(
+    [property: JsonPropertyName("enabled")] bool Enabled,
+    [property: JsonPropertyName("providers")] IReadOnlyList<string> Providers,
+    [property: JsonPropertyName("canFullStream")] bool CanFullStream,
+    [property: JsonPropertyName("canPreviewStream")] bool CanPreviewStream,
+    [property: JsonPropertyName("canImport")] bool CanImport,
+    [property: JsonPropertyName("importerAvailable")] bool ImporterAvailable,
+    [property: JsonPropertyName("importRootConfigured")] bool ImportRootConfigured);
+
+public sealed record DiscoverSearchResponseDto(
+    [property: JsonPropertyName("tracks")] IReadOnlyList<ExternalTrackDto> Tracks,
+    [property: JsonPropertyName("artists")] IReadOnlyList<ExternalArtistDto> Artists,
+    [property: JsonPropertyName("albums")] IReadOnlyList<ExternalAlbumDto> Albums);
+
+public sealed record DiscoverTrendingResponseDto(
+    [property: JsonPropertyName("tracks")] IReadOnlyList<ExternalTrackDto> Tracks,
+    [property: JsonPropertyName("provider")] string Provider);
+
+public sealed record DiscoverRelatedResponseDto(
+    [property: JsonPropertyName("tracks")] IReadOnlyList<ExternalTrackDto> Tracks,
+    [property: JsonPropertyName("artists")] IReadOnlyList<ExternalArtistDto> Artists);
+
+public sealed record ImportJobDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("userId")] string UserId,
+    [property: JsonPropertyName("provider")] string Provider,
+    [property: JsonPropertyName("externalId")] string ExternalId,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("artist")] string Artist,
+    [property: JsonPropertyName("album")] string? Album,
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("progress")] double Progress,
+    [property: JsonPropertyName("mode")] string Mode,
+    [property: JsonPropertyName("error")] string? Error,
+    [property: JsonPropertyName("localTrackId")] string? LocalTrackId,
+    [property: JsonPropertyName("createdAt")] string CreatedAt,
+    [property: JsonPropertyName("updatedAt")] string UpdatedAt,
+    [property: JsonPropertyName("finishedAt")] string? FinishedAt);
+
+public sealed record ImportJobResponseDto(
+    [property: JsonPropertyName("job")] ImportJobDto Job);
+
+public sealed record ImportJobsResponseDto(
+    [property: JsonPropertyName("jobs")] IReadOnlyList<ImportJobDto> Jobs);
+
+public sealed record ImportTrackRequestDto(
+    [property: JsonPropertyName("provider")] string Provider,
+    [property: JsonPropertyName("externalId")] string ExternalId,
+    [property: JsonPropertyName("title")] string Title,
+    [property: JsonPropertyName("artist")] string Artist,
+    [property: JsonPropertyName("album")] string? Album = null,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null,
+    [property: JsonPropertyName("allowPreviewFallback")] bool AllowPreviewFallback = false);
+
+public sealed record AdminMemoryDto(
+    [property: JsonPropertyName("rssBytes")] long RssBytes,
+    [property: JsonPropertyName("heapUsedBytes")] long HeapUsedBytes,
+    [property: JsonPropertyName("heapTotalBytes")] long HeapTotalBytes);
+
+public sealed record AdminStorageDto(
+    [property: JsonPropertyName("dbBytes")] long DbBytes,
+    [property: JsonPropertyName("walBytes")] long WalBytes,
+    [property: JsonPropertyName("cacheBytes")] long CacheBytes,
+    [property: JsonPropertyName("coverCacheBytes")] long CoverCacheBytes,
+    [property: JsonPropertyName("totalAudioBytes")] long TotalAudioBytes);
+
+public sealed record AdminTotalsDto(
+    [property: JsonPropertyName("tracks")] int Tracks,
+    [property: JsonPropertyName("availableTracks")] int AvailableTracks,
+    [property: JsonPropertyName("unavailableTracks")] int UnavailableTracks,
+    [property: JsonPropertyName("albums")] int Albums,
+    [property: JsonPropertyName("artists")] int Artists,
+    [property: JsonPropertyName("playlists")] int Playlists,
+    [property: JsonPropertyName("users")] int Users,
+    [property: JsonPropertyName("activeSessions")] int ActiveSessions,
+    [property: JsonPropertyName("totalPlays")] int TotalPlays,
+    [property: JsonPropertyName("likes")] int Likes);
+
+public sealed record AdminFormatStatDto(
+    [property: JsonPropertyName("format")] string Format,
+    [property: JsonPropertyName("count")] int Count,
+    [property: JsonPropertyName("bytes")] long Bytes);
+
+public sealed record AdminScannerSummaryDto(
+    [property: JsonPropertyName("activeJob")] ScanJobDto? ActiveJob,
+    [property: JsonPropertyName("recentJobs")] IReadOnlyList<ScanJobDto> RecentJobs);
+
+public sealed record AdminAuditLogDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("userId")] string? UserId,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("targetType")] string? TargetType,
+    [property: JsonPropertyName("targetId")] string? TargetId,
+    [property: JsonPropertyName("details")] string? Details,
+    [property: JsonPropertyName("createdAt")] string CreatedAt);
+
+public sealed record AdminOverviewDto(
+    [property: JsonPropertyName("uptimeSec")] double UptimeSec,
+    [property: JsonPropertyName("nodeVersion")] string NodeVersion,
+    [property: JsonPropertyName("memory")] AdminMemoryDto Memory,
+    [property: JsonPropertyName("storage")] AdminStorageDto Storage,
+    [property: JsonPropertyName("totals")] AdminTotalsDto Totals,
+    [property: JsonPropertyName("formats")] IReadOnlyList<AdminFormatStatDto> Formats,
+    [property: JsonPropertyName("scanner")] AdminScannerSummaryDto Scanner,
+    [property: JsonPropertyName("recentAudit")] IReadOnlyList<AdminAuditLogDto> RecentAudit);
 
 public enum QueueRepeatMode
 {

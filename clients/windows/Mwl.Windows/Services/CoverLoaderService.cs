@@ -166,11 +166,49 @@ public sealed class CoverLoaderService : IDisposable
         }
     }
 
+    public Task<string?> GetCachedOrFetchExternalCoverPathAsync(
+        string cacheKey,
+        string? coverUrl,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(coverUrl)) return Task.FromResult<string?>(null);
+
+        Uri? uri = null;
+        bool isServerRelative = false;
+        if (coverUrl.StartsWith("/", StringComparison.Ordinal))
+        {
+            if (Uri.TryCreate(new Uri(_api.BaseUrl.TrimEnd('/') + "/"), coverUrl.TrimStart('/'), out uri))
+            {
+                isServerRelative = true;
+            }
+        }
+        else if (Uri.TryCreate(coverUrl, UriKind.Absolute, out uri)
+            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+        {
+            // External absolute URL — never send MWL auth headers.
+            isServerRelative = false;
+        }
+        else
+        {
+            return Task.FromResult<string?>(null);
+        }
+
+        if (uri is null) return Task.FromResult<string?>(null);
+        var urlStr = uri.ToString();
+        var cached = _cache.GetCachedArtistImagePath(cacheKey, "ext", urlStr);
+        if (cached is not null) return Task.FromResult<string?>(cached);
+
+        var key = $"ext:{cacheKey}:{urlStr}";
+        var task = _inFlight.GetOrAdd(key, _ => FetchAndPersistArtistImageAsync(key, cacheKey, "ext", uri, useAuthClient: isServerRelative));
+        return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
+    }
+
     private async Task<string?> FetchAndPersistArtistImageAsync(
         string key,
         string artistId,
         string kind,
-        Uri uri)
+        Uri uri,
+        bool useAuthClient = false)
     {
         await _fetchLimiter.WaitAsync().ConfigureAwait(false);
         try
@@ -178,7 +216,8 @@ public sealed class CoverLoaderService : IDisposable
             var existing = _cache.GetCachedArtistImagePath(artistId, kind, uri.ToString());
             if (existing is not null) return existing;
 
-            using var res = await _externalHttp.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+            var client = useAuthClient ? _api.HttpClient : _externalHttp;
+            using var res = await client.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
             if (!res.IsSuccessStatusCode) return null;
 
             var mediaType = res.Content.Headers.ContentType?.MediaType?.ToLowerInvariant() ?? string.Empty;
@@ -219,5 +258,9 @@ public sealed class CoverLoaderService : IDisposable
         }
     }
 
-    public void Dispose() => _externalHttp.Dispose();
+    public void Dispose()
+    {
+        _externalHttp.Dispose();
+        _fetchLimiter.Dispose();
+    }
 }

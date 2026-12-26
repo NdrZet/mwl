@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -13,8 +12,22 @@ public sealed class OfflineCacheStore : IDisposable
 {
     public const long DefaultMaxCoverCacheBytes = 256L * 1024 * 1024; // 256 MB
 
+    private sealed class RefCountedLock
+    {
+        public readonly SemaphoreSlim Semaphore = new(1, 1);
+        public int RefCount;
+    }
+
+    private static readonly HashSet<string> WindowsReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
     private readonly Lock _dbLock = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _downloadLocks = new(StringComparer.Ordinal);
+    private readonly Lock _downloadLocksGate = new();
+    private readonly Dictionary<string, RefCountedLock> _downloadLocks = new(StringComparer.Ordinal);
     private readonly SqliteConnection _conn;
     private readonly string _cacheRoot;
     private readonly string _tracksDir;
@@ -438,8 +451,8 @@ public sealed class OfflineCacheStore : IDisposable
     {
         lock (_dbLock)
         {
-            long pinnedBytes = 0, autoBytes = 0, coverBytes = 0;
-            int pinnedCount = 0, autoCount = 0, coverCount = 0;
+            long pinnedBytes = 0, autoBytes = 0, coverBytes = 0, partBytes = 0;
+            int pinnedCount = 0, autoCount = 0, coverCount = 0, partCount = 0;
 
             using (var cmd = _conn.CreateCommand())
             {
@@ -452,6 +465,22 @@ public sealed class OfflineCacheStore : IDisposable
                     var sum = reader.GetInt64(2);
                     if (isPinned) { pinnedCount = count; pinnedBytes = sum; }
                     else { autoCount = count; autoBytes = sum; }
+                }
+            }
+
+            if (Directory.Exists(_tracksDir))
+            {
+                foreach (var file in Directory.EnumerateFiles(_tracksDir, "*.part"))
+                {
+                    try
+                    {
+                        partBytes += new FileInfo(file).Length;
+                        partCount++;
+                    }
+                    catch
+                    {
+                        // File disappeared mid-scan.
+                    }
                 }
             }
 
@@ -471,9 +500,112 @@ public sealed class OfflineCacheStore : IDisposable
                 }
             }
 
-            return new OfflineStorageStats(pinnedBytes, pinnedCount, autoBytes, autoCount, coverBytes, coverCount);
+            return new OfflineStorageStats(pinnedBytes, pinnedCount, autoBytes, autoCount, coverBytes, coverCount, partBytes, partCount);
         }
     }
+
+    public int CleanupStalePartFiles(TimeSpan? maxAge = null)
+    {
+        var threshold = maxAge ?? TimeSpan.FromHours(24);
+        var cutoff = threshold <= TimeSpan.Zero ? DateTime.MaxValue : DateTime.UtcNow - threshold;
+        var deleted = 0;
+        if (!Directory.Exists(_tracksDir)) return 0;
+
+        HashSet<string> activePrefixes;
+        lock (_downloadLocksGate)
+        {
+            activePrefixes = _downloadLocks.Keys
+                .Select(id => $"{SanitizeFileName(id)}.")
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+
+        foreach (var file in Directory.EnumerateFiles(_tracksDir, "*.part"))
+        {
+            try
+            {
+                var name = Path.GetFileName(file);
+                if (activePrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+                if (File.GetLastWriteTimeUtc(file) < cutoff)
+                {
+                    File.Delete(file);
+                    deleted++;
+                }
+            }
+            catch
+            {
+                // Ignore files held by another live writer.
+            }
+        }
+        return deleted;
+    }
+
+    public bool TrySavePrefixPartFile(TrackDto track, string tempPartPath, long byteCount, string contentEtag)
+    {
+        if (byteCount <= 0) return false;
+        lock (_dbLock)
+        {
+            using var check = _conn.CreateCommand();
+            check.CommandText = "SELECT is_pinned FROM cached_tracks WHERE track_id = $id";
+            check.Parameters.AddWithValue("$id", track.Id);
+            var existing = check.ExecuteScalar();
+            if (existing is not null)
+            {
+                return false;
+            }
+        }
+
+        var partPath = GetResumablePartPath(track, contentEtag);
+        if (File.Exists(partPath))
+        {
+            try
+            {
+                if (new FileInfo(partPath).Length >= byteCount) return false;
+            }
+            catch
+            {
+                // Replace unreadable part file.
+            }
+        }
+
+        File.Move(tempPartPath, partPath, overwrite: true);
+        return true;
+    }
+
+    internal string GetResumablePartPath(TrackDto track, string? contentEtag)
+    {
+        var finalPath = GetTrackTargetPath(track);
+        var etagHash = ComputeEtagHash(contentEtag ?? string.Empty);
+        return $"{finalPath}.{etagHash}.part";
+    }
+
+    private static string ComputeEtagHash(string etag) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(etag))).ToLowerInvariant()[..12];
+
+    public static string NormalizeEtagForStorage(EntityTagHeaderValue? etag)
+    {
+        if (etag is null) return string.Empty;
+        if (etag.IsWeak)
+        {
+            return $"W/{etag.Tag}";
+        }
+        return etag.Tag.Trim('"');
+    }
+
+    public static string FormatEtagHeader(string? etag)
+    {
+        if (string.IsNullOrWhiteSpace(etag)) return string.Empty;
+        var trimmed = etag.Trim();
+        if (IsWeakEtag(trimmed)) return trimmed;
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"') return trimmed;
+        return $"\"{trimmed}\"";
+    }
+
+    public static bool IsWeakEtag(string? etag) =>
+        !string.IsNullOrWhiteSpace(etag)
+        && etag.TrimStart().StartsWith("W/", StringComparison.Ordinal);
 
     public int EvictAutoCache(long maxAutoCacheBytes)
     {
@@ -553,15 +685,19 @@ public sealed class OfflineCacheStore : IDisposable
                     del.ExecuteNonQuery();
                 }
 
-                if (c.Key.StartsWith("artist:", StringComparison.Ordinal))
+                const string artistPrefix = "artist:";
+                if (c.Key.StartsWith(artistPrefix, StringComparison.Ordinal))
                 {
-                    var parts = c.Key.Split(':', 3);
-                    if (parts.Length == 3)
+                    var rest = c.Key[artistPrefix.Length..];
+                    var lastColon = rest.LastIndexOf(':');
+                    if (lastColon > 0 && lastColon < rest.Length - 1)
                     {
+                        var artistId = rest[..lastColon];
+                        var kind = rest[(lastColon + 1)..];
                         using var delArt = _conn.CreateCommand();
                         delArt.CommandText = "DELETE FROM cached_artist_images WHERE artist_id = $id AND kind = $kind";
-                        delArt.Parameters.AddWithValue("$id", parts[1]);
-                        delArt.Parameters.AddWithValue("$kind", parts[2]);
+                        delArt.Parameters.AddWithValue("$id", artistId);
+                        delArt.Parameters.AddWithValue("$kind", kind);
                         delArt.ExecuteNonQuery();
                     }
                 }
@@ -613,10 +749,13 @@ public sealed class OfflineCacheStore : IDisposable
         long maxAutoCacheBytes,
         CancellationToken ct = default)
     {
-        var trackLock = _downloadLocks.GetOrAdd(track.Id, _ => new SemaphoreSlim(1, 1));
-        await trackLock.WaitAsync(ct).ConfigureAwait(false);
+        var lockEntry = AcquireDownloadLock(track.Id);
+        var acquired = false;
         try
         {
+            await lockEntry.Semaphore.WaitAsync(ct).ConfigureAwait(false);
+            acquired = true;
+
             var existing = GetValidTrack(track.Id, track.ContentEtag, allowStalePinned: false);
             if (existing is not null)
             {
@@ -625,17 +764,18 @@ public sealed class OfflineCacheStore : IDisposable
             }
 
             var finalPath = GetTrackTargetPath(track);
-            var etagHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(track.ContentEtag))).ToLowerInvariant()[..12];
-            var partPath = $"{finalPath}.{etagHash}.part";
+            var partPath = GetResumablePartPath(track, track.ContentEtag);
+            CleanupOtherDownloadParts(finalPath, partPath);
 
             var existingPartBytes = File.Exists(partPath) ? new FileInfo(partPath).Length : 0L;
             using var req = new HttpRequestMessage(HttpMethod.Get, streamUri);
             if (existingPartBytes > 0)
             {
                 req.Headers.Range = new RangeHeaderValue(existingPartBytes, null);
-                if (!string.IsNullOrEmpty(track.ContentEtag))
+                // RFC 9110: If-Range accepts strong ETags only; never send weak ETags there.
+                if (!string.IsNullOrEmpty(track.ContentEtag) && !IsWeakEtag(track.ContentEtag))
                 {
-                    req.Headers.TryAddWithoutValidation("If-Range", $"\"{track.ContentEtag.Trim('"')}\"");
+                    req.Headers.TryAddWithoutValidation("If-Range", FormatEtagHeader(track.ContentEtag));
                 }
             }
 
@@ -657,6 +797,7 @@ public sealed class OfflineCacheStore : IDisposable
             }
 
             File.Move(partPath, finalPath, overwrite: true);
+            CleanupOtherDownloadParts(finalPath, keepPartPath: null);
 
             var finalSize = new FileInfo(finalPath).Length;
             UpsertTracks([track]);
@@ -668,8 +809,62 @@ public sealed class OfflineCacheStore : IDisposable
         }
         finally
         {
-            trackLock.Release();
+            if (acquired) lockEntry.Semaphore.Release();
+            ReleaseDownloadLock(track.Id, lockEntry);
         }
+    }
+
+    private RefCountedLock AcquireDownloadLock(string trackId)
+    {
+        lock (_downloadLocksGate)
+        {
+            if (!_downloadLocks.TryGetValue(trackId, out var entry))
+            {
+                entry = new RefCountedLock();
+                _downloadLocks[trackId] = entry;
+            }
+            entry.RefCount++;
+            return entry;
+        }
+    }
+
+    private void ReleaseDownloadLock(string trackId, RefCountedLock entry)
+    {
+        var dispose = false;
+        lock (_downloadLocksGate)
+        {
+            entry.RefCount--;
+            if (entry.RefCount == 0)
+            {
+                _downloadLocks.Remove(trackId);
+                dispose = true;
+            }
+        }
+        if (dispose) entry.Semaphore.Dispose();
+    }
+
+    private void CleanupOtherDownloadParts(string finalPath, string? keepPartPath)
+    {
+        try
+        {
+            var fileName = Path.GetFileName(finalPath);
+            var prefix = $"{fileName}.";
+            foreach (var file in Directory.EnumerateFiles(_tracksDir, $"{prefix}*.part"))
+            {
+                if (file.EndsWith(".proxy.part", StringComparison.OrdinalIgnoreCase)) continue;
+                if (keepPartPath is not null && string.Equals(file, keepPartPath, StringComparison.OrdinalIgnoreCase)) continue;
+                try { File.Delete(file); } catch { }
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of stale mismatched-ETag .part files.
+        }
+    }
+
+    internal int ActiveDownloadLockCount
+    {
+        get { lock (_downloadLocksGate) return _downloadLocks.Count; }
     }
 
     public void PutLyrics(string trackId, string? content, bool isSynced)
@@ -735,6 +930,30 @@ public sealed class OfflineCacheStore : IDisposable
             cmd.Parameters.AddWithValue("$text", translatedText);
             cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
             cmd.ExecuteNonQuery();
+        }
+    }
+
+    public (int LyricsRemoved, int TranslationsRemoved) ClearLyricsAndTranslationCache()
+    {
+        lock (_dbLock)
+        {
+            using var tx = _conn.BeginTransaction();
+            int lyricsRemoved;
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM cached_lyrics";
+                lyricsRemoved = cmd.ExecuteNonQuery();
+            }
+            int translationsRemoved;
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "DELETE FROM cached_translations";
+                translationsRemoved = cmd.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return (lyricsRemoved, translationsRemoved);
         }
     }
 
@@ -900,7 +1119,10 @@ public sealed class OfflineCacheStore : IDisposable
         cmd.CommandText = """
             INSERT INTO cover_entries (cache_key, file_path, size_bytes, last_accessed_at)
             VALUES ($key, $path, $size, $now)
-            ON CONFLICT(cache_key) DO UPDATE SET last_accessed_at = excluded.last_accessed_at, file_path = excluded.file_path
+            ON CONFLICT(cache_key) DO UPDATE SET
+                last_accessed_at = excluded.last_accessed_at,
+                file_path = excluded.file_path,
+                size_bytes = excluded.size_bytes
             """;
         cmd.Parameters.AddWithValue("$key", key);
         cmd.Parameters.AddWithValue("$path", filePath);
@@ -966,6 +1188,79 @@ public sealed class OfflineCacheStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Removes stale queued like mutations for <paramref name="trackId"/> after an online like update succeeds.
+    /// </summary>
+    public int RemovePendingOpsForLike(string trackId)
+    {
+        if (string.IsNullOrEmpty(trackId)) return 0;
+        lock (_dbLock)
+        {
+            return DeleteMatchingPendingOpsLocked("TrackId", trackId, ["set_like"]);
+        }
+    }
+
+    /// <summary>
+    /// Removes stale queued playlist mutations for <paramref name="playlistId"/> after an online action succeeds.
+    /// Optionally limits removal to specific <paramref name="opTypes"/>.
+    /// </summary>
+    public int RemovePendingOpsForPlaylist(string playlistId, IReadOnlyCollection<string>? opTypes = null)
+    {
+        if (string.IsNullOrEmpty(playlistId)) return 0;
+        var allowed = opTypes is { Count: > 0 }
+            ? opTypes.ToHashSet(StringComparer.Ordinal)
+            : new HashSet<string>(["playlist_update", "playlist_delete", "playlist_replace_tracks"], StringComparer.Ordinal);
+        lock (_dbLock)
+        {
+            return DeleteMatchingPendingOpsLocked("PlaylistId", playlistId, allowed);
+        }
+    }
+
+    private int DeleteMatchingPendingOpsLocked(string jsonPropertyName, string targetId, IReadOnlyCollection<string> opTypes)
+    {
+        var idsToDelete = new List<long>();
+        using (var cmd = _conn.CreateCommand())
+        {
+            cmd.CommandText = "SELECT id, op_type, payload_json FROM pending_ops ORDER BY id ASC";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var id = reader.GetInt64(0);
+                var opType = reader.GetString(1);
+                if (!opTypes.Contains(opType)) continue;
+                var json = reader.GetString(2);
+                try
+                {
+                    using var doc = JsonDocument.Parse(json);
+                    if (doc.RootElement.TryGetProperty(jsonPropertyName, out var prop)
+                        && string.Equals(prop.GetString(), targetId, StringComparison.Ordinal))
+                    {
+                        idsToDelete.Add(id);
+                    }
+                }
+                catch
+                {
+                    // Skip malformed payload.
+                }
+            }
+        }
+
+        if (idsToDelete.Count == 0) return 0;
+
+        using var tx = _conn.BeginTransaction();
+        using var del = _conn.CreateCommand();
+        del.Transaction = tx;
+        del.CommandText = "DELETE FROM pending_ops WHERE id = $id";
+        var pId = del.Parameters.Add("$id", SqliteType.Integer);
+        foreach (var id in idsToDelete)
+        {
+            pId.Value = id;
+            del.ExecuteNonQuery();
+        }
+        tx.Commit();
+        return idsToDelete.Count;
+    }
+
     public string? GetSyncValue(string key)
     {
         lock (_dbLock)
@@ -989,7 +1284,12 @@ public sealed class OfflineCacheStore : IDisposable
         }
     }
 
-    public void ApplySyncDelta(SyncResponseDto delta)
+    public void ApplySyncDelta(SyncResponseDto delta) => ApplySyncDelta(delta, albums: null, artists: null);
+
+    public void ApplySyncDelta(
+        SyncResponseDto delta,
+        IReadOnlyList<AlbumDto>? albums,
+        IReadOnlyList<ArtistDto>? artists)
     {
         lock (_dbLock)
         {
@@ -1015,6 +1315,8 @@ public sealed class OfflineCacheStore : IDisposable
             }
 
             ReplacePlaylistsLocked(delta.Playlists, tx);
+            if (albums is not null) UpsertAlbumsLocked(albums, replaceAll: true, tx);
+            if (artists is not null) UpsertArtistsLocked(artists, replaceAll: true, tx);
             ReapplyPendingOpsLocked(tx);
 
             using (var cursor = _conn.CreateCommand())
@@ -1215,53 +1517,58 @@ public sealed class OfflineCacheStore : IDisposable
         lock (_dbLock)
         {
             using var tx = _conn.BeginTransaction();
-            if (replaceAll)
-            {
-                using var clear = _conn.CreateCommand();
-                clear.Transaction = tx;
-                clear.CommandText = "DELETE FROM albums";
-                clear.ExecuteNonQuery();
-            }
-
-            using var cmd = _conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO albums (id, title, album_artist, album_artist_id, year, cover_hash, track_count, total_duration_sec, updated_at)
-                VALUES ($id, $title, $artist, $artistId, $year, $cover, $count, $dur, $updated)
-                ON CONFLICT(id) DO UPDATE SET
-                    title = excluded.title,
-                    album_artist = excluded.album_artist,
-                    album_artist_id = COALESCE(excluded.album_artist_id, albums.album_artist_id),
-                    year = excluded.year,
-                    cover_hash = excluded.cover_hash,
-                    track_count = excluded.track_count,
-                    total_duration_sec = excluded.total_duration_sec,
-                    updated_at = excluded.updated_at
-                """;
-            var pId = cmd.Parameters.Add("$id", SqliteType.Text);
-            var pTitle = cmd.Parameters.Add("$title", SqliteType.Text);
-            var pArtist = cmd.Parameters.Add("$artist", SqliteType.Text);
-            var pArtistId = cmd.Parameters.Add("$artistId", SqliteType.Text);
-            var pYear = cmd.Parameters.Add("$year", SqliteType.Integer);
-            var pCover = cmd.Parameters.Add("$cover", SqliteType.Text);
-            var pCount = cmd.Parameters.Add("$count", SqliteType.Integer);
-            var pDur = cmd.Parameters.Add("$dur", SqliteType.Real);
-            var pUpdated = cmd.Parameters.Add("$updated", SqliteType.Text);
-
-            foreach (var a in albums)
-            {
-                pId.Value = a.Id;
-                pTitle.Value = a.Title;
-                pArtist.Value = a.AlbumArtist;
-                pArtistId.Value = (object?)a.AlbumArtistId ?? DBNull.Value;
-                pYear.Value = (object?)a.Year ?? DBNull.Value;
-                pCover.Value = (object?)a.CoverHash ?? DBNull.Value;
-                pCount.Value = a.TrackCount;
-                pDur.Value = a.TotalDurationSec;
-                pUpdated.Value = a.UpdatedAt;
-                cmd.ExecuteNonQuery();
-            }
+            UpsertAlbumsLocked(albums, replaceAll, tx);
             tx.Commit();
+        }
+    }
+
+    private void UpsertAlbumsLocked(IReadOnlyList<AlbumDto> albums, bool replaceAll, SqliteTransaction tx)
+    {
+        if (replaceAll)
+        {
+            using var clear = _conn.CreateCommand();
+            clear.Transaction = tx;
+            clear.CommandText = "DELETE FROM albums";
+            clear.ExecuteNonQuery();
+        }
+
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO albums (id, title, album_artist, album_artist_id, year, cover_hash, track_count, total_duration_sec, updated_at)
+            VALUES ($id, $title, $artist, $artistId, $year, $cover, $count, $dur, $updated)
+            ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                album_artist = excluded.album_artist,
+                album_artist_id = COALESCE(excluded.album_artist_id, albums.album_artist_id),
+                year = excluded.year,
+                cover_hash = excluded.cover_hash,
+                track_count = excluded.track_count,
+                total_duration_sec = excluded.total_duration_sec,
+                updated_at = excluded.updated_at
+            """;
+        var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+        var pTitle = cmd.Parameters.Add("$title", SqliteType.Text);
+        var pArtist = cmd.Parameters.Add("$artist", SqliteType.Text);
+        var pArtistId = cmd.Parameters.Add("$artistId", SqliteType.Text);
+        var pYear = cmd.Parameters.Add("$year", SqliteType.Integer);
+        var pCover = cmd.Parameters.Add("$cover", SqliteType.Text);
+        var pCount = cmd.Parameters.Add("$count", SqliteType.Integer);
+        var pDur = cmd.Parameters.Add("$dur", SqliteType.Real);
+        var pUpdated = cmd.Parameters.Add("$updated", SqliteType.Text);
+
+        foreach (var a in albums)
+        {
+            pId.Value = a.Id;
+            pTitle.Value = a.Title;
+            pArtist.Value = a.AlbumArtist;
+            pArtistId.Value = (object?)a.AlbumArtistId ?? DBNull.Value;
+            pYear.Value = (object?)a.Year ?? DBNull.Value;
+            pCover.Value = (object?)a.CoverHash ?? DBNull.Value;
+            pCount.Value = a.TrackCount;
+            pDur.Value = a.TotalDurationSec;
+            pUpdated.Value = a.UpdatedAt;
+            cmd.ExecuteNonQuery();
         }
     }
 
@@ -1308,66 +1615,71 @@ public sealed class OfflineCacheStore : IDisposable
         lock (_dbLock)
         {
             using var tx = _conn.BeginTransaction();
-            if (replaceAll)
-            {
-                var keepIds = artists.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
-                var existingIds = new List<string>();
-                using (var read = _conn.CreateCommand())
-                {
-                    read.Transaction = tx;
-                    read.CommandText = "SELECT id FROM artists";
-                    using var reader = read.ExecuteReader();
-                    while (reader.Read()) existingIds.Add(reader.GetString(0));
-                }
-                foreach (var id in existingIds.Where(id => !keepIds.Contains(id)))
-                {
-                    using var del = _conn.CreateCommand();
-                    del.Transaction = tx;
-                    del.CommandText = "DELETE FROM artists WHERE id = $id";
-                    del.Parameters.AddWithValue("$id", id);
-                    del.ExecuteNonQuery();
-                }
-            }
-
-            using var cmd = _conn.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = """
-                INSERT INTO artists (id, name, thumb_url, banner_url, genre, album_count, track_count, updated_at, cover_hash)
-                VALUES ($id, $name, $thumb, $banner, $genre, $albums, $tracks, $updated, $cover)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    thumb_url = COALESCE(excluded.thumb_url, artists.thumb_url),
-                    banner_url = COALESCE(excluded.banner_url, artists.banner_url),
-                    genre = COALESCE(excluded.genre, artists.genre),
-                    album_count = excluded.album_count,
-                    track_count = excluded.track_count,
-                    updated_at = excluded.updated_at,
-                    cover_hash = COALESCE(excluded.cover_hash, artists.cover_hash)
-                """;
-            var pId = cmd.Parameters.Add("$id", SqliteType.Text);
-            var pName = cmd.Parameters.Add("$name", SqliteType.Text);
-            var pThumb = cmd.Parameters.Add("$thumb", SqliteType.Text);
-            var pBanner = cmd.Parameters.Add("$banner", SqliteType.Text);
-            var pGenre = cmd.Parameters.Add("$genre", SqliteType.Text);
-            var pAlbums = cmd.Parameters.Add("$albums", SqliteType.Integer);
-            var pTracks = cmd.Parameters.Add("$tracks", SqliteType.Integer);
-            var pUpdated = cmd.Parameters.Add("$updated", SqliteType.Text);
-            var pCover = cmd.Parameters.Add("$cover", SqliteType.Text);
-
-            foreach (var a in artists)
-            {
-                pId.Value = a.Id;
-                pName.Value = a.Name;
-                pThumb.Value = (object?)a.ThumbUrl ?? DBNull.Value;
-                pBanner.Value = (object?)a.BannerUrl ?? DBNull.Value;
-                pGenre.Value = (object?)a.Genre ?? DBNull.Value;
-                pAlbums.Value = a.AlbumCount;
-                pTracks.Value = a.TrackCount;
-                pUpdated.Value = a.UpdatedAt;
-                pCover.Value = (object?)a.CoverHash ?? DBNull.Value;
-                cmd.ExecuteNonQuery();
-            }
+            UpsertArtistsLocked(artists, replaceAll, tx);
             tx.Commit();
+        }
+    }
+
+    private void UpsertArtistsLocked(IReadOnlyList<ArtistDto> artists, bool replaceAll, SqliteTransaction tx)
+    {
+        if (replaceAll)
+        {
+            var keepIds = artists.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+            var existingIds = new List<string>();
+            using (var read = _conn.CreateCommand())
+            {
+                read.Transaction = tx;
+                read.CommandText = "SELECT id FROM artists";
+                using var reader = read.ExecuteReader();
+                while (reader.Read()) existingIds.Add(reader.GetString(0));
+            }
+            foreach (var id in existingIds.Where(id => !keepIds.Contains(id)))
+            {
+                using var del = _conn.CreateCommand();
+                del.Transaction = tx;
+                del.CommandText = "DELETE FROM artists WHERE id = $id";
+                del.Parameters.AddWithValue("$id", id);
+                del.ExecuteNonQuery();
+            }
+        }
+
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO artists (id, name, thumb_url, banner_url, genre, album_count, track_count, updated_at, cover_hash)
+            VALUES ($id, $name, $thumb, $banner, $genre, $albums, $tracks, $updated, $cover)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                thumb_url = COALESCE(excluded.thumb_url, artists.thumb_url),
+                banner_url = COALESCE(excluded.banner_url, artists.banner_url),
+                genre = COALESCE(excluded.genre, artists.genre),
+                album_count = excluded.album_count,
+                track_count = excluded.track_count,
+                updated_at = excluded.updated_at,
+                cover_hash = COALESCE(excluded.cover_hash, artists.cover_hash)
+            """;
+        var pId = cmd.Parameters.Add("$id", SqliteType.Text);
+        var pName = cmd.Parameters.Add("$name", SqliteType.Text);
+        var pThumb = cmd.Parameters.Add("$thumb", SqliteType.Text);
+        var pBanner = cmd.Parameters.Add("$banner", SqliteType.Text);
+        var pGenre = cmd.Parameters.Add("$genre", SqliteType.Text);
+        var pAlbums = cmd.Parameters.Add("$albums", SqliteType.Integer);
+        var pTracks = cmd.Parameters.Add("$tracks", SqliteType.Integer);
+        var pUpdated = cmd.Parameters.Add("$updated", SqliteType.Text);
+        var pCover = cmd.Parameters.Add("$cover", SqliteType.Text);
+
+        foreach (var a in artists)
+        {
+            pId.Value = a.Id;
+            pName.Value = a.Name;
+            pThumb.Value = (object?)a.ThumbUrl ?? DBNull.Value;
+            pBanner.Value = (object?)a.BannerUrl ?? DBNull.Value;
+            pGenre.Value = (object?)a.Genre ?? DBNull.Value;
+            pAlbums.Value = a.AlbumCount;
+            pTracks.Value = a.TrackCount;
+            pUpdated.Value = a.UpdatedAt;
+            pCover.Value = (object?)a.CoverHash ?? DBNull.Value;
+            cmd.ExecuteNonQuery();
         }
     }
 
@@ -1554,7 +1866,7 @@ public sealed class OfflineCacheStore : IDisposable
                 }
             }
 
-            ReapplyPendingLikeOpsLocked(tx);
+            ReapplyPendingOpsLocked(tx);
             tx.Commit();
         }
     }
@@ -1664,15 +1976,7 @@ public sealed class OfflineCacheStore : IDisposable
     {
         lock (_dbLock)
         {
-            var orderBy = sort switch
-            {
-                "added" => "COALESCE(created_at, updated_at) DESC, id ASC",
-                "recent" => "updated_at DESC, id ASC",
-                _ => "title COLLATE NOCASE ASC, id ASC",
-            };
             var where = likedOnly ? "WHERE is_available = 1 AND is_liked = 1" : "WHERE is_available = 1";
-            var limitSql = limit.HasValue ? $"LIMIT {Math.Max(1, limit.Value)}" : string.Empty;
-
             var list = new List<TrackDto>();
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = $"""
@@ -1682,12 +1986,28 @@ public sealed class OfflineCacheStore : IDisposable
                        cover_hash, is_available, is_liked, updated_at, created_at
                 FROM tracks
                 {where}
-                ORDER BY {orderBy}
-                {limitSql}
                 """;
             using var reader = cmd.ExecuteReader();
             while (reader.Read()) list.Add(ReadTrackDto(reader, 0));
-            return list;
+
+            IEnumerable<TrackDto> sorted = sort switch
+            {
+                "added" => list
+                    .OrderByDescending(t => t.CreatedAt ?? t.UpdatedAt, StringComparer.Ordinal)
+                    .ThenBy(t => t.Id, StringComparer.Ordinal),
+                "recent" => list
+                    .OrderByDescending(t => t.UpdatedAt, StringComparer.Ordinal)
+                    .ThenBy(t => t.Id, StringComparer.Ordinal),
+                _ => list
+                    .OrderBy(t => t.Title, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(t => t.Id, StringComparer.Ordinal),
+            };
+
+            if (limit.HasValue)
+            {
+                sorted = sorted.Take(Math.Max(1, limit.Value));
+            }
+            return sorted.ToList();
         }
     }
 
@@ -1782,12 +2102,18 @@ public sealed class OfflineCacheStore : IDisposable
                            cover_hash, is_available, is_liked, updated_at, created_at
                     FROM tracks
                     WHERE album_id = $id AND is_available = 1
-                    ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 9999) ASC, title COLLATE NOCASE ASC
                     """;
                 cmd.Parameters.AddWithValue("$id", albumId);
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read()) tracks.Add(ReadTrackDto(reader, 0));
             }
+
+            tracks = tracks
+                .OrderBy(t => t.DiscNumber ?? 1)
+                .ThenBy(t => t.TrackNumber ?? 9999)
+                .ThenBy(t => t.Title, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(t => t.Id, StringComparer.Ordinal)
+                .ToList();
 
             if (album is null && tracks.Count == 0) return null;
             var first = tracks.FirstOrDefault();
@@ -1819,7 +2145,6 @@ public sealed class OfflineCacheStore : IDisposable
                        )
                 FROM artists ar
                 WHERE ar.track_count > 0
-                ORDER BY ar.name COLLATE NOCASE ASC, ar.id ASC
                 """;
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
@@ -1835,7 +2160,10 @@ public sealed class OfflineCacheStore : IDisposable
                     reader.GetString(7),
                     reader.IsDBNull(8) ? null : reader.GetString(8)));
             }
-            return list;
+            return list
+                .OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(a => a.Id, StringComparer.Ordinal)
+                .ToList();
         }
     }
 
@@ -1877,7 +2205,6 @@ public sealed class OfflineCacheStore : IDisposable
                     FROM tracks t
                     LEFT JOIN albums a ON a.id = t.album_id
                     WHERE t.artist_id = $id AND t.is_available = 1
-                    ORDER BY t.album_title COLLATE NOCASE ASC, t.album_id ASC, COALESCE(t.disc_number, 1) ASC, COALESCE(t.track_number, 9999) ASC, t.title COLLATE NOCASE ASC
                     """;
                 cmd.Parameters.AddWithValue("$id", artistId);
                 using var reader = cmd.ExecuteReader();
@@ -1897,6 +2224,15 @@ public sealed class OfflineCacheStore : IDisposable
                     }
                 }
             }
+
+            tracks = tracks
+                .OrderBy(t => t.AlbumTitle, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(t => t.AlbumId, StringComparer.Ordinal)
+                .ThenBy(t => t.DiscNumber ?? 1)
+                .ThenBy(t => t.TrackNumber ?? 9999)
+                .ThenBy(t => t.Title, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(t => t.Id, StringComparer.Ordinal)
+                .ToList();
 
             if (name is null && tracks.Count == 0) return null;
             var albums = tracks
@@ -1998,7 +2334,7 @@ public sealed class OfflineCacheStore : IDisposable
                            t.cover_hash, t.is_available, t.is_liked, t.updated_at, t.created_at
                     FROM playlist_tracks pt
                     JOIN tracks t ON t.id = pt.track_id
-                    WHERE pt.playlist_id = $pid
+                    WHERE pt.playlist_id = $pid AND t.is_available = 1
                     ORDER BY pt.position ASC
                     """;
                 cmd.Parameters.AddWithValue("$pid", playlistId);
@@ -2214,22 +2550,85 @@ public sealed class OfflineCacheStore : IDisposable
         await src.CopyToAsync(dst, ct).ConfigureAwait(false);
     }
 
-    private static string SanitizeFileName(string id)
+    internal static string SanitizeFileName(string id)
     {
         var invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        var chars = id.Select(c => invalid.Contains(c) ? '_' : c).ToArray();
-        return new string(chars);
+        var hasInvalid = false;
+        var chars = new char[id.Length];
+        for (var i = 0; i < id.Length; i++)
+        {
+            if (invalid.Contains(id[i]))
+            {
+                chars[i] = '_';
+                hasInvalid = true;
+            }
+            else
+            {
+                chars[i] = id[i];
+            }
+        }
+
+        var sanitized = new string(chars);
+        var trimmed = sanitized.TrimEnd('.', ' ');
+        var stem = trimmed.Split('.', 2)[0];
+        var isReserved = string.IsNullOrWhiteSpace(trimmed) || WindowsReservedNames.Contains(stem);
+        var needsHash = hasInvalid || isReserved || trimmed.Length != sanitized.Length || id.Length > 100;
+
+        if (!needsHash)
+        {
+            return sanitized;
+        }
+
+        var baseName = string.IsNullOrWhiteSpace(trimmed) ? "track" : trimmed;
+        if (isReserved)
+        {
+            baseName = $"_{baseName}";
+        }
+        if (baseName.Length > 64)
+        {
+            baseName = baseName[..64].TrimEnd('.', ' ');
+        }
+
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id))).ToLowerInvariant()[..12];
+        return $"{baseName}-{hash}";
     }
 
-    private static string MimeToExtension(string mime) => mime.ToLowerInvariant() switch
+    public static string MimeToExtension(string? mime)
     {
-        "audio/flac" => ".flac",
-        "audio/ogg" => ".ogg",
-        "audio/wav" => ".wav",
-        "audio/mp4" => ".m4a",
-        "audio/aac" => ".aac",
-        _ => ".mp3",
-    };
+        var baseMime = (mime ?? string.Empty).Split(';', 2)[0].Trim().ToLowerInvariant();
+        return baseMime switch
+        {
+            "audio/flac" or "audio/x-flac" => ".flac",
+            "audio/ogg" or "audio/oga" => ".ogg",
+            "audio/opus" => ".opus",
+            "audio/wav" or "audio/x-wav" or "audio/wave" => ".wav",
+            "audio/mp4" or "audio/x-m4a" or "audio/m4a" => ".m4a",
+            "audio/x-m4p" => ".m4p",
+            "audio/aac" or "audio/x-aac" => ".aac",
+            "audio/aiff" or "audio/x-aiff" => ".aiff",
+            "audio/webm" => ".webm",
+            _ => ".mp3",
+        };
+    }
+
+    public static string InferMimeTypeFromPath(string? path)
+    {
+        var ext = Path.GetExtension(path ?? string.Empty).ToLowerInvariant();
+        return ext switch
+        {
+            ".flac" => "audio/flac",
+            ".mp3" => "audio/mpeg",
+            ".m4a" or ".mp4" => "audio/mp4",
+            ".m4p" => "audio/x-m4p",
+            ".ogg" or ".oga" => "audio/ogg",
+            ".opus" => "audio/opus",
+            ".wav" => "audio/wav",
+            ".aac" => "audio/aac",
+            ".aif" or ".aiff" => "audio/aiff",
+            ".webm" => "audio/webm",
+            _ => "application/octet-stream",
+        };
+    }
 
     public void Dispose()
     {

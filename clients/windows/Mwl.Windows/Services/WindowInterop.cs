@@ -60,11 +60,15 @@ public sealed class WindowInterop : IDisposable
 
     public const int DefaultMinWidth = 960;
     public const int DefaultMinHeight = 600;
+    public const int MiniPlayerWidth = 368;
+    public const int MiniPlayerHeight = 152;
 
     private readonly IntPtr _hwnd;
     private readonly AppWindow _appWindow;
     private readonly WndProcDelegate _newWndProc;
     private readonly IntPtr _oldWndProc;
+    private RectInt32? _preMiniBounds;
+    private bool _preMiniMaximized;
     private bool _disposed;
 
     public IntPtr Hwnd => _hwnd;
@@ -94,10 +98,23 @@ public sealed class WindowInterop : IDisposable
             if (settings.WindowX.HasValue && settings.WindowY.HasValue)
             {
                 var pt = new PointInt32(settings.WindowX.Value, settings.WindowY.Value);
-                var area = DisplayArea.GetFromPoint(pt, DisplayAreaFallback.Primary);
-                var work = area.WorkArea;
-                var scale = GetScaleForPoint(pt);
+                var monitor = MonitorFromPoint(pt, MonitorDefaultToNull);
+                DisplayArea area;
+                double scale;
+                if (monitor != IntPtr.Zero)
+                {
+                    area = DisplayArea.GetFromPoint(pt, DisplayAreaFallback.Primary);
+                    scale = GetScaleForMonitor(monitor);
+                }
+                else
+                {
+                    // Saved point is off-screen (e.g., monitor disconnected); fall back to primary monitor.
+                    area = DisplayArea.Primary;
+                    scale = GetScaleForWindow();
+                    pt = new PointInt32(area.WorkArea.X + 40, area.WorkArea.Y + 40);
+                }
 
+                var work = area.WorkArea;
                 var width = (int)Math.Ceiling(Math.Max(DefaultMinWidth, settings.WindowWidth) * scale);
                 var height = (int)Math.Ceiling(Math.Max(DefaultMinHeight, settings.WindowHeight) * scale);
                 var minW = Math.Min((int)Math.Ceiling(DefaultMinWidth * scale), work.Width);
@@ -107,14 +124,13 @@ public sealed class WindowInterop : IDisposable
 
                 var marginX = (int)Math.Ceiling(200 * scale);
                 var marginY = (int)Math.Ceiling(120 * scale);
-                var x = Math.Clamp(pt.X, work.X, Math.Max(work.X, work.X + work.Width - marginX));
-                var y = Math.Clamp(pt.Y, work.Y, Math.Max(work.Y, work.Y + work.Height - marginY));
+                var x = Math.Clamp(pt.X, work.X, Math.Max(work.X, work.X + work.Width - Math.Min(width, marginX)));
+                var y = Math.Clamp(pt.Y, work.Y, Math.Max(work.Y, work.Y + work.Height - Math.Min(height, marginY)));
                 _appWindow.MoveAndResize(new RectInt32(x, y, width, height));
             }
             else
             {
-                var dpi = GetDpiForWindow(_hwnd);
-                var scale = dpi > 0 ? dpi / 96.0 : 1.0;
+                var scale = GetScaleForWindow();
                 var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary);
                 var work = area.WorkArea;
                 var width = Math.Clamp((int)Math.Ceiling(Math.Max(DefaultMinWidth, settings.WindowWidth) * scale), Math.Min((int)Math.Ceiling(DefaultMinWidth * scale), work.Width), work.Width);
@@ -134,6 +150,7 @@ public sealed class WindowInterop : IDisposable
     }
 
     public bool IsFullScreen => _appWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
+    public bool IsCompactOverlay => _appWindow.Presenter.Kind == AppWindowPresenterKind.CompactOverlay;
 
     public bool ToggleFullScreen() => SetFullScreen(!IsFullScreen);
 
@@ -150,6 +167,60 @@ public sealed class WindowInterop : IDisposable
         return IsFullScreen;
     }
 
+    public bool SetCompactOverlay(bool enable)
+    {
+        try
+        {
+            if (enable && !IsCompactOverlay)
+            {
+                if (_appWindow.Presenter is OverlappedPresenter op)
+                {
+                    _preMiniMaximized = op.State == OverlappedPresenterState.Maximized;
+                    if (!_preMiniMaximized)
+                    {
+                        _preMiniBounds = new RectInt32(
+                            _appWindow.Position.X,
+                            _appWindow.Position.Y,
+                            _appWindow.Size.Width,
+                            _appWindow.Size.Height);
+                    }
+                }
+                var presenter = CompactOverlayPresenter.Create();
+                presenter.InitialSize = CompactOverlaySize.Small;
+                _appWindow.SetPresenter(presenter);
+
+                var scale = GetScaleForWindow();
+                var area = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary);
+                var work = area.WorkArea;
+                var w = (int)Math.Ceiling(MiniPlayerWidth * scale);
+                var h = (int)Math.Ceiling(MiniPlayerHeight * scale);
+                var pad = (int)Math.Ceiling(20 * scale);
+                var x = Math.Max(work.X, work.X + work.Width - w - pad);
+                var y = Math.Max(work.Y, work.Y + work.Height - h - pad);
+                _appWindow.MoveAndResize(new RectInt32(x, y, w, h));
+            }
+            else if (!enable && IsCompactOverlay)
+            {
+                _appWindow.SetPresenter(AppWindowPresenterKind.Overlapped);
+                if (_preMiniBounds is { } rect)
+                {
+                    _appWindow.MoveAndResize(rect);
+                }
+                if (_preMiniMaximized && _appWindow.Presenter is OverlappedPresenter op)
+                {
+                    op.Maximize();
+                }
+                _preMiniBounds = null;
+                _preMiniMaximized = false;
+            }
+        }
+        catch
+        {
+            // Ignore if CompactOverlay is unsupported on this OS configuration.
+        }
+        return IsCompactOverlay;
+    }
+
     public void SaveBounds(AppSettingsData settings)
     {
         try
@@ -160,11 +231,9 @@ public sealed class WindowInterop : IDisposable
             settings.WindowMaximized = maximized;
             if (!maximized)
             {
-                var dpi = GetDpiForWindow(_hwnd);
-                var scale = dpi > 0 ? dpi / 96.0 : 1.0;
+                var scale = GetScaleForWindow();
                 settings.WindowX = _appWindow.Position.X;
                 settings.WindowY = _appWindow.Position.Y;
-                // Store size in DIPs so bounds restore cleanly across DPI changes.
                 settings.WindowWidth = Math.Max(DefaultMinWidth, (int)Math.Round(_appWindow.Size.Width / scale));
                 settings.WindowHeight = Math.Max(DefaultMinHeight, (int)Math.Round(_appWindow.Size.Height / scale));
             }
@@ -195,10 +264,11 @@ public sealed class WindowInterop : IDisposable
         if (msg == WmGetMinMaxInfo && lParam != IntPtr.Zero)
         {
             CallWindowProc(_oldWndProc, hWnd, msg, wParam, lParam);
-            var dpi = GetDpiForWindow(hWnd);
-            var scale = dpi > 0 ? dpi / 96.0 : 1.0;
-            var minW = (int)Math.Ceiling(DefaultMinWidth * scale);
-            var minH = (int)Math.Ceiling(DefaultMinHeight * scale);
+            var scale = GetScaleForWindow();
+            var targetMinW = IsCompactOverlay ? MiniPlayerWidth : DefaultMinWidth;
+            var targetMinH = IsCompactOverlay ? MiniPlayerHeight : DefaultMinHeight;
+            var minW = (int)Math.Ceiling(targetMinW * scale);
+            var minH = (int)Math.Ceiling(targetMinH * scale);
             var monitor = MonitorFromWindow(hWnd, MonitorDefaultToNearest);
             if (monitor != IntPtr.Zero)
             {
@@ -230,14 +300,32 @@ public sealed class WindowInterop : IDisposable
         }
     }
 
+    private double GetScaleForWindow()
+    {
+        var dpi = GetDpiForWindow(_hwnd);
+        return dpi > 0 ? dpi / 96.0 : 1.0;
+    }
+
+    private double GetScaleForMonitor(IntPtr monitor)
+    {
+        try
+        {
+            if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX > 0)
+            {
+                return dpiX / 96.0;
+            }
+        }
+        catch
+        {
+            // Fall back to window DPI on older OS builds.
+        }
+        return GetScaleForWindow();
+    }
+
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct PointStruct
-    {
-        public int X;
-        public int Y;
-    }
+    private struct PointStruct { public int X; public int Y; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MinMaxInfo
@@ -247,6 +335,22 @@ public sealed class WindowInterop : IDisposable
         public PointStruct ptMaxPosition;
         public PointStruct ptMinTrackSize;
         public PointStruct ptMaxTrackSize;
+    }
+
+    private const uint MonitorDefaultToNull = 0;
+    private const uint MonitorDefaultToNearest = 2;
+    private const int MdtEffectiveDpi = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RectStruct { public int Left; public int Top; public int Right; public int Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public uint cbSize;
+        public RectStruct rcMonitor;
+        public RectStruct rcWork;
+        public uint dwFlags;
     }
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
@@ -263,45 +367,6 @@ public sealed class WindowInterop : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);
-
-    private double GetScaleForPoint(PointInt32 pt)
-    {
-        try
-        {
-            var monitor = MonitorFromPoint(pt, MonitorDefaultToNearest);
-            if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX > 0)
-            {
-                return dpiX / 96.0;
-            }
-        }
-        catch
-        {
-            // Fall back to window DPI on older OS builds.
-        }
-        var dpi = GetDpiForWindow(_hwnd);
-        return dpi > 0 ? dpi / 96.0 : 1.0;
-    }
-
-    private const uint MonitorDefaultToNearest = 2;
-    private const int MdtEffectiveDpi = 0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct RectStruct
-    {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MonitorInfo
-    {
-        public uint cbSize;
-        public RectStruct rcMonitor;
-        public RectStruct rcWork;
-        public uint dwFlags;
-    }
 
     [DllImport("user32.dll")]
     private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);

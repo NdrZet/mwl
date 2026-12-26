@@ -225,9 +225,12 @@ public class PlaybackQueueManagerTests
         mgr.SetShuffle(false);
         Assert.Equal(["c", "dup", "b", "dup"], mgr.Items.Select(t => t.Id).ToArray());
 
-        // Removing the last current track while others remain returns true so playback stops without jumping backward.
+        // Removing the last current track while others remain returns true so playback stops without jumping backward when RepeatMode is Off.
         mgr.SelectIndex(3);
+        Assert.Null(mgr.PeekNext(forAutoAdvance: false));
+        mgr.RepeatMode = QueueRepeatMode.All;
         Assert.Equal(mgr.Items[0].Id, mgr.PeekNext(forAutoAdvance: false)?.Id);
+        mgr.RepeatMode = QueueRepeatMode.Off;
         Assert.True(mgr.RemoveAt(3));
         Assert.Equal(-1, mgr.CurrentIndex);
         Assert.Equal(3, mgr.Count);

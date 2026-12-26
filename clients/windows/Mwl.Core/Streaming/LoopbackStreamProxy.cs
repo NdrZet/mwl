@@ -11,31 +11,74 @@ using Mwl.Core.Models;
 
 namespace Mwl.Core.Streaming;
 
+public sealed class StalePinnedTrackEventArgs : EventArgs
+{
+    public TrackDto Track { get; }
+    public string CachedEtag { get; }
+    public string ExpectedEtag { get; }
+
+    public StalePinnedTrackEventArgs(TrackDto track, string cachedEtag, string expectedEtag)
+    {
+        Track = track;
+        CachedEtag = cachedEtag;
+        ExpectedEtag = expectedEtag;
+    }
+}
+
 public sealed class LoopbackStreamProxy : IDisposable
 {
+    /// <summary>
+    /// Technical lower bound for the auto-cache size limit enforced by the loopback proxy (100 MB).
+    /// UI settings stores may enforce a higher user-facing floor.
+    /// </summary>
+    public const long MinAutoCacheBytes = 100L * 1024 * 1024;
+    private static readonly TimeSpan StaleSignalCooldown = TimeSpan.FromSeconds(30);
+
     private readonly MwlApiClient _api;
     private readonly OfflineCacheStore _cache;
     private readonly string _secret;
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, TrackDto> _tracks = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastStaleSignalUtc = new(StringComparer.Ordinal);
     private readonly Task _acceptLoop;
     private long _maxAutoCacheBytes;
+    private long _requestIdleTimeoutTicks = TimeSpan.FromSeconds(15).Ticks;
     private bool _disposed;
+
+    public event EventHandler<StalePinnedTrackEventArgs>? StalePinnedTrackServed;
 
     public int Port { get; }
 
     public long MaxAutoCacheBytes
     {
         get => Interlocked.Read(ref _maxAutoCacheBytes);
-        set => Interlocked.Exchange(ref _maxAutoCacheBytes, Math.Max(100L * 1024 * 1024, value));
+        set => Interlocked.Exchange(ref _maxAutoCacheBytes, Math.Max(MinAutoCacheBytes, value));
     }
 
-    public LoopbackStreamProxy(MwlApiClient api, OfflineCacheStore cache, long maxAutoCacheBytes)
+    public TimeSpan RequestIdleTimeout
+    {
+        get => TimeSpan.FromTicks(Interlocked.Read(ref _requestIdleTimeoutTicks));
+        set
+        {
+            var clamped = value <= TimeSpan.Zero ? TimeSpan.FromSeconds(15) : value;
+            Interlocked.Exchange(ref _requestIdleTimeoutTicks, clamped.Ticks);
+        }
+    }
+
+    public LoopbackStreamProxy(
+        MwlApiClient api,
+        OfflineCacheStore cache,
+        long maxAutoCacheBytes,
+        TimeSpan? requestIdleTimeout = null)
     {
         _api = api;
         _cache = cache;
-        _maxAutoCacheBytes = Math.Max(100L * 1024 * 1024, maxAutoCacheBytes);
+        _maxAutoCacheBytes = Math.Max(MinAutoCacheBytes, maxAutoCacheBytes);
+        if (requestIdleTimeout is { } timeout && timeout > TimeSpan.Zero)
+        {
+            _requestIdleTimeoutTicks = timeout.Ticks;
+        }
         _secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
 
         _listener = new TcpListener(IPAddress.Loopback, 0);
@@ -130,7 +173,7 @@ public sealed class LoopbackStreamProxy : IDisposable
 
             try
             {
-                var parsed = await ReadHttpRequestAsync(stream, reqCts.Token).ConfigureAwait(false);
+                var parsed = await ReadHttpRequestAsync(stream, RequestIdleTimeout, reqCts.Token).ConfigureAwait(false);
                 if (parsed.HeadersTooLarge)
                 {
                     headersSent = true;
@@ -172,7 +215,18 @@ public sealed class LoopbackStreamProxy : IDisposable
                 var cached = _cache.GetValidTrack(trackId, trackMeta?.ContentEtag, allowStalePinned: true);
                 if (cached is not null)
                 {
-                    var served = await ServeLocalFileAsync(stream, cached.LocalFilePath, trackMeta?.MimeType ?? "application/octet-stream", cached.ContentEtag, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
+                    if (cached.IsPinned
+                        && trackMeta is not null
+                        && !string.IsNullOrEmpty(trackMeta.ContentEtag)
+                        && !string.Equals(cached.ContentEtag, trackMeta.ContentEtag, StringComparison.Ordinal))
+                    {
+                        SignalStalePinnedTrack(trackMeta, cached.ContentEtag, trackMeta.ContentEtag);
+                    }
+
+                    var mime = !string.IsNullOrWhiteSpace(trackMeta?.MimeType)
+                        ? trackMeta.MimeType
+                        : OfflineCacheStore.InferMimeTypeFromPath(cached.LocalFilePath);
+                    var served = await ServeLocalFileAsync(stream, cached.LocalFilePath, mime, cached.ContentEtag, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
                     if (served) return;
                 }
 
@@ -231,7 +285,8 @@ public sealed class LoopbackStreamProxy : IDisposable
         var contentType = res.Content.Headers.ContentType?.ToString() ?? trackMeta?.MimeType ?? "application/octet-stream";
         var contentLength = res.Content.Headers.ContentLength;
         var contentRange = res.Content.Headers.ContentRange;
-        var etag = res.Headers.ETag?.Tag;
+        var etagHeader = res.Headers.ETag;
+        var formattedEtag = etagHeader?.ToString();
 
         var headerSb = new StringBuilder();
         headerSb.Append($"HTTP/1.1 {statusCode} {reason}\r\n");
@@ -245,9 +300,9 @@ public sealed class LoopbackStreamProxy : IDisposable
             headerSb.Append($"Content-Range: {contentRange}\r\n");
         }
         headerSb.Append("Accept-Ranges: bytes\r\n");
-        if (!string.IsNullOrEmpty(etag))
+        if (!string.IsNullOrEmpty(formattedEtag))
         {
-            headerSb.Append($"ETag: {etag}\r\n");
+            headerSb.Append($"ETag: {formattedEtag}\r\n");
         }
         headerSb.Append("Connection: close\r\n\r\n");
 
@@ -261,20 +316,25 @@ public sealed class LoopbackStreamProxy : IDisposable
             return;
         }
 
-        long expectedFullLength = -1;
-        var canTeeToCache = trackMeta is not null
-            && ShouldCacheResponse(statusCode, contentLength, contentRange, out expectedFullLength);
+        var hasContentEncoding = res.Content.Headers.ContentEncoding.Count > 0;
+        var cachePlan = CachePlan.None;
+        long expectedLength = -1;
+        if (trackMeta is not null && !hasContentEncoding)
+        {
+            cachePlan = EvaluateCachePlan(statusCode, contentLength, contentRange, out expectedLength);
+        }
 
-        var actualEtag = etag?.Trim('"');
+        var actualEtag = OfflineCacheStore.NormalizeEtagForStorage(etagHeader);
         if (string.IsNullOrWhiteSpace(actualEtag)) actualEtag = trackMeta?.ContentEtag ?? string.Empty;
 
         string? tempPartPath = null;
         FileStream? cacheStream = null;
         long bytesCopied = 0;
+        var reachedCleanEof = false;
 
         try
         {
-            if (canTeeToCache && trackMeta is not null)
+            if (cachePlan != CachePlan.None && trackMeta is not null)
             {
                 try
                 {
@@ -294,7 +354,11 @@ public sealed class LoopbackStreamProxy : IDisposable
             while (true)
             {
                 var read = await upstreamBody.ReadAsync(buffer, ct).ConfigureAwait(false);
-                if (read <= 0) break;
+                if (read <= 0)
+                {
+                    reachedCleanEof = true;
+                    break;
+                }
 
                 await clientStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                 if (cacheStream is not null)
@@ -325,9 +389,10 @@ public sealed class LoopbackStreamProxy : IDisposable
                 await cacheStream.DisposeAsync().ConfigureAwait(false);
                 cacheStream = null;
 
-                if (expectedFullLength > 0 && bytesCopied == expectedFullLength)
+                var finalPath = _cache.GetTrackTargetPath(trackMeta);
+                if (cachePlan == CachePlan.FullFile && reachedCleanEof && bytesCopied > 0
+                    && (expectedLength < 0 || bytesCopied == expectedLength))
                 {
-                    var finalPath = _cache.GetTrackTargetPath(trackMeta);
                     try
                     {
                         if (_cache.TryPutAutoCacheTrack(trackMeta.Id, tempPartPath, finalPath, bytesCopied, actualEtag))
@@ -339,6 +404,21 @@ public sealed class LoopbackStreamProxy : IDisposable
                     catch
                     {
                         // Best effort: playback already succeeded; another reader may hold the file.
+                    }
+                }
+                else if (cachePlan == CachePlan.PrefixPart && reachedCleanEof && bytesCopied > 0
+                    && (expectedLength < 0 || bytesCopied == expectedLength))
+                {
+                    try
+                    {
+                        if (_cache.TrySavePrefixPartFile(trackMeta, tempPartPath, bytesCopied, actualEtag))
+                        {
+                            tempPartPath = null;
+                        }
+                    }
+                    catch
+                    {
+                        // Best effort prefix caching.
                     }
                 }
             }
@@ -356,26 +436,70 @@ public sealed class LoopbackStreamProxy : IDisposable
         }
     }
 
-    private static bool ShouldCacheResponse(
+    private enum CachePlan
+    {
+        None,
+        FullFile,
+        PrefixPart,
+    }
+
+    private static CachePlan EvaluateCachePlan(
         int statusCode,
         long? contentLength,
         ContentRangeHeaderValue? contentRange,
-        out long expectedFullLength)
+        out long expectedBytes)
     {
-        expectedFullLength = -1;
-        if (statusCode == 200 && contentLength is > 0)
+        expectedBytes = -1;
+        if (statusCode == 200)
         {
-            expectedFullLength = contentLength.Value;
-            return true;
+            if (contentLength is > 0)
+            {
+                expectedBytes = contentLength.Value;
+                return CachePlan.FullFile;
+            }
+            if (contentLength is null)
+            {
+                // Chunked transfer-encoded 200 response: cache only after clean EOF with > 0 bytes.
+                expectedBytes = -1;
+                return CachePlan.FullFile;
+            }
+            return CachePlan.None;
         }
-        if (statusCode == 206
-            && contentRange is { From: 0, Length: > 0, To: not null }
-            && contentRange.To.Value == contentRange.Length.Value - 1)
+
+        if (statusCode == 206 && contentRange is { From: 0, Length: > 0, To: not null })
         {
-            expectedFullLength = contentRange.Length.Value;
-            return true;
+            if (contentRange.To.Value == contentRange.Length.Value - 1)
+            {
+                expectedBytes = contentRange.Length.Value;
+                return CachePlan.FullFile;
+            }
+            if (contentRange.To.Value >= 0 && contentRange.To.Value < contentRange.Length.Value - 1)
+            {
+                expectedBytes = contentRange.To.Value + 1;
+                return CachePlan.PrefixPart;
+            }
         }
-        return false;
+        return CachePlan.None;
+    }
+
+    private void SignalStalePinnedTrack(TrackDto track, string cachedEtag, string expectedEtag)
+    {
+        var handler = StalePinnedTrackServed;
+        if (handler is null) return;
+
+        var now = DateTimeOffset.UtcNow;
+        if (_lastStaleSignalUtc.TryGetValue(track.Id, out var prev) && now - prev < StaleSignalCooldown)
+        {
+            return;
+        }
+        _lastStaleSignalUtc[track.Id] = now;
+
+        var args = new StalePinnedTrackEventArgs(track, cachedEtag, expectedEtag);
+        _ = Task.Run(() =>
+        {
+            try { handler(this, args); }
+            catch { /* Subscriber errors must never affect streaming. */ }
+        });
     }
 
     private static async Task<bool> ServeLocalFileAsync(
@@ -437,7 +561,7 @@ public sealed class LoopbackStreamProxy : IDisposable
         sb.Append("Accept-Ranges: bytes\r\n");
         if (!string.IsNullOrEmpty(contentEtag))
         {
-            sb.Append($"ETag: \"{contentEtag}\"\r\n");
+            sb.Append($"ETag: {OfflineCacheStore.FormatEtagHeader(contentEtag)}\r\n");
         }
         sb.Append("Connection: close\r\n\r\n");
 
@@ -527,6 +651,7 @@ public sealed class LoopbackStreamProxy : IDisposable
 
     private static async Task<((string Method, string Target, Dictionary<string, string> Headers)? Request, bool HeadersTooLarge)> ReadHttpRequestAsync(
         NetworkStream stream,
+        TimeSpan idleTimeout,
         CancellationToken ct)
     {
         var buffer = new byte[8192];
@@ -535,7 +660,17 @@ public sealed class LoopbackStreamProxy : IDisposable
 
         while (filled < buffer.Length)
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), ct).ConfigureAwait(false);
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            readCts.CancelAfter(idleTimeout);
+            int read;
+            try
+            {
+                read = await stream.ReadAsync(buffer.AsMemory(filled, buffer.Length - filled), readCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                return (null, false);
+            }
             if (read <= 0) return (null, false);
             filled += read;
             headerEnd = FindHeaderTerminator(buffer.AsSpan(0, filled));

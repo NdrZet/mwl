@@ -1,5 +1,5 @@
 using System.Collections.ObjectModel;
-using System.Collections.Specialized;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -10,7 +10,6 @@ using Mwl.Core.Api;
 using Mwl.Core.Auth;
 using Mwl.Core.Cache;
 using Mwl.Core.Lyrics;
-using Mwl.Core.Media;
 using Mwl.Core.Models;
 using Mwl.Core.Sync;
 using Mwl.Windows.Services;
@@ -48,104 +47,97 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer _searchDebounceTimer;
     private readonly DispatcherTimer _playlistReorderTimer;
     private readonly DispatcherTimer _fsIdleTimer;
-    private bool _fsPointerInside;
-    private bool _fsComboOpen;
-    private XamlRoot? _trackedXamlRoot;
-    private Grid? _rootGrid;
-    private bool _isDialogOpen;
-    private bool _isUpdatingSeek;
-    private bool _showingTranslatedArtistBio;
+    private readonly DispatcherTimer _volumeSaveTimer;
+    private readonly DispatcherTimer _sleepTimer;
+    private readonly DispatcherTimer _importPollTimer;
 
-    private long _homeVersion;
-    private long _tracksVersion;
-    private long _albumsVersion;
-    private long _artistsVersion;
-    private long _playlistsVersion;
-    private long _albumDetailVersion;
-    private long _artistDetailVersion;
-    private long _playlistDetailVersion;
-    private bool _tracksLoadMoreFailed;
-    private bool _albumsLoadMoreFailed;
-    private bool _artistsLoadMoreFailed;
-    private readonly HashSet<string> _pinningTrackIds = [];
+    private XamlRoot? _trackedXamlRoot;
+    private bool _isDialogOpen;
+    private bool _isOffline;
+    private bool _isExiting;
+    private bool _isRegisterMode;
+    private bool _isMiniPlayer;
+    private bool _cleanedUp;
+
     private readonly SemaphoreSlim _artistInfoFetchLimiter = new(2, 2);
     private readonly HashSet<string> _attemptedArtistInfoIds = new(StringComparer.Ordinal);
-    private CancellationTokenSource? _pinBatchCts;
-    private Button? _pinBatchButton;
-    private bool _tracksLikedOnly;
+    private readonly HashSet<string> _pinningTrackIds = new(StringComparer.Ordinal);
+    private readonly HashSet<DependencyObject> _attachedScrollControls = [];
+    private readonly List<(ScrollViewer Sv, EventHandler<ScrollViewerViewChangedEventArgs> Handler)> _scrollViewHandlers = [];
+    private readonly List<(ScrollViewer Sv, PointerEventHandler WheelHandler, EventHandler<ScrollViewerViewChangedEventArgs> ViewHandler, SizeChangedEventHandler SizeHandler)> _carouselHooks = [];
+    private readonly List<TrackTableBinding> _trackTables = [];
+    private readonly Dictionary<ListViewBase, TrackTableBinding> _trackTableByList = [];
+    private readonly List<(DependencyObject Obj, DependencyProperty Prop, long Token)> _propCallbacks = [];
 
+    private sealed record TrackTableBinding(Grid? Header, ListView List, bool HideAlbum, bool HideCover);
+
+    private bool _didApplyStartupMinimize;
+    private bool _isUpdatingTitleBarMetrics;
+
+    private global::Windows.UI.Color _centerAmbientBase = global::Windows.UI.Color.FromArgb(255, 100, 116, 139);
+    private bool _suppressThemeRerender;
     private EventHandler<TrackDto?>? _trackChangedHandler;
     private EventHandler<bool>? _isPlayingChangedHandler;
     private EventHandler? _queueChangedHandler;
     private EventHandler<string>? _playbackErrorHandler;
     private EventHandler? _sessionExpiredHandler;
+    private EventHandler? _autoplayNeededHandler;
+    private EventHandler? _sleepEndOfTrackHandler;
+    private EventHandler<SyncConflictEventArgs>? _syncOpDroppedHandler;
+
+    private PointerEventHandler? _seekPressedHandler;
+    private PointerEventHandler? _seekReleasedHandler;
+    private PointerEventHandler? _seekCanceledHandler;
+    private PointerEventHandler? _fsSeekPressedHandler;
+    private PointerEventHandler? _fsSeekReleasedHandler;
+    private PointerEventHandler? _fsSeekCanceledHandler;
+    private PointerEventHandler? _lyricsWheelHandler;
+    private PointerEventHandler? _barVolumeWheelHandler;
+    private PointerEventHandler? _fsVolumeWheelHandler;
+
+    private Action? _trayOpenHandler;
+    private Action? _trayPlayPauseHandler;
+    private Action? _trayNextHandler;
+    private Action? _trayPrevHandler;
+    private Action? _trayExitHandler;
 
     private readonly ObservableCollection<TrackRowViewModel> _homeTracks = [];
+    private readonly ObservableCollection<TrackRowViewModel> _homeBecauseTracks = [];
+    private readonly ObservableCollection<TrackRowViewModel> _homeDiscoverTracks = [];
+    private readonly ObservableCollection<TrackRowViewModel> _discoverTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _tracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _searchTracks = [];
+    private readonly ObservableCollection<TrackRowViewModel> _searchOnlineTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _albumDetailTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _artistDetailTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _playlistDetailTracks = [];
 
+    private readonly ObservableCollection<QuickPickViewModel> _homeQuickPicks = [];
+    private readonly ObservableCollection<MixCardViewModel> _homeMadeForYou = [];
     private readonly ObservableCollection<AlbumCardViewModel> _homeAlbums = [];
+    private readonly ObservableCollection<ArtistCardViewModel> _homeTopArtists = [];
     private readonly ObservableCollection<AlbumCardViewModel> _albums = [];
     private readonly ObservableCollection<AlbumCardViewModel> _searchAlbums = [];
     private readonly ObservableCollection<AlbumCardViewModel> _artistDetailAlbums = [];
-
     private readonly ObservableCollection<ArtistCardViewModel> _artists = [];
     private readonly ObservableCollection<ArtistCardViewModel> _searchArtists = [];
+    private readonly ObservableCollection<ArtistCardViewModel> _artistSimilar = [];
+    private readonly ObservableCollection<SearchMixedRowViewModel> _searchMixed = [];
     private readonly ObservableCollection<PlaylistRowItem> _playlists = [];
+    private readonly ObservableCollection<LibraryItemViewModel> _libraryItems = [];
     private readonly ObservableCollection<QueueItemViewModel> _queueItems = [];
+    private readonly ObservableCollection<QueueItemViewModel> _recentQueueItems = [];
     private readonly ObservableCollection<LyricLineViewModel> _lyricLines = [];
+    private readonly ObservableCollection<ImportJobViewModel> _importJobs = [];
 
-    private readonly List<TrackDto> _loadedTrackDtos = [];
-    private readonly List<AlbumDto> _loadedAlbumDtos = [];
-    private readonly List<ArtistDto> _loadedArtistDtos = [];
-
-    private string? _tracksNextCursor;
-    private string? _albumsNextCursor;
-    private string? _artistsNextCursor;
-    private bool _isLoadingMoreTracks;
-    private bool _isLoadingMoreAlbums;
-    private bool _isLoadingMoreArtists;
-    private readonly HashSet<DependencyObject> _attachedScrollControls = [];
-
-    private string _activeNav = "home";
-    private bool _isRegisterMode;
-    private Slider? _seekingSlider;
-    private bool _isUserSeeking => _seekingSlider is not null;
-    private bool _isUpdatingVolume;
-    private string? _pendingReorderPlaylistId;
-    private List<string>? _pendingReorderTrackIds;
-    private bool _suppressNavSelection;
-    private bool _suppressSortEvents;
-    private bool _suppressPlaylistReorder;
-    private bool _suppressQueueReorder;
-    private bool _isOffline;
-    private bool _isExiting;
-    private double _lastNonZeroVolume = 0.5;
-    private string _pendingSearchQuery = string.Empty;
-
-    private AlbumDetailDto? _openedAlbum;
-    private ArtistDetailDto? _openedArtist;
-    private ArtistInfoDto? _openedArtistInfo;
-    private string? _translatedArtistBio;
-    private PlaylistDetailDto? _openedPlaylist;
-
-    private ParsedLyrics _parsedLyrics = new(false, []);
-    private int _activeLyricIdx = -1;
-    private bool _showLyricsTranslation;
-    private bool _isTranslatingLyrics;
-    private bool _showLyricsRomanization;
-    private bool _isRomanizingLyrics;
-    private string? _lyricsTrackId;
-    private string? _lyricsRawText;
-    private CancellationTokenSource? _lyricsCts;
-    private CancellationTokenSource? _artistCts;
-    private CancellationTokenSource? _searchCts;
-    private DateTimeOffset _manualScrollUntil = DateTimeOffset.MinValue;
+    private readonly List<TrackDto> _recentPlayedTracks = [];
+    private readonly Dictionary<string, ExternalTrackMeta> _externalTracksById = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ArtistDetailCacheStub> _externalArtistsById = new(StringComparer.Ordinal);
     private readonly Style? _defaultLyricContainerStyle;
     private readonly Style? _staticLyricContainerStyle;
+
+    private sealed record ExternalTrackMeta(string Provider, string ExternalId, bool IsPreview, string? CoverUrl, bool InLibrary, string? LocalTrackId);
+    private sealed record ArtistDetailCacheStub(string Provider, string ExternalId, string Name, string? ImageUrl);
 
     public MainWindow(
         AppSettingsStore settings,
@@ -158,6 +150,19 @@ public sealed partial class MainWindow : Window
     {
         InitializeComponent();
         _settings = settings;
+
+        ThemeBrushes.SetThemeRoot(RootGrid);
+        ThemeBrushes.RegisterProbe("AccentTextFillColorPrimaryBrush", ProbeAccentText);
+        ThemeBrushes.RegisterProbe("AccentFillColorDefaultBrush", ProbeAccentFill);
+        ThemeBrushes.RegisterProbe("TextFillColorPrimaryBrush", ProbeTextPrimary);
+        ThemeBrushes.RegisterProbe("TextFillColorSecondaryBrush", ProbeTextSecondary);
+        ThemeBrushes.RegisterProbe("TextFillColorTertiaryBrush", ProbeTextTertiary);
+        ThemeBrushes.RegisterProbe("CardBackgroundFillColorDefaultBrush", ProbeCardBg);
+        ThemeBrushes.RegisterProbe("ControlFillColorDefaultBrush", ProbeControlBg);
+        ThemeBrushes.RegisterProbe("ControlStrokeColorDefaultBrush", ProbeControlStroke);
+        ThemeBrushes.RegisterProbe("SystemFillColorCriticalBrush", ProbeCriticalText);
+        ThemeBrushes.RegisterProbe("SolidBackgroundFillColorBaseBrush", ProbeSolidBg);
+        ThemeBrushes.RegisterProbe("LayerFillColorDefaultBrush", ProbeLayerBg);
         _tokens = tokens;
         _api = api;
         _cache = cache;
@@ -170,33 +175,93 @@ public sealed partial class MainWindow : Window
         _interop.AppWindow.Closing += OnAppWindowClosing;
 
         _tray = new TrayIconService(() => _player.IsPlaying);
-        _tray.OpenRequested += () => DispatcherQueue.TryEnqueue(RestoreFromExternalActivation);
-        _tray.PlayPauseRequested += () => DispatcherQueue.TryEnqueue(() => _player.TogglePlayPause());
-        _tray.NextRequested += () => DispatcherQueue.TryEnqueue(async () => await _player.NextAsync());
-        _tray.PreviousRequested += () => DispatcherQueue.TryEnqueue(async () => await _player.PreviousAsync());
-        _tray.ExitRequested += () => DispatcherQueue.TryEnqueue(ExitApplication);
+        _trayOpenHandler = () => DispatcherQueue.TryEnqueue(RestoreFromExternalActivation);
+        _trayPlayPauseHandler = () => DispatcherQueue.TryEnqueue(() => _player.TogglePlayPause());
+        _trayNextHandler = () => DispatcherQueue.TryEnqueue(async () => await _player.NextAsync());
+        _trayPrevHandler = () => DispatcherQueue.TryEnqueue(async () => await _player.PreviousAsync());
+        _trayExitHandler = () => DispatcherQueue.TryEnqueue(ExitApplication);
+        _tray.OpenRequested += _trayOpenHandler;
+        _tray.PlayPauseRequested += _trayPlayPauseHandler;
+        _tray.NextRequested += _trayNextHandler;
+        _tray.PreviousRequested += _trayPrevHandler;
+        _tray.ExitRequested += _trayExitHandler;
 
         ExtendsContentIntoTitleBar = true;
         _interop.AppWindow.TitleBar.PreferredHeightOption = TitleBarHeightOption.Tall;
-        SetTitleBar(TitleBarDragArea);
-        AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarMetrics();
-        FullscreenOverlay.SizeChanged += (_, _) => UpdateFsCoverSize();
+        RootGrid.SizeChanged += OnRootGridSizeChanged;
+        AppTitleBar.SizeChanged += OnAppTitleBarSizeChanged;
+        TopLeftNavGroup.SizeChanged += OnAppTitleBarSizeChanged;
+        TopRightActionsGroup.SizeChanged += OnAppTitleBarSizeChanged;
+        PlayerBar.SizeChanged += OnPlayerBarSizeChanged;
+        FullscreenOverlay.SizeChanged += OnFullscreenOverlaySizeChanged;
+        MainShellGrid.SizeChanged += OnMainShellSizeChanged;
+        HomeQuickPicksGrid.SizeChanged += OnHomeQuickPicksSizeChanged;
+        HomeQuickPicksGrid.Loaded += OnHomeQuickPicksLoaded;
+        RightNpCoverBorder.SizeChanged += OnRightNpCoverBorderSizeChanged;
+        GlobalSearchBox.GotFocus += OnSearchBoxGotFocus;
+        GlobalSearchBox.LostFocus += OnSearchBoxLostFocus;
+        RootGrid.Loaded += OnRootLoaded;
+        RootGrid.ActualThemeChanged += OnRootActualThemeChanged;
+
+        RegisterPropCallback(OfflinePill, UIElement.VisibilityProperty, () => UpdateTitleBarMetrics());
+        RegisterPropCallback(TopAdminBtn, UIElement.VisibilityProperty, () => UpdateTitleBarMetrics());
+        RegisterPropCallback(AuthOverlay, UIElement.VisibilityProperty, UpdateTitleBarDragRegion);
+        RegisterPropCallback(MiniPlayerOverlay, UIElement.VisibilityProperty, UpdateTitleBarDragRegion);
+        RegisterPropCallback(FullscreenOverlay, UIElement.VisibilityProperty, UpdateTitleBarDragRegion);
+        RegisterPropCallback(FsBgStopTop, GradientStop.ColorProperty, SyncFsFadeMask);
+        RegisterPropCallback(FsBgStopBottom, GradientStop.ColorProperty, SyncFsFadeMask);
+
+        ApplyBackdropPreference();
+        ApplyTheme(_settings.Data.Theme, allowRerender: false);
+        if (!_settings.Data.ShowRightPanelOnStartup)
+        {
+            _settings.Data.RightPanelMode = "none";
+        }
+        if (_settings.Data.ForceOfflineMode)
+        {
+            _isOffline = true;
+            OfflinePill.Visibility = Visibility.Visible;
+        }
+        UpdateTitleBarDragRegion();
+        SyncFsFadeMask();
 
         _defaultLyricContainerStyle = FsLyricsListView.ItemContainerStyle;
-        if (Content is Grid rootGrid)
+        if (Application.Current.Resources.TryGetValue("StaticLyricItemStyle", out var styleObj) && styleObj is Style s)
         {
-            _rootGrid = rootGrid;
-            rootGrid.Loaded += OnRootLoaded;
-            rootGrid.ActualThemeChanged += OnRootThemeChanged;
-            if (rootGrid.Resources.TryGetValue("StaticLyricItemStyle", out var styleObj) && styleObj is Style s)
-            {
-                _staticLyricContainerStyle = s;
-            }
+            _staticLyricContainerStyle = s;
         }
 
+        _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _progressTimer.Tick += OnProgressTick;
+
+        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        _searchDebounceTimer.Tick += OnSearchDebounceTick;
+
+        _playlistReorderTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+        _playlistReorderTimer.Tick += OnPlaylistReorderTick;
+
+        _fsIdleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+        _fsIdleTimer.Tick += OnFsIdleTick;
+
+        _volumeSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+        _volumeSaveTimer.Tick += OnVolumeSaveTick;
+
+        _sleepTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _sleepTimer.Tick += OnSleepTimerTick;
+
+        _importPollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
+        _importPollTimer.Tick += OnImportPollTick;
+
         BindCollections();
+        RegisterTrackTables();
+        AttachCarouselNavigation();
         PopulateSelectors();
+        BuildSleepTimerMenu();
         ApplyLocalization();
+        ApplyDisplayPreferences();
+        ApplyLibraryLayout();
+        ApplyRightPanelLayout();
+        UpdatePlayerBarLayout();
 
         _lastNonZeroVolume = _settings.Data.LastNonZeroVolume;
         _isUpdatingVolume = true;
@@ -208,72 +273,37 @@ public sealed partial class MainWindow : Window
         _player.RestoreState(_settings.Data);
         _ = _player.SetAudioDeviceAsync(_settings.Data.AudioDeviceId);
         UpdateShuffleAndRepeatUI();
+        UpdateAutoplayUI();
 
-        SeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((s, e) =>
-        {
-            if (e.GetCurrentPoint((UIElement)s).Properties.IsLeftButtonPressed) _seekingSlider = SeekSlider;
-        }), handledEventsToo: true);
-        SeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => CommitSeekFromSlider(SeekSlider, isFs: false)), handledEventsToo: true);
-        SeekSlider.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => CancelSeekFromSlider(SeekSlider, isFs: false)), handledEventsToo: true);
-        SeekSlider.ValueChanged += OnSeekSliderValueChanged;
-
-        FsSeekSlider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((s, e) =>
-        {
-            if (e.GetCurrentPoint((UIElement)s).Properties.IsLeftButtonPressed) _seekingSlider = FsSeekSlider;
-        }), handledEventsToo: true);
-        FsSeekSlider.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler((_, _) => CommitSeekFromSlider(FsSeekSlider, isFs: true)), handledEventsToo: true);
-        FsSeekSlider.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => CancelSeekFromSlider(FsSeekSlider, isFs: true)), handledEventsToo: true);
-        FsSeekSlider.ValueChanged += OnFsSeekSliderValueChanged;
-
-        FsLyricsListView.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) =>
-        {
-            _manualScrollUntil = DateTimeOffset.UtcNow.AddSeconds(4);
-        }), handledEventsToo: true);
-        Content.PreviewKeyDown += OnRootPreviewKeyDown;
+        AttachInputHandlers();
 
         _trackChangedHandler = (_, track) => DispatcherQueue.TryEnqueue(() => OnPlayerTrackChanged(track));
-        _isPlayingChangedHandler = (_, playing) => DispatcherQueue.TryEnqueue(() => UpdatePlayPauseIcons(playing));
+        _isPlayingChangedHandler = (_, playing) => DispatcherQueue.TryEnqueue(() => OnIsPlayingChanged(playing));
         _queueChangedHandler = (_, _) => DispatcherQueue.TryEnqueue(RefreshQueueUI);
         _playbackErrorHandler = (_, msg) => DispatcherQueue.TryEnqueue(() => ShowStatus(msg, InfoBarSeverity.Error));
         _sessionExpiredHandler = (_, _) => DispatcherQueue.TryEnqueue(HandleSessionExpired);
+        _autoplayNeededHandler = (_, _) => DispatcherQueue.TryEnqueue(() => _ = FetchAndAppendAutoplayAsync());
+        _sleepEndOfTrackHandler = (_, _) => DispatcherQueue.TryEnqueue(() =>
+        {
+            _sleepEndOfTrack = false;
+            UpdateSleepBadge();
+            ShowStatus(Loc.Get("SleepTimer") + " — paused.", InfoBarSeverity.Informational);
+        });
+        _syncOpDroppedHandler = (_, args) => DispatcherQueue.TryEnqueue(() =>
+            ShowStatus($"Sync dropped {args.OpType}: {args.Message}", InfoBarSeverity.Warning));
 
         _player.TrackChanged += _trackChangedHandler;
         _player.IsPlayingChanged += _isPlayingChangedHandler;
         _player.QueueChanged += _queueChangedHandler;
         _player.PlaybackError += _playbackErrorHandler;
+        _player.AutoplayNeeded += _autoplayNeededHandler;
+        _player.SleepEndOfTrackTriggered += _sleepEndOfTrackHandler;
         _tokens.SessionExpired += _sessionExpiredHandler;
-
-        _progressTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
-        _progressTimer.Tick += OnProgressTick;
-
-        _searchDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
-        _searchDebounceTimer.Tick += async (_, _) =>
-        {
-            _searchDebounceTimer.Stop();
-            await ExecuteSearchAsync(_pendingSearchQuery);
-        };
-
-        _playlistReorderTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
-        _playlistReorderTimer.Tick += async (_, _) =>
-        {
-            _playlistReorderTimer.Stop();
-            await PersistPlaylistOrderAsync();
-        };
-
-        _fsIdleTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
-        _fsIdleTimer.Tick += (_, _) =>
-        {
-            _fsIdleTimer.Stop();
-            if (!_fsComboOpen && !_isUserSeeking)
-            {
-                SetFsControlsVisible(false);
-            }
-        };
+        _sync.OperationDropped += _syncOpDroppedHandler;
 
         _playlistDetailTracks.CollectionChanged += OnPlaylistDetailTracksChanged;
         _queueItems.CollectionChanged += OnQueueItemsCollectionChanged;
-
-        Closed += (_, _) => CleanupResources();
+        Closed += OnWindowClosed;
 
         if (_tokens.CurrentSession is not null)
         {
@@ -290,39 +320,107 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void AttachInputHandlers()
+    {
+        _seekPressedHandler = (s, e) =>
+        {
+            if (e.GetCurrentPoint((UIElement)s).Properties.IsLeftButtonPressed) _seekingSlider = SeekSlider;
+        };
+        _seekReleasedHandler = (_, _) => CommitSeekFromSlider(SeekSlider, isFs: false);
+        _seekCanceledHandler = (_, _) => CancelSeekFromSlider(SeekSlider, isFs: false);
+        SeekSlider.AddHandler(UIElement.PointerPressedEvent, _seekPressedHandler, handledEventsToo: true);
+        SeekSlider.AddHandler(UIElement.PointerReleasedEvent, _seekReleasedHandler, handledEventsToo: true);
+        SeekSlider.AddHandler(UIElement.PointerCanceledEvent, _seekCanceledHandler, handledEventsToo: true);
+        SeekSlider.ValueChanged += OnSeekSliderValueChanged;
+
+        _fsSeekPressedHandler = (s, e) =>
+        {
+            if (e.GetCurrentPoint((UIElement)s).Properties.IsLeftButtonPressed) _seekingSlider = FsSeekSlider;
+        };
+        _fsSeekReleasedHandler = (_, _) => CommitSeekFromSlider(FsSeekSlider, isFs: true);
+        _fsSeekCanceledHandler = (_, _) => CancelSeekFromSlider(FsSeekSlider, isFs: true);
+        FsSeekSlider.AddHandler(UIElement.PointerPressedEvent, _fsSeekPressedHandler, handledEventsToo: true);
+        FsSeekSlider.AddHandler(UIElement.PointerReleasedEvent, _fsSeekReleasedHandler, handledEventsToo: true);
+        FsSeekSlider.AddHandler(UIElement.PointerCanceledEvent, _fsSeekCanceledHandler, handledEventsToo: true);
+        FsSeekSlider.ValueChanged += OnFsSeekSliderValueChanged;
+
+        _lyricsWheelHandler = (_, _) => _manualScrollUntil = DateTimeOffset.UtcNow.AddSeconds(4);
+        FsLyricsListView.AddHandler(UIElement.PointerWheelChangedEvent, _lyricsWheelHandler, handledEventsToo: true);
+
+        // Do NOT pass handledEventsToo: true here so focused VolumeSlider doesn't double-step on mouse wheel.
+        _barVolumeWheelHandler = (s, e) => OnVolumePointerWheelChanged(s, e, isFs: false);
+        _fsVolumeWheelHandler = (s, e) => OnVolumePointerWheelChanged(s, e, isFs: true);
+        BarVolumePanel.AddHandler(UIElement.PointerWheelChangedEvent, _barVolumeWheelHandler, handledEventsToo: false);
+        FsVolumePanel.AddHandler(UIElement.PointerWheelChangedEvent, _fsVolumeWheelHandler, handledEventsToo: false);
+
+        VolumeSlider.ValueChanged += OnVolumeChanged;
+        FsVolumeSlider.ValueChanged += OnVolumeChanged;
+        RootGrid.PreviewKeyDown += OnRootPreviewKeyDown;
+    }
+
     private void BindCollections()
     {
-        HomeTracksList.ItemsSource = _homeTracks;
-        TracksListView.ItemsSource = _tracks;
-        SearchTracksList.ItemsSource = _searchTracks;
-        AlbumDetailTracksList.ItemsSource = _albumDetailTracks;
-        ArtistDetailTracksList.ItemsSource = _artistDetailTracks;
-        PlaylistDetailTracksList.ItemsSource = _playlistDetailTracks;
-
+        HomeQuickPicksGrid.ItemsSource = _homeQuickPicks;
+        HomeMadeForYouGrid.ItemsSource = _homeMadeForYou;
         HomeAlbumsGrid.ItemsSource = _homeAlbums;
-        AlbumsGridView.ItemsSource = _albums;
-        SearchAlbumsGrid.ItemsSource = _searchAlbums;
-        ArtistDetailAlbumsGrid.ItemsSource = _artistDetailAlbums;
+        HomeBecauseTracksList.ItemsSource = _homeBecauseTracks;
+        HomeTracksList.ItemsSource = _homeTracks;
+        HomeDiscoverTracksList.ItemsSource = _homeDiscoverTracks;
+        HomeTopArtistsGrid.ItemsSource = _homeTopArtists;
 
-        ArtistsGridView.ItemsSource = _artists;
+        DiscoverTracksList.ItemsSource = _discoverTracks;
+        TracksListView.ItemsSource = _tracks;
         SearchArtistsGrid.ItemsSource = _searchArtists;
+        SearchAlbumsGrid.ItemsSource = _searchAlbums;
+        SearchMixedList.ItemsSource = _searchMixed;
+        SearchTracksList.ItemsSource = _searchTracks;
+        SearchOnlineTracksList.ItemsSource = _searchOnlineTracks;
+        AlbumsGridView.ItemsSource = _albums;
+        AlbumDetailTracksList.ItemsSource = _albumDetailTracks;
+        ArtistsGridView.ItemsSource = _artists;
+        ArtistDetailTracksList.ItemsSource = _artistDetailTracks;
+        ArtistDetailAlbumsGrid.ItemsSource = _artistDetailAlbums;
+        ArtistSimilarGrid.ItemsSource = _artistSimilar;
         PlaylistsListView.ItemsSource = _playlists;
+        PlaylistDetailTracksList.ItemsSource = _playlistDetailTracks;
+        LibraryListView.ItemsSource = _libraryItems;
         QueueListView.ItemsSource = _queueItems;
+        RecentPlayedListView.ItemsSource = _recentQueueItems;
         FsLyricsListView.ItemsSource = _lyricLines;
+        SideLyricsListView.ItemsSource = _lyricLines;
+        ImportJobsList.ItemsSource = _importJobs;
 
-        TracksListView.Loaded += (_, _) => TryAttachScrollHook(TracksListView, async () =>
-        {
-            if (_activeNav == "library" && _tracksNextCursor is not null && !_tracksLoadMoreFailed) await LoadMoreTracksAsync();
-        });
-        AlbumsGridView.Loaded += (_, _) => TryAttachScrollHook(AlbumsGridView, async () =>
-        {
-            if (_activeNav == "albums" && _albumsNextCursor is not null && !_albumsLoadMoreFailed) await LoadMoreAlbumsAsync();
-        });
-        ArtistsGridView.Loaded += (_, _) => TryAttachScrollHook(ArtistsGridView, async () =>
-        {
-            if (_activeNav == "artists" && _artistsNextCursor is not null && !_artistsLoadMoreFailed) await LoadMoreArtistsAsync();
-        });
+        TracksListView.Loaded += OnTracksListViewLoaded;
+        AlbumsGridView.Loaded += OnAlbumsGridViewLoaded;
+        ArtistsGridView.Loaded += OnArtistsGridViewLoaded;
     }
+
+    private void OnTracksListViewLoaded(object sender, RoutedEventArgs e) =>
+        TryAttachScrollHook(TracksListView, async () =>
+        {
+            if (_activeNav is "library" or "liked" && _tracksNextCursor is not null && !_tracksLoadMoreFailed)
+            {
+                await LoadMoreTracksAsync();
+            }
+        });
+
+    private void OnAlbumsGridViewLoaded(object sender, RoutedEventArgs e) =>
+        TryAttachScrollHook(AlbumsGridView, async () =>
+        {
+            if (_activeNav == "albums" && _albumsNextCursor is not null && !_albumsLoadMoreFailed)
+            {
+                await LoadMoreAlbumsAsync();
+            }
+        });
+
+    private void OnArtistsGridViewLoaded(object sender, RoutedEventArgs e) =>
+        TryAttachScrollHook(ArtistsGridView, async () =>
+        {
+            if (_activeNav == "artists" && _artistsNextCursor is not null && !_artistsLoadMoreFailed)
+            {
+                await LoadMoreArtistsAsync();
+            }
+        });
 
     private void TryAttachScrollHook(DependencyObject root, Func<Task> onNearBottom)
     {
@@ -330,13 +428,16 @@ public sealed partial class MainWindow : Window
         var sv = FindDescendant<ScrollViewer>(root);
         if (sv is null) return;
         _attachedScrollControls.Add(root);
-        sv.ViewChanged += async (_, _) =>
+        EventHandler<ScrollViewerViewChangedEventArgs> handler = async (_, _) =>
         {
+            if (_cleanedUp) return;
             if (sv.ScrollableHeight > 0 && sv.VerticalOffset >= sv.ScrollableHeight - 280)
             {
                 await onNearBottom();
             }
         };
+        sv.ViewChanged += handler;
+        _scrollViewHandlers.Add((sv, handler));
     }
 
     private void PopulateSelectors()
@@ -346,13 +447,16 @@ public sealed partial class MainWindow : Window
         {
             var (code, label) = TranslateLanguages[i];
             FsTranslateLangBox.Items.Add(new ComboBoxItem { Content = label, Tag = code });
-            if (code == _settings.Data.TranslateTargetLang)
+            if (string.Equals(code, _settings.Data.TranslateTargetLang, StringComparison.OrdinalIgnoreCase))
             {
                 FsTranslateLangBox.SelectedIndex = i;
             }
         }
-        if (FsTranslateLangBox.SelectedIndex < 0) FsTranslateLangBox.SelectedIndex = 0;
-
+        if (FsTranslateLangBox.SelectedIndex < 0)
+        {
+            FsTranslateLangBox.SelectedIndex = 0;
+            _settings.Data.TranslateTargetLang = TranslateLanguages[0].Code;
+        }
         RebuildSortBoxes();
     }
 
@@ -365,25 +469,20 @@ public sealed partial class MainWindow : Window
             TrackSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortTitle"), Tag = "title" });
             TrackSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortAdded"), Tag = "added" });
             TrackSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortRecent"), Tag = "recent" });
-            TrackSortBox.SelectedIndex = _settings.Data.TrackSort switch
-            {
-                "added" => 1,
-                "recent" => 2,
-                _ => 0,
-            };
+            TrackSortBox.SelectedIndex = _settings.Data.TrackSort switch { "added" => 1, "recent" => 2, _ => 0 };
 
             AlbumSortBox.Items.Clear();
             AlbumSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortTitle"), Tag = "title" });
             AlbumSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortYearDesc"), Tag = "year_desc" });
             AlbumSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortYearAsc"), Tag = "year_asc" });
             AlbumSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortArtist"), Tag = "artist" });
-            AlbumSortBox.SelectedIndex = _settings.Data.AlbumSort switch
-            {
-                "year_desc" => 1,
-                "year_asc" => 2,
-                "artist" => 3,
-                _ => 0,
-            };
+            AlbumSortBox.SelectedIndex = _settings.Data.AlbumSort switch { "year_desc" => 1, "year_asc" => 2, "artist" => 3, _ => 0 };
+
+            PlaylistSortBox.Items.Clear();
+            PlaylistSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortRecent"), Tag = "custom" });
+            PlaylistSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortTitle"), Tag = "title" });
+            PlaylistSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortArtist"), Tag = "artist" });
+            PlaylistSortBox.SelectedIndex = 0;
         }
         finally
         {
@@ -393,19 +492,140 @@ public sealed partial class MainWindow : Window
 
     private void ApplyLocalization()
     {
-        NavHomeItem.Content = Loc.Get("NavHome");
-        NavSearchItem.Content = Loc.Get("NavSearch");
-        NavLibraryItem.Content = Loc.Get("NavLibrary");
-        NavLikedItem.Content = Loc.Get("NavLiked");
-        NavPlaylistsItem.Content = Loc.Get("NavPlaylists");
-        NavAlbumsItem.Content = Loc.Get("NavAlbums");
-        NavArtistsItem.Content = Loc.Get("NavArtists");
-        NavDownloadsItem.Content = Loc.Get("NavDownloads");
-        NavStatsItem.Content = Loc.Get("NavStats");
-        NavAdminItem.Content = Loc.Get("NavAdmin");
-
         GlobalSearchBox.PlaceholderText = Loc.Get("SearchPlaceholder");
+        LibraryPanelTitle.Text = Loc.Get("NavYourLibrary");
+        LibraryCreateBtnText.Text = Loc.Get("NewPlaylist");
+        LibraryFilterBox.PlaceholderText = Loc.Get("FilterLibraryPlaceholder");
+        LibFilterAllBtn.Content = Loc.Get("FilterAll");
+        LibFilterPlaylistsBtn.Content = Loc.Get("NavPlaylists");
+        LibFilterArtistsBtn.Content = Loc.Get("NavArtists");
+        LibFilterAlbumsBtn.Content = Loc.Get("NavAlbums");
+        LibFilterDownloadsBtn.Content = Loc.Get("NavDownloads");
+
+        HomeFilterAllBtn.Content = Loc.Get("FilterAll");
+        HomeFilterMusicBtn.Content = Loc.Get("FilterMusic");
+        HomeFilterDiscoverBtn.Content = Loc.Get("FilterDiscoverOnline");
+        HomeMadeForYouEyebrow.Text = Loc.Get("MadeForYouEyebrow");
+        HomeMadeForYouTitle.Text = Loc.Get("MixesTitle");
+        HomeAlbumsTitle.Text = Loc.Get("JumpBackIn");
+        HomeSeeAllAlbumsBtn.Content = Loc.Get("SeeAll");
+        HomeTracksTitle.Text = Loc.Get("RecommendedForToday");
+        HomeSeeAllTracksBtn.Content = Loc.Get("SeeAll");
+        HomeDiscoverTitle.Text = Loc.Get("DiscoverOnlineShelf");
+        HomeSeeAllDiscoverBtn.Content = Loc.Get("SeeAll");
+        HomeTopArtistsTitle.Text = Loc.Get("TopArtists");
+        HomeSeeAllArtistsBtn.Content = Loc.Get("SeeAll");
+
+        DiscoverTitleText.Text = Loc.Get("DiscoverHubTitle");
+        DiscoverSubtitleText.Text = Loc.Get("DiscoverHubSubtitle");
+        DiscoverTrendingHeader.Text = Loc.Get("TrendingOnline");
+        DiscoverEmptyText.Text = Loc.Get("EmptyDiscover");
+
+        LikedHeroEyebrow.Text = Loc.Get("CollectionEyebrow");
+        LikedHeroTitle.Text = Loc.Get("NavLiked");
+        LikedHeroSubtitle.Text = Loc.Get("LikedSubtitle");
+        TracksColTitle.Text = Loc.Get("ColTitle");
+        TracksColAlbum.Text = Loc.Get("ColAlbum");
+        TracksColPlays.Text = Loc.Get("ColPlays");
+        HomeTracksColTitle.Text = Loc.Get("ColTitle");
+        HomeTracksColAlbum.Text = Loc.Get("ColAlbum");
+        HomeTracksColPlays.Text = Loc.Get("ColPlays");
+        DiscoverColTitle.Text = Loc.Get("ColTitle");
+        DiscoverColAlbum.Text = Loc.Get("ColAlbum");
+        DiscoverColPlays.Text = Loc.Get("ColPlays");
+        SearchColTitle.Text = Loc.Get("ColTitle");
+        SearchColAlbum.Text = Loc.Get("ColAlbum");
+        SearchColPlays.Text = Loc.Get("ColPlays");
+        SearchOnlineColTitle.Text = Loc.Get("ColTitle");
+        SearchOnlineColAlbum.Text = Loc.Get("ColAlbum");
+        SearchOnlineColPlays.Text = Loc.Get("ColPlays");
+        AlbumColTitle.Text = Loc.Get("ColTitle");
+        AlbumColPlays.Text = Loc.Get("ColPlays");
+        ArtistColTitle.Text = Loc.Get("ColTitle");
+        ArtistColAlbum.Text = Loc.Get("ColAlbum");
+        ArtistColPlays.Text = Loc.Get("ColPlays");
+        PlaylistColTitle.Text = Loc.Get("ColTitle");
+        PlaylistColAlbum.Text = Loc.Get("ColAlbum");
+        PlaylistColPlays.Text = Loc.Get("ColPlays");
+        ToolTipService.SetToolTip(BarMoreControlsBtn, Loc.Get("MoreControls"));
+        ToolTipService.SetToolTip(ShuffleLikedBtn, Loc.Get("Shuffle"));
+        DownloadsPlayAllBtn.Content = Loc.Get("PlayAll");
+        DownloadsUnpinAllBtn.Content = Loc.Get("UnpinAll");
+        TracksLoadMoreBtn.Content = Loc.Get("LoadMore");
+        AlbumsLoadMoreBtn.Content = Loc.Get("LoadMore");
+        ArtistsLoadMoreBtn.Content = Loc.Get("LoadMore");
+
+        SearchPageTitle.Text = Loc.Get("NavSearch");
+        SearchChipAll.Content = Loc.Get("FilterAll");
+        SearchChipSongs.Content = Loc.Get("FilterSongs");
+        SearchChipArtists.Content = Loc.Get("NavArtists");
+        SearchChipAlbums.Content = Loc.Get("NavAlbums");
+        SearchChipPlaylists.Content = Loc.Get("NavPlaylists");
+        SearchChipOnline.Content = Loc.Get("FilterOnline");
+        SearchTopResultEyebrow.Text = Loc.Get("TopResult");
+        SearchArtistsHeader.Text = Loc.Get("NavArtists");
+        SearchAlbumsHeader.Text = Loc.Get("NavAlbums");
+        SearchPlaylistsHeader.Text = Loc.Get("NavPlaylists");
+        SearchTracksHeader.Text = Loc.Get("TracksHeader");
+        SearchOnlineHeader.Text = Loc.Get("DiscoverOnlineNotInLibrary");
+        if (string.IsNullOrEmpty(_pendingSearchQuery))
+        {
+            SearchSubtitle.Text = Loc.Get("SearchSubtitlePrompt");
+            SearchEmptyText.Text = Loc.Get("SearchPrompt");
+        }
+
+        AlbumsPageTitle.Text = Loc.Get("NavAlbums");
+        AlbumsPageSubtitle.Text = Loc.Get("AlbumsSubtitle");
+        ArtistsPageTitle.Text = Loc.Get("NavArtists");
+        ArtistsPageSubtitle.Text = Loc.Get("ArtistsSubtitle");
+        ArtistTracksHeader.Text = Loc.Get("PopularTracks");
+        ArtistAlbumsHeader.Text = Loc.Get("Discography");
+        ArtistDiscAllBtn.Content = Loc.Get("FilterPopularReleases");
+        ArtistDiscAlbumsBtn.Content = Loc.Get("NavAlbums");
+        ArtistDiscSinglesBtn.Content = Loc.Get("FilterSingles");
+        ArtistSimilarHeader.Text = Loc.Get("FansAlsoLike");
+        ArtistRadioBtn.Content = Loc.Get("StartArtistRadio");
+        ArtistBioHeader.Text = Loc.Get("About");
+        ArtistBioTranslateBtn.Content = _showingTranslatedArtistBio ? Loc.Get("ShowOriginal") : Loc.Get("Translate");
+        ArtistShowMoreTracksBtn.Content = _artistTracksExpanded ? Loc.Get("ShowLess") : Loc.Get("ShowMore");
+
+        PlaylistsPageTitle.Text = Loc.Get("NavPlaylists");
+        PlaylistsPageSubtitle.Text = Loc.Get("PlaylistsSubtitle");
+        PlaylistDetailType.Text = Loc.Get("PlaylistEyebrow");
+        PlaylistFilterBox.PlaceholderText = Loc.Get("FilterInPlaylistPlaceholder");
+        NewPlaylistBtn.Content = Loc.Get("NewPlaylistFull");
+        BackToAlbumsBtn.Content = Loc.Get("BackToAlbums");
+        BackToArtistsBtn.Content = Loc.Get("BackToArtists");
+        BackToPlaylistsBtn.Content = Loc.Get("BackToPlaylists");
+        DownloadAlbumBtn.Content = Loc.Get("SaveOffline");
+        DownloadPlaylistBtn.Content = Loc.Get("SaveOffline");
+        EditPlaylistBtn.Content = Loc.Get("Edit");
+        DeletePlaylistDetailBtn.Content = Loc.Get("Delete");
+
+        QueueTabBtn.Content = Loc.Get("Queue");
+        RecentTabBtn.Content = Loc.Get("RecentlyPlayed");
+        QueueSectionLabel.Text = Loc.Get("NextInQueue");
+        ClearQueueBtn.Content = Loc.Get("ClearQueue");
+        QueueEmptyText.Text = Loc.Get("EmptyQueue");
+        RightAboutArtistHeader.Text = Loc.Get("AboutArtist");
+        RightAboutArtistOpenBtn.Content = Loc.Get("GoToArtist");
+        RightNextQueueHeader.Text = Loc.Get("NextInQueue");
+        RightOpenQueueLink.Content = Loc.Get("OpenQueue");
+        RightLyricsTitle.Text = Loc.Get("Lyrics");
+        SideLyricsEmptyText.Text = Loc.Get("NoLyrics");
+        FsLyricsEmptyText.Text = Loc.Get("NoLyrics");
+        FsTranslateButton.Content = _showLyricsTranslation ? Loc.Get("HideTranslation") : Loc.Get("Translate");
+        FsRomanizeButton.Content = _showLyricsRomanization ? Loc.Get("HideRomanization") : Loc.Get("Romanize");
+
+        ImportJobsHeader.Text = Loc.Get("ImportJobs");
+        ImportJobsEmptyText.Text = Loc.Get("NoImportJobs");
         OfflinePillText.Text = Loc.Get("Offline");
+        MenuStatsItem.Text = Loc.Get("NavStats");
+        MenuSettingsItem.Text = Loc.Get("SettingsTitle");
+        MenuAdminItem.Text = Loc.Get("NavAdmin");
+        MenuWebAdminItem.Text = Loc.Get("OpenWebAdmin");
+        MenuSignOutItem.Text = Loc.Get("SignOut");
+
         AuthTitleText.Text = Loc.Get("AuthTitle");
         AuthSubtitleText.Text = Loc.Get("AuthSubtitle");
         ServerUrlBox.Header = Loc.Get("ServerUrl");
@@ -416,110 +636,77 @@ public sealed partial class MainWindow : Window
         AuthSubmitButton.Content = Loc.Get(_isRegisterMode ? "CreateAccount" : "SignIn");
         AuthModeToggleButton.Content = Loc.Get(_isRegisterMode ? "AuthSwitchToLogin" : "AuthSwitchToRegister");
 
-        HomeQuickAccessTitle.Text = Loc.Get("QuickAccess");
-        HomeQuickLikedText.Text = Loc.Get("NavLiked");
-        HomeQuickPlaylistsText.Text = Loc.Get("NavPlaylists");
-        HomeQuickDownloadsText.Text = Loc.Get("NavDownloads");
-        HomeAlbumsTitle.Text = Loc.Get("NavAlbums");
-        HomeSeeAllAlbumsBtn.Content = Loc.Get("SeeAll");
-        HomeTracksTitle.Text = Loc.Get("LibraryTracks");
-
-        LikedHeroEyebrow.Text = Loc.Get("CollectionEyebrow");
-        LikedHeroTitle.Text = Loc.Get("NavLiked");
-        LikedHeroSubtitle.Text = Loc.Get("LikedSubtitle");
-        DownloadsPlayAllBtn.Content = Loc.Get("PlayAll");
-        DownloadsUnpinAllBtn.Content = Loc.Get("UnpinAll");
-        TracksLoadMoreBtn.Content = Loc.Get("LoadMore");
-        AlbumsLoadMoreBtn.Content = Loc.Get("LoadMore");
-        ArtistsLoadMoreBtn.Content = Loc.Get("LoadMore");
-
-        SearchPageTitle.Text = Loc.Get("NavSearch");
-        if (string.IsNullOrEmpty(_pendingSearchQuery))
-        {
-            SearchSubtitle.Text = Loc.Get("SearchSubtitlePrompt");
-            SearchEmptyText.Text = Loc.Get("SearchPrompt");
-        }
-        SearchArtistsHeader.Text = Loc.Get("NavArtists");
-        SearchAlbumsHeader.Text = Loc.Get("NavAlbums");
-        SearchTracksHeader.Text = Loc.Get("TracksHeader");
-
-        AlbumsPageTitle.Text = Loc.Get("NavAlbums");
-        AlbumsPageSubtitle.Text = Loc.Get("AlbumsSubtitle");
-        ArtistsPageTitle.Text = Loc.Get("NavArtists");
-        ArtistsPageSubtitle.Text = Loc.Get("ArtistsSubtitle");
-        ArtistAlbumsHeader.Text = Loc.Get("NavAlbums");
-        ArtistTracksHeader.Text = Loc.Get("TracksHeader");
-        ArtistBioHeader.Text = Loc.Get("About");
-        PlaylistsPageTitle.Text = Loc.Get("NavPlaylists");
-        PlaylistsPageSubtitle.Text = Loc.Get("PlaylistsSubtitle");
-        PlaylistDetailType.Text = Loc.Get("PlaylistEyebrow");
-        NewPlaylistBtn.Content = Loc.Get("NewPlaylist");
-
-        BackToAlbumsBtn.Content = Loc.Get("BackToAlbums");
-        BackToArtistsBtn.Content = Loc.Get("BackToArtists");
-        BackToPlaylistsBtn.Content = Loc.Get("BackToPlaylists");
-        PlayAlbumBtn.Content = Loc.Get("PlayAlbum");
-        DownloadAlbumBtn.Content = Loc.Get("SaveOffline");
-        PlayArtistBtn.Content = Loc.Get("PlayArtist");
-        PlayPlaylistBtn.Content = Loc.Get("PlayPlaylist");
-        DownloadPlaylistBtn.Content = Loc.Get("SaveOffline");
-        EditPlaylistBtn.Content = Loc.Get("Edit");
-        DeletePlaylistDetailBtn.Content = Loc.Get("Delete");
-
-        QueueDrawerTitle.Text = Loc.Get("Queue");
-        ClearQueueBtn.Content = Loc.Get("ClearQueue");
-        QueueEmptyText.Text = Loc.Get("EmptyQueue");
-        FsLyricsEmptyText.Text = Loc.Get("NoLyrics");
-        FsTranslateButton.Content = _showLyricsTranslation ? Loc.Get("HideTranslation") : Loc.Get("Translate");
-        FsRomanizeButton.Content = _showLyricsRomanization ? Loc.Get("HideRomanization") : Loc.Get("Romanize");
-        ArtistBioTranslateBtn.Content = _showingTranslatedArtistBio ? Loc.Get("ShowOriginal") : Loc.Get("Translate");
-
-        ToolTipService.SetToolTip(BarCoverBtn, Loc.Get("FullscreenPlayer"));
+        ToolTipService.SetToolTip(NavBackBtn, Loc.Get("Back"));
+        ToolTipService.SetToolTip(NavForwardBtn, Loc.Get("Forward"));
+        ToolTipService.SetToolTip(TopHomeBtn, Loc.Get("NavHome"));
+        ToolTipService.SetToolTip(TopDiscoverBtn, Loc.Get("DiscoverHubTitle"));
+        ToolTipService.SetToolTip(ImportJobsBtn, Loc.Get("ImportJobs"));
+        ToolTipService.SetToolTip(TopAdminBtn, Loc.Get("NavAdmin"));
+        ToolTipService.SetToolTip(TopStatsBtn, Loc.Get("NavStats"));
+        ToolTipService.SetToolTip(BarCoverBtn, Loc.Get("ShowRightPanel"));
         ToolTipService.SetToolTip(BarLikeButton, Loc.Get("Like"));
-        ToolTipService.SetToolTip(BarShuffleBtn, Loc.Get("Shuffle"));
+        ToolTipService.SetToolTip(BarShuffleBtn, $"{Loc.Get("Shuffle")} (Ctrl+S)");
         ToolTipService.SetToolTip(BarPrevBtn, $"{Loc.Get("Previous")} (Ctrl+←)");
         ToolTipService.SetToolTip(PlayPauseButton, $"{Loc.Get("PlayPause")} (Space)");
         ToolTipService.SetToolTip(BarNextBtn, $"{Loc.Get("Next")} (Ctrl+→)");
-        ToolTipService.SetToolTip(BarRepeatBtn, Loc.Get("Repeat"));
+        ToolTipService.SetToolTip(BarRepeatBtn, $"{Loc.Get("Repeat")} (Ctrl+R)");
+        ToolTipService.SetToolTip(NpToggleBtn, Loc.Get("NowPlaying"));
+        ToolTipService.SetToolTip(LyricsToggleBtn, Loc.Get("Lyrics"));
         ToolTipService.SetToolTip(QueueToggleBtn, Loc.Get("Queue"));
+        ToolTipService.SetToolTip(AutoplayToggleBtn, Loc.Get("AutoplayTooltip"));
+        ToolTipService.SetToolTip(SleepTimerBtn, Loc.Get("SleepTimer"));
+        ToolTipService.SetToolTip(DevicePickerBtn, Loc.Get("ConnectDevice"));
         ToolTipService.SetToolTip(BarMuteBtn, $"{Loc.Get("Mute")} (M)");
-        ToolTipService.SetToolTip(QueueCloseBtn, Loc.Get("CloseEsc"));
-        ToolTipService.SetToolTip(FsShuffleBtn, Loc.Get("Shuffle"));
-        ToolTipService.SetToolTip(FsPrevBtn, Loc.Get("Previous"));
-        ToolTipService.SetToolTip(FsPlayPauseBtn, Loc.Get("PlayPause"));
-        ToolTipService.SetToolTip(FsNextBtn, Loc.Get("Next"));
-        ToolTipService.SetToolTip(FsRepeatBtn, Loc.Get("Repeat"));
-        ToolTipService.SetToolTip(FsMuteBtn, Loc.Get("Mute"));
+        ToolTipService.SetToolTip(MiniPlayerBtn, Loc.Get("MiniPlayer"));
+        ToolTipService.SetToolTip(MiniExpandBtn, Loc.Get("ExitMiniPlayer"));
+        ToolTipService.SetToolTip(FullscreenBtn, Loc.Get("FullscreenPlayer"));
         ToolTipService.SetToolTip(FsCloseBtn, Loc.Get("CloseEsc"));
+        ToolTipService.SetToolTip(RightPeekOpenBtn, Loc.Get("ShowRightPanel"));
 
         if (_player.CurrentTrack is null)
         {
             NowPlayingTitle.Text = Loc.Get("NothingPlaying");
             NowPlayingArtist.Text = Loc.Get("SelectTrack");
+            RightNpTitle.Text = Loc.Get("NothingPlaying");
+            RightNpArtist.Text = Loc.Get("SelectTrack");
+            MiniTitleText.Text = Loc.Get("NothingPlaying");
+            MiniArtistText.Text = Loc.Get("SelectTrack");
         }
 
-        if (_playlists.Count > 0)
-        {
-            var raw = _playlists.Select(p => p.Playlist).ToList();
-            RenderPlaylists(raw);
-        }
-
-        RefreshRowThemeBrushes();
+        RefreshRowLocalization();
+        BuildSleepTimerMenu();
         RebuildSortBoxes();
+        RebuildLibrarySidebar();
+    }
+
+    private void RefreshRowLocalization()
+    {
+        foreach (var col in AllTrackCollections())
+        {
+            foreach (var row in col) row.RefreshThemeBrushes();
+        }
+        foreach (var item in _queueItems) item.RefreshThemeBrushes();
+        foreach (var item in _recentQueueItems) item.RefreshThemeBrushes();
+        foreach (var a in _homeAlbums) a.RefreshLocalization();
+        foreach (var a in _albums) a.RefreshLocalization();
+        foreach (var a in _searchAlbums) a.RefreshLocalization();
+        foreach (var a in _artistDetailAlbums) a.RefreshLocalization();
+        foreach (var ar in _homeTopArtists) ar.RefreshLocalization();
+        foreach (var ar in _artists) ar.RefreshLocalization();
+        foreach (var ar in _searchArtists) ar.RefreshLocalization();
+        foreach (var ar in _artistSimilar) ar.RefreshLocalization();
+        foreach (var p in _playlists) p.RefreshLocalization();
     }
 
     public void RestoreFromExternalActivation()
     {
         _interop.ShowAndFocus();
-        if (_tokens.CurrentSession is not null)
-        {
-            _progressTimer.Start();
-        }
+        if (_tokens.CurrentSession is not null) _progressTimer.Start();
     }
 
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        _interop.SaveBounds(_settings.Data);
+        if (!_isMiniPlayer) _interop.SaveBounds(_settings.Data);
         _player.SaveState(_settings.Data);
         _settings.Save();
 
@@ -534,14 +721,7 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrEmpty(_pendingReorderPlaylistId) && _pendingReorderTrackIds is { } pendingIds)
         {
             _playlistReorderTimer.Stop();
-            try
-            {
-                _sync.QueuePlaylistReplaceTracks(_pendingReorderPlaylistId, pendingIds);
-            }
-            catch
-            {
-                // Ignore if cache is unavailable during shutdown.
-            }
+            try { _sync.QueuePlaylistReplaceTracks(_pendingReorderPlaylistId, pendingIds); } catch { }
             _pendingReorderPlaylistId = null;
             _pendingReorderTrackIds = null;
         }
@@ -550,7 +730,7 @@ public sealed partial class MainWindow : Window
     private void ExitApplication()
     {
         _isExiting = true;
-        _interop.SaveBounds(_settings.Data);
+        if (!_isMiniPlayer) _interop.SaveBounds(_settings.Data);
         _player.SaveState(_settings.Data);
         _settings.Save();
         Close();
@@ -558,143 +738,845 @@ public sealed partial class MainWindow : Window
 
     private void OnRootLoaded(object sender, RoutedEventArgs e)
     {
-        if (Content.XamlRoot is not null && !ReferenceEquals(_trackedXamlRoot, Content.XamlRoot))
+        if (RootGrid.XamlRoot is not null && !ReferenceEquals(_trackedXamlRoot, RootGrid.XamlRoot))
         {
             if (_trackedXamlRoot is not null) _trackedXamlRoot.Changed -= OnXamlRootChanged;
-            _trackedXamlRoot = Content.XamlRoot;
+            _trackedXamlRoot = RootGrid.XamlRoot;
             _trackedXamlRoot.Changed += OnXamlRootChanged;
         }
         UpdateTitleBarMetrics();
+        UpdateTitleBarColors();
+        UpdateTitleBarDragRegion();
+        RefreshAllThemeVisuals(allowRerender: false);
         UpdateFsCoverSize();
-    }
-
-    private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args)
-    {
-        UpdateTitleBarMetrics();
-    }
-
-    private void OnRootThemeChanged(FrameworkElement sender, object args)
-    {
-        RefreshRowThemeBrushes();
-        UpdateShuffleAndRepeatUI();
-        UpdateQueueToggleHighlight();
-        BarLikeIcon.Foreground = GetThemeBrush(_player.CurrentTrack?.IsLiked == true ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
-        if (_tokens.CurrentSession is null) return;
-        switch (_activeNav)
+        UpdateFullscreenResponsiveMargins();
+        UpdateQuickPicksLayout();
+        UpdatePlayerBarLayout();
+        ApplyResponsiveShell();
+        RefreshAllTrackTables();
+        if (!_didApplyStartupMinimize && _settings.Data.StartMinimized && _tokens.CurrentSession is not null)
         {
-            case "settings": _ = RenderSettingsAsync(); break;
-            case "stats": _ = LoadStatsAsync(); break;
-            case "admin": _ = LoadAdminAsync(); break;
+            _didApplyStartupMinimize = true;
+            if (_settings.Data.MinimizeToTrayOnClose)
+            {
+                _progressTimer.Stop();
+                _interop.HideToTray();
+            }
+            else if (_interop.AppWindow.Presenter is OverlappedPresenter op)
+            {
+                op.Minimize();
+            }
         }
     }
 
-    private void RefreshRowThemeBrushes()
+    private void OnRootActualThemeChanged(FrameworkElement sender, object args)
+    {
+        UpdateTitleBarColors();
+        RefreshAllThemeVisuals(allowRerender: !_suppressThemeRerender);
+    }
+
+    private void ApplyTheme(string? preference, bool allowRerender = true)
+    {
+        var normalized = (preference ?? "system").Trim().ToLowerInvariant();
+        var target = normalized switch
+        {
+            "light" => ElementTheme.Light,
+            "dark" => ElementTheme.Dark,
+            _ => ElementTheme.Default,
+        };
+        var previousActual = RootGrid.ActualTheme;
+        _suppressThemeRerender = !allowRerender;
+        try
+        {
+            RootGrid.RequestedTheme = target;
+        }
+        finally
+        {
+            _suppressThemeRerender = false;
+        }
+
+        // If ActualTheme changed, WinUI raises ActualThemeChanged which refreshes everything.
+        // If only RequestedTheme mode changed (e.g., system -> dark on a dark OS), still sync titlebar cleanly.
+        if (RootGrid.ActualTheme == previousActual)
+        {
+            UpdateTitleBarColors();
+            RefreshAllThemeVisuals(allowRerender: false);
+        }
+    }
+
+    private void UpdateTitleBarColors()
+    {
+        if (!AppWindowTitleBar.IsCustomizationSupported()) return;
+        var titleBar = _interop.AppWindow.TitleBar;
+        var isLight = ThemeBrushes.IsLightTheme;
+
+        titleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+        titleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+
+        if (isLight)
+        {
+            titleBar.ButtonForegroundColor = global::Windows.UI.Color.FromArgb(255, 24, 24, 24);
+            titleBar.ButtonInactiveForegroundColor = global::Windows.UI.Color.FromArgb(140, 24, 24, 24);
+            titleBar.ButtonHoverBackgroundColor = global::Windows.UI.Color.FromArgb(18, 0, 0, 0);
+            titleBar.ButtonHoverForegroundColor = Microsoft.UI.Colors.Black;
+            titleBar.ButtonPressedBackgroundColor = global::Windows.UI.Color.FromArgb(30, 0, 0, 0);
+            titleBar.ButtonPressedForegroundColor = Microsoft.UI.Colors.Black;
+        }
+        else
+        {
+            titleBar.ButtonForegroundColor = global::Windows.UI.Color.FromArgb(255, 242, 242, 242);
+            titleBar.ButtonInactiveForegroundColor = global::Windows.UI.Color.FromArgb(140, 242, 242, 242);
+            titleBar.ButtonHoverBackgroundColor = global::Windows.UI.Color.FromArgb(22, 255, 255, 255);
+            titleBar.ButtonHoverForegroundColor = Microsoft.UI.Colors.White;
+            titleBar.ButtonPressedBackgroundColor = global::Windows.UI.Color.FromArgb(36, 255, 255, 255);
+            titleBar.ButtonPressedForegroundColor = Microsoft.UI.Colors.White;
+        }
+    }
+
+    private void SetCenterAmbientColor(global::Windows.UI.Color color)
+    {
+        _centerAmbientBase = color;
+        ApplyCenterAmbientGradient();
+    }
+
+    private void ApplyCenterAmbientGradient()
+    {
+        var alpha = ThemeBrushes.IsLightTheme ? (byte)0x24 : (byte)0x40;
+        CenterBgStopTop.Color = global::Windows.UI.Color.FromArgb(alpha, _centerAmbientBase.R, _centerAmbientBase.G, _centerAmbientBase.B);
+        CenterBgStopBottom.Color = global::Windows.UI.Color.FromArgb(0, _centerAmbientBase.R, _centerAmbientBase.G, _centerAmbientBase.B);
+    }
+
+    private void RefreshAllThemeVisuals(bool allowRerender)
     {
         foreach (var col in AllTrackCollections())
         {
             foreach (var row in col) row.RefreshThemeBrushes();
         }
         foreach (var item in _queueItems) item.RefreshThemeBrushes();
+        foreach (var item in _recentQueueItems) item.RefreshThemeBrushes();
+        foreach (var item in _libraryItems) item.RefreshThemeBrushes();
+        foreach (var job in _importJobs) job.RefreshThemeBrushes();
+
+        TopHomeIcon.Foreground = _activeNav == "home" ? ThemeBrushes.TextPrimary : ThemeBrushes.TextSecondary;
+        if (_activeNav == "home")
+        {
+            SetCenterAmbientColor(ThemeBrushes.AccentColor);
+        }
+        else
+        {
+            ApplyCenterAmbientGradient();
+        }
+
+        UpdateSearchPillBorder();
+        UpdateShuffleAndRepeatUI();
+        UpdateAutoplayUI();
+        UpdateSleepBadge();
+        UpdateRightPanelToggleButtons();
+        ApplyRightPanelLayout();
+        UpdateCurrentLikeIcons(_player.CurrentTrack?.IsLiked == true);
+        RefreshQueueTabColors();
+
+        if (!allowRerender) return;
+        switch (_activeNav)
+        {
+            case "settings":
+                _ = RenderSettingsAsync();
+                break;
+            case "stats":
+                _ = LoadStatsAsync();
+                break;
+            case "admin":
+                _ = LoadAdminAsync();
+                break;
+        }
+    }
+
+    private void OnSearchBoxGotFocus(object sender, RoutedEventArgs e) => UpdateSearchPillBorder();
+    private void OnSearchBoxLostFocus(object sender, RoutedEventArgs e) => UpdateSearchPillBorder();
+
+    private void UpdateSearchPillBorder()
+    {
+        var focused = GlobalSearchBox.FocusState != FocusState.Unfocused;
+        SearchPillBorder.BorderBrush = focused ? ThemeBrushes.AccentFill : ThemeBrushes.ControlStroke;
+    }
+
+    private void OnXamlRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => UpdateTitleBarMetrics();
+    private void OnRootGridSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateTitleBarMetrics();
+        UpdatePlayerBarLayout();
+    }
+    private void OnAppTitleBarSizeChanged(object sender, SizeChangedEventArgs e) => UpdateTitleBarMetrics();
+    private void OnPlayerBarSizeChanged(object sender, SizeChangedEventArgs e) => UpdatePlayerBarLayout();
+    private void OnFullscreenOverlaySizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateFsCoverSize();
+        UpdateFullscreenResponsiveMargins();
+        UpdateTitleBarMetrics();
+        SyncFsFadeMask();
+    }
+    private void OnMainShellSizeChanged(object sender, SizeChangedEventArgs e) => ApplyResponsiveShell();
+    private void OnHomeQuickPicksLoaded(object sender, RoutedEventArgs e) => UpdateQuickPicksLayout();
+    private void OnHomeQuickPicksSizeChanged(object sender, SizeChangedEventArgs e) => UpdateQuickPicksLayout();
+    private void OnRightNpCoverBorderSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.NewSize.Width > 0 && Math.Abs(RightNpCoverBorder.Height - e.NewSize.Width) > 0.5)
+        {
+            RightNpCoverBorder.Height = Math.Max(120, e.NewSize.Width);
+        }
+    }
+
+    private void RegisterPropCallback(DependencyObject obj, DependencyProperty prop, Action callback)
+    {
+        var token = obj.RegisterPropertyChangedCallback(prop, (_, _) => callback());
+        _propCallbacks.Add((obj, prop, token));
+    }
+
+    private void ApplyBackdropPreference()
+    {
+        var pref = (_settings.Data.Backdrop ?? "mica_alt").Trim().ToLowerInvariant();
+        try
+        {
+            SystemBackdrop = pref switch
+            {
+                "acrylic" when DesktopAcrylicController.IsSupported() => new DesktopAcrylicBackdrop(),
+                "mica" when MicaController.IsSupported() => new MicaBackdrop { Kind = MicaKind.Base },
+                _ when MicaController.IsSupported() => new MicaBackdrop { Kind = MicaKind.BaseAlt },
+                _ when DesktopAcrylicController.IsSupported() => new DesktopAcrylicBackdrop(),
+                _ => SystemBackdrop,
+            };
+        }
+        catch
+        {
+            // Keep existing backdrop if host OS rejects the transition.
+        }
+    }
+
+    private void ApplyDisplayPreferences()
+    {
+        // Library compact mode
+        var compactRow = _settings.Data.LibraryCompactMode;
+        foreach (var item in _libraryItems)
+        {
+            item.IsCompactRow = compactRow;
+        }
+        ApplyLibraryLayout();
+
+        // Audio quality badges
+        TrackRowViewModel.GlobalShowQualityBadges = _settings.Data.ShowAudioQualityBadges;
+        foreach (var col in AllTrackCollections())
+        {
+            foreach (var row in col) row.RefreshQualityVisibility();
+        }
+        RefreshCurrentQualityBadges();
+        UpdateRightNpBadgeVisibility();
+
+        // Fullscreen lyrics font scale (default 30px / 38 line height)
+        var (fsSize, fsLineHeight) = (_settings.Data.LyricsFontScale ?? "normal").Trim().ToLowerInvariant() switch
+        {
+            "compact" => (24.0, 32.0),
+            "large" => (36.0, 46.0),
+            _ => (30.0, 38.0),
+        };
+        LyricLineViewModel.GlobalFullscreenFontSize = fsSize;
+        LyricLineViewModel.GlobalFullscreenLineHeight = fsLineHeight;
+        foreach (var line in _lyricLines) line.RefreshFontScale();
+
+        // Online discovery visibility
+        var onlineOn = _settings.Data.EnableOnlineDiscovery;
+        var discVis = onlineOn ? Visibility.Visible : Visibility.Collapsed;
+        TopDiscoverBtn.Visibility = discVis;
+        SearchDiscoverDivider.Visibility = discVis;
+        HomeFilterDiscoverBtn.Visibility = discVis;
+        SearchChipOnline.Visibility = discVis;
+        if (!onlineOn)
+        {
+            if (_settings.Data.HomeFilter == "discover")
+            {
+                _settings.Data.HomeFilter = "all";
+                ApplyHomeFilterPills();
+            }
+            if (_searchActiveChip == "online")
+            {
+                _searchActiveChip = "all";
+                ApplySearchChipVisibility();
+            }
+            if (_activeNav == "discover")
+            {
+                _ = NavigateAsync(new NavRoute("home"));
+            }
+        }
+        ApplyHomeSectionVisibility();
+        ApplySearchChipVisibility();
+        UpdateTitleBarMetrics();
+    }
+
+    private void SetForceOfflineMode(bool offline)
+    {
+        _settings.Data.ForceOfflineMode = offline;
+        if (offline)
+        {
+            SetOfflineState(true);
+        }
+        else
+        {
+            _isOffline = false;
+            OfflinePill.Visibility = Visibility.Collapsed;
+            StatusBanner.IsOpen = false;
+        }
+        UpdateTitleBarMetrics();
+    }
+
+    private void UpdateTitleBarDragRegion()
+    {
+        try
+        {
+            if (AuthOverlay.Visibility == Visibility.Visible)
+            {
+                SetTitleBar(AuthTitleBarDragArea);
+            }
+            else if (_isMiniPlayer || MiniPlayerOverlay.Visibility == Visibility.Visible)
+            {
+                SetTitleBar(MiniDragArea);
+            }
+            else if (FullscreenOverlay.Visibility == Visibility.Visible)
+            {
+                SetTitleBar(FsTitleBarDragArea);
+            }
+            else
+            {
+                SetTitleBar(TitleBarDragArea);
+            }
+            DispatcherQueue.TryEnqueue(UpdateTitleBarMetrics);
+        }
+        catch
+        {
+            // Ignore during window teardown.
+        }
+    }
+
+    private void UpdateFullscreenResponsiveMargins()
+    {
+        var w = FullscreenOverlay.ActualWidth;
+        if (w <= 0) return;
+        if (w < 1120)
+        {
+            FsMainGrid.Margin = new Thickness(28, 36, 28, 28);
+            FsMainGrid.ColumnSpacing = 28;
+            FsLyricsColumnGrid.Margin = new Thickness(0, 52, 0, 0);
+        }
+        else
+        {
+            FsMainGrid.Margin = new Thickness(56, 44, 56, 44);
+            FsMainGrid.ColumnSpacing = 48;
+            FsLyricsColumnGrid.Margin = new Thickness(0, 32, 0, 0);
+        }
+    }
+
+    private void SyncFsFadeMask()
+    {
+        var top = FsBgStopTop.Color;
+        var bottom = FsBgStopBottom.Color;
+        FsFadeTopStop0.Color = global::Windows.UI.Color.FromArgb(255, top.R, top.G, top.B);
+        FsFadeTopStop1.Color = global::Windows.UI.Color.FromArgb(0, top.R, top.G, top.B);
+        FsFadeBottomStop0.Color = global::Windows.UI.Color.FromArgb(0, bottom.R, bottom.G, bottom.B);
+        FsFadeBottomStop1.Color = global::Windows.UI.Color.FromArgb(255, bottom.R, bottom.G, bottom.B);
+    }
+
+    private void UpdateQuickPicksLayout()
+    {
+        if (HomeQuickPicksGrid.ItemsPanelRoot is not ItemsWrapGrid wrap) return;
+        var w = HomeQuickPicksGrid.ActualWidth;
+        if (w <= 0) return;
+        var logicalCw = Math.Max(0, w - 8);
+        // Require >= 840px so 960×600 (~772px center) renders crisp 2x4 tiles without mid-word wrapping.
+        var cols = logicalCw >= 840 ? 4 : logicalCw >= 360 ? 2 : 1;
+        wrap.MaximumRowsOrColumns = cols;
+        wrap.ItemHeight = 72; // 64px tile + 8px bottom margin (zero artwork crop).
+        wrap.ItemWidth = Math.Max(140, Math.Floor((w - 1) / cols));
     }
 
     private void UpdateTitleBarMetrics()
     {
-        var scale = Content.XamlRoot?.RasterizationScale ?? 1.0;
-        if (scale <= 0) scale = 1.0;
-        var titleBar = _interop.AppWindow.TitleBar;
-        var left = Math.Max(16, titleBar.LeftInset / scale + 12);
-        var right = Math.Max(16, titleBar.RightInset / scale + 12);
-        AppTitleBar.Padding = new Thickness(left, 0, right, 0);
-    }
-
-    private void UpdateFsCoverSize()
-    {
-        var h = FullscreenOverlay.ActualHeight;
-        if (h <= 0) return;
-        // Reserve room for vertical margins, title/artist, and controls so bottom buttons stay visible at 600 DIPs height.
-        var availableForCover = h - 410;
-        var size = Math.Clamp(availableForCover, 136, 336);
-        FsCoverBorder.Width = size;
-        FsCoverBorder.Height = size;
-        if (FsControlsArea.Opacity > 0)
+        if (_isUpdatingTitleBarMetrics) return;
+        _isUpdatingTitleBarMetrics = true;
+        try
         {
-            SetFsControlsVisible(true);
+            var scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+            if (scale <= 0) scale = 1.0;
+            var titleBar = _interop.AppWindow.TitleBar;
+            var leftInsetDip = titleBar.LeftInset > 0 ? titleBar.LeftInset / scale : 0.0;
+            // WinUI 3 may report RightInset == 0 right after SetTitleBar/unmaximize/resize; keep >=144 DIPs when windowed.
+            var rightInsetDip = _interop.IsFullScreen
+                ? 0.0
+                : (titleBar.RightInset > 0 ? Math.Max(144.0, titleBar.RightInset / scale) : 144.0);
+            var leftPad = Math.Max(12.0, leftInsetDip + 8.0);
+            var rightPad = _interop.IsFullScreen ? 12.0 : Math.Max(154.0, rightInsetDip + 10.0);
+
+            AppTitleBar.Padding = new Thickness(leftPad, 0, rightPad, 0);
+            AuthTitleBarDragArea.Margin = new Thickness(0, 0, rightPad + 8, 0);
+            if (_interop.IsFullScreen)
+            {
+                FsTopRightControls.Margin = new Thickness(0, 16, 20, 0);
+                FsTitleBarDragArea.Margin = new Thickness(0, 0, 128, 0);
+            }
+            else
+            {
+                FsTopRightControls.Margin = new Thickness(0, 8, rightPad + 4, 0);
+                FsTitleBarDragArea.Margin = new Thickness(0, 0, rightPad + 104, 0);
+            }
+
+            // Always measure against RootGrid so a stale pixel spacer can never pin AppTitleBar wider than the window.
+            var totalW = RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : AppTitleBar.ActualWidth;
+            if (totalW <= 0) return;
+
+            var homeSize = totalW < 1060 ? 40.0 : 44.0;
+            if (Math.Abs(TopHomeBtn.Width - homeSize) > 0.5)
+            {
+                TopHomeBtn.Width = homeSize;
+                TopHomeBtn.Height = homeSize;
+                TopHomeBtn.CornerRadius = new CornerRadius(homeSize / 2.0);
+            }
+
+            var leftUsed = TopLeftNavGroup.ActualWidth > 0 ? TopLeftNavGroup.ActualWidth : 106.0;
+            var rightUsed = TopRightActionsGroup.ActualWidth > 0
+                ? TopRightActionsGroup.ActualWidth
+                : (OfflinePill.Visibility == Visibility.Visible ? 220.0 : 156.0);
+
+            const double colSpacing = 8.0;
+            const double minDrag = 64.0;
+            const double homeGap = 8.0;
+            var homeUsed = homeSize + homeGap;
+            // 5 columns => 4 inter-column gaps of 8px each.
+            var availForCenter = totalW - leftPad - rightPad - leftUsed - rightUsed - (4 * colSpacing);
+            var targetPillW = Math.Clamp(availForCenter - homeUsed - minDrag, 140, 474);
+            if (Math.Abs(SearchPillBorder.Width - targetPillW) > 0.5)
+            {
+                SearchPillBorder.Width = targetPillW;
+            }
+
+            var centerW = homeUsed + targetPillW;
+            var desiredLeftX = (totalW - centerW) / 2.0;
+            var minLeftX = leftPad + leftUsed + (2 * colSpacing);
+            var maxLeftX = totalW - rightPad - rightUsed - (2 * colSpacing) - minDrag - centerW;
+            var freeSlack = Math.Max(0.0, maxLeftX - minLeftX);
+            double spacerPx;
+            if (desiredLeftX >= minLeftX && desiredLeftX <= maxLeftX)
+            {
+                spacerPx = Math.Round(desiredLeftX - minLeftX);
+            }
+            else
+            {
+                spacerPx = Math.Round(Math.Clamp(desiredLeftX - minLeftX, 0.0, freeSlack));
+            }
+            if (!TopBarLeftSpacer.Width.IsAbsolute || Math.Abs(TopBarLeftSpacer.Width.Value - spacerPx) > 0.5)
+            {
+                TopBarLeftSpacer.Width = new GridLength(spacerPx, GridUnitType.Pixel);
+            }
+        }
+        finally
+        {
+            _isUpdatingTitleBarMetrics = false;
         }
     }
+
+    private void UpdatePlayerBarLayout()
+    {
+        var w = PlayerBar.ActualWidth;
+        if (w <= 0) return;
+
+        var fold = w < 1160;
+        var secondaryVis = fold ? Visibility.Collapsed : Visibility.Visible;
+        AutoplayToggleSlot.Visibility = secondaryVis;
+        SleepTimerBtn.Visibility = secondaryVis;
+        DevicePickerBtn.Visibility = secondaryVis;
+        BarMoreControlsBtn.Visibility = fold ? Visibility.Visible : Visibility.Collapsed;
+
+        var volW = w < 1020 ? 60.0 : w < 1160 ? 64.0 : w < 1280 ? 72.0 : 88.0;
+        if (Math.Abs(VolumeSlider.Width - volW) > 0.5)
+        {
+            VolumeSlider.Width = volW;
+        }
+    }
+
+    private async void OnBarMoreControlsClick(object sender, RoutedEventArgs e)
+    {
+        BarMoreControlsFlyout.Items.Clear();
+        var autoplayItem = new ToggleMenuFlyoutItem
+        {
+            Text = Loc.Get("AutoplayTooltip"),
+            IsChecked = _settings.Data.AutoplayEnabled,
+        };
+        autoplayItem.Click += (_, _) => OnToggleAutoplayClick(this, new RoutedEventArgs());
+        BarMoreControlsFlyout.Items.Add(autoplayItem);
+
+        var sleepSub = new MenuFlyoutSubItem { Text = Loc.Get("SleepTimer"), Icon = new FontIcon { Glyph = "\uEC92" } };
+        PopulateSleepTimerItems(sleepSub.Items);
+        BarMoreControlsFlyout.Items.Add(sleepSub);
+
+        var devicesSub = new MenuFlyoutSubItem { Text = Loc.Get("ConnectDevice"), Icon = new FontIcon { Glyph = "\uE958" } };
+        BarMoreControlsFlyout.Items.Add(devicesSub);
+        try
+        {
+            var devices = await _player.GetAudioOutputDevicesAsync();
+            var selected = _settings.Data.AudioDeviceId ?? string.Empty;
+            foreach (var d in devices)
+            {
+                var item = new RadioMenuFlyoutItem
+                {
+                    Text = d.Name,
+                    IsChecked = (d.Id ?? string.Empty) == selected,
+                    GroupName = "BarMoreAudioDevices",
+                };
+                var captured = d.Id;
+                item.Click += async (_, _) =>
+                {
+                    _settings.Data.AudioDeviceId = captured;
+                    _settings.Save();
+                    await _player.SetAudioDeviceAsync(captured);
+                };
+                devicesSub.Items.Add(item);
+            }
+        }
+        catch { }
+    }
+
+    // ==================== TRACK TABLE SYNC ====================
+
+    private void RegisterTrackTables()
+    {
+        AddTrackTable(TracksTableHeader, TracksListView, hideAlbum: false, hideCover: false);
+        AddTrackTable(HomeTracksTableHeader, HomeTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(null, HomeBecauseTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(null, HomeDiscoverTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(DiscoverTracksTableHeader, DiscoverTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(SearchTracksTableHeader, SearchTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(SearchOnlineTableHeader, SearchOnlineTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(AlbumDetailTableHeader, AlbumDetailTracksList, hideAlbum: true, hideCover: true);
+        AddTrackTable(ArtistTracksTableHeader, ArtistDetailTracksList, hideAlbum: false, hideCover: false);
+        AddTrackTable(PlaylistTableHeader, PlaylistDetailTracksList, hideAlbum: false, hideCover: false);
+    }
+
+    private void AddTrackTable(Grid? header, ListView list, bool hideAlbum, bool hideCover)
+    {
+        var binding = new TrackTableBinding(header, list, hideAlbum, hideCover);
+        _trackTables.Add(binding);
+        _trackTableByList[list] = binding;
+        list.SizeChanged += (_, _) => ApplyTrackTableLayout(binding);
+        list.Loaded += (_, _) => ApplyTrackTableLayout(binding);
+        if (header is not null) header.SizeChanged += (_, _) => ApplyTrackTableLayout(binding);
+    }
+
+    private void RefreshAllTrackTables()
+    {
+        foreach (var table in _trackTables) ApplyTrackTableLayout(table);
+    }
+
+    private void ApplyTrackTableLayout(TrackTableBinding table)
+    {
+        var tw = table.List.ActualWidth > 0 ? table.List.ActualWidth : (table.Header?.ActualWidth ?? 0);
+        if (tw <= 0) tw = MainShellGrid.ActualWidth > 0 ? Math.Max(400, MainShellGrid.ActualWidth - 400) : 900;
+
+        var showCover = !table.HideCover;
+        var showAlbum = !table.HideAlbum && tw >= 600;
+        var showPlays = tw >= 760;
+
+        if (table.Header is { ColumnDefinitions.Count: >= 9 } hdr)
+        {
+            ApplyGridColumns(hdr, showCover, showAlbum, showPlays);
+        }
+
+        for (var i = 0; i < table.List.Items.Count; i++)
+        {
+            if (table.List.ContainerFromIndex(i) is ListViewItem lvi && lvi.ContentTemplateRoot is Grid row)
+            {
+                ApplyGridColumns(row, showCover, showAlbum, showPlays);
+            }
+        }
+    }
+
+    private void ApplyTrackRowLayoutForContainer(ListViewBase sender, DependencyObject container)
+    {
+        if (!_trackTableByList.TryGetValue(sender, out var table)) return;
+        if (container is not ListViewItem lvi || lvi.ContentTemplateRoot is not Grid row) return;
+        var tw = table.List.ActualWidth > 0 ? table.List.ActualWidth : (table.Header?.ActualWidth ?? 0);
+        if (tw <= 0) tw = MainShellGrid.ActualWidth > 0 ? Math.Max(400, MainShellGrid.ActualWidth - 400) : 900;
+        ApplyGridColumns(row, !table.HideCover, !table.HideAlbum && tw >= 600, tw >= 760);
+    }
+
+    private static void ApplyGridColumns(Grid grid, bool showCover, bool showAlbum, bool showPlays)
+    {
+        if (grid.ColumnDefinitions.Count < 9) return;
+        grid.ColumnDefinitions[1].Width = showCover ? new GridLength(50) : new GridLength(0);
+        grid.ColumnDefinitions[3].Width = showAlbum ? new GridLength(1.2, GridUnitType.Star) : new GridLength(0);
+        grid.ColumnDefinitions[4].Width = showPlays ? new GridLength(108) : new GridLength(0);
+
+        foreach (var child in grid.Children)
+        {
+            if (child is not FrameworkElement fe) continue;
+            var col = Grid.GetColumn(fe);
+            if (col == 1) fe.Visibility = showCover ? Visibility.Visible : Visibility.Collapsed;
+            else if (col == 3) fe.Visibility = showAlbum ? Visibility.Visible : Visibility.Collapsed;
+            else if (col == 4) fe.Visibility = showPlays ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    // ==================== CAROUSEL CHEVRONS + SHIFT+WHEEL ====================
+
+    private void AttachCarouselNavigation()
+    {
+        HookScrollViewerChevrons(LibraryFilterRow, LibFilterLeftBtn, LibFilterRightBtn);
+        HookGridViewCarousel(HomeMadeForYouGrid, HomeMixesLeftBtn, HomeMixesRightBtn);
+        HookGridViewCarousel(HomeAlbumsGrid, HomeAlbumsLeftBtn, HomeAlbumsRightBtn);
+        HookGridViewCarousel(HomeTopArtistsGrid, HomeArtistsLeftBtn, HomeArtistsRightBtn);
+        HookGridViewCarousel(SearchArtistsGrid, SearchArtistsLeftBtn, SearchArtistsRightBtn);
+        HookGridViewCarousel(SearchAlbumsGrid, SearchAlbumsLeftBtn, SearchAlbumsRightBtn);
+        HookGridViewCarousel(ArtistDetailAlbumsGrid, ArtistAlbumsLeftBtn, ArtistAlbumsRightBtn);
+        HookGridViewCarousel(ArtistSimilarGrid, ArtistSimilarLeftBtn, ArtistSimilarRightBtn);
+    }
+
+    private void HookGridViewCarousel(GridView gv, Button leftBtn, Button rightBtn)
+    {
+        void TryHook()
+        {
+            var sv = FindDescendant<ScrollViewer>(gv);
+            if (sv is not null) HookScrollViewerChevrons(sv, leftBtn, rightBtn);
+        }
+        gv.Loaded += (_, _) => TryHook();
+        gv.SizeChanged += (_, _) =>
+        {
+            var sv = FindDescendant<ScrollViewer>(gv);
+            if (sv is not null) UpdateChevronVisibility(sv, leftBtn, rightBtn);
+        };
+        if (gv.ItemsSource is System.Collections.Specialized.INotifyCollectionChanged ncc)
+        {
+            ncc.CollectionChanged += (_, _) => DispatcherQueue.TryEnqueue(() =>
+            {
+                var sv = FindDescendant<ScrollViewer>(gv);
+                if (sv is not null)
+                {
+                    HookScrollViewerChevrons(sv, leftBtn, rightBtn);
+                    UpdateChevronVisibility(sv, leftBtn, rightBtn);
+                }
+            });
+        }
+    }
+
+    private void HookScrollViewerChevrons(ScrollViewer sv, Button leftBtn, Button rightBtn)
+    {
+        if (_attachedScrollControls.Contains(sv))
+        {
+            UpdateChevronVisibility(sv, leftBtn, rightBtn);
+            return;
+        }
+        _attachedScrollControls.Add(sv);
+
+        void Update() => UpdateChevronVisibility(sv, leftBtn, rightBtn);
+        leftBtn.Click += (_, _) =>
+        {
+            var step = Math.Max(140, sv.ViewportWidth * 0.72);
+            sv.ChangeView(Math.Max(0, sv.HorizontalOffset - step), null, null, disableAnimation: !_settings.Data.EnableAnimations);
+        };
+        rightBtn.Click += (_, _) =>
+        {
+            var step = Math.Max(140, sv.ViewportWidth * 0.72);
+            sv.ChangeView(Math.Min(sv.ScrollableWidth, sv.HorizontalOffset + step), null, null, disableAnimation: !_settings.Data.EnableAnimations);
+        };
+
+        PointerEventHandler wheel = (_, e) =>
+        {
+            var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+            if (!shift || sv.ScrollableWidth <= 0) return;
+            var delta = e.GetCurrentPoint(sv).Properties.MouseWheelDelta;
+            if (delta == 0) return;
+            var next = Math.Clamp(sv.HorizontalOffset - delta, 0, sv.ScrollableWidth);
+            sv.ChangeView(next, null, null, disableAnimation: true);
+            e.Handled = true;
+        };
+        EventHandler<ScrollViewerViewChangedEventArgs> viewHandler = (_, _) => Update();
+        SizeChangedEventHandler sizeHandler = (_, _) => Update();
+
+        sv.AddHandler(UIElement.PointerWheelChangedEvent, wheel, handledEventsToo: true);
+        sv.ViewChanged += viewHandler;
+        sv.SizeChanged += sizeHandler;
+        _carouselHooks.Add((sv, wheel, viewHandler, sizeHandler));
+        Update();
+    }
+
+    private static void UpdateChevronVisibility(ScrollViewer sv, Button leftBtn, Button rightBtn)
+    {
+        leftBtn.Visibility = sv.HorizontalOffset > 2 ? Visibility.Visible : Visibility.Collapsed;
+        rightBtn.Visibility = sv.ScrollableWidth > 2 && sv.HorizontalOffset < sv.ScrollableWidth - 2 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args) => CleanupResources();
 
     private void CleanupResources()
     {
+        if (_cleanedUp) return;
+        _cleanedUp = true;
+
         _progressTimer.Stop();
+        _progressTimer.Tick -= OnProgressTick;
         _searchDebounceTimer.Stop();
+        _searchDebounceTimer.Tick -= OnSearchDebounceTick;
         _playlistReorderTimer.Stop();
-        if (!string.IsNullOrEmpty(_pendingReorderPlaylistId))
-        {
-            _ = PersistPlaylistOrderAsync();
-        }
+        _playlistReorderTimer.Tick -= OnPlaylistReorderTick;
         _fsIdleTimer.Stop();
+        _fsIdleTimer.Tick -= OnFsIdleTick;
+        _volumeSaveTimer.Stop();
+        _volumeSaveTimer.Tick -= OnVolumeSaveTick;
+        _sleepTimer.Stop();
+        _sleepTimer.Tick -= OnSleepTimerTick;
+        _importPollTimer.Stop();
+        _importPollTimer.Tick -= OnImportPollTick;
         _scanPollTimer?.Stop();
-        var oldPinCts = _pinBatchCts;
-        _pinBatchCts = null;
-        oldPinCts?.Cancel();
-        _lyricsCts?.Cancel();
-        _lyricsCts?.Dispose();
-        _artistCts?.Cancel();
-        _artistCts?.Dispose();
-        _searchCts?.Cancel();
-        _searchCts?.Dispose();
+
+        CancelAndDispose(ref _pinBatchCts);
+        CancelAndDispose(ref _lyricsCts);
+        CancelAndDispose(ref _artistCts);
+        CancelAndDispose(ref _searchCts);
+        CancelAndDispose(ref _coverLoadCts);
 
         if (_trackChangedHandler is not null) _player.TrackChanged -= _trackChangedHandler;
         if (_isPlayingChangedHandler is not null) _player.IsPlayingChanged -= _isPlayingChangedHandler;
         if (_queueChangedHandler is not null) _player.QueueChanged -= _queueChangedHandler;
         if (_playbackErrorHandler is not null) _player.PlaybackError -= _playbackErrorHandler;
+        if (_autoplayNeededHandler is not null) _player.AutoplayNeeded -= _autoplayNeededHandler;
+        if (_sleepEndOfTrackHandler is not null) _player.SleepEndOfTrackTriggered -= _sleepEndOfTrackHandler;
         if (_sessionExpiredHandler is not null) _tokens.SessionExpired -= _sessionExpiredHandler;
+        if (_syncOpDroppedHandler is not null) _sync.OperationDropped -= _syncOpDroppedHandler;
+
+        if (_seekPressedHandler is not null) SeekSlider.RemoveHandler(UIElement.PointerPressedEvent, _seekPressedHandler);
+        if (_seekReleasedHandler is not null) SeekSlider.RemoveHandler(UIElement.PointerReleasedEvent, _seekReleasedHandler);
+        if (_seekCanceledHandler is not null) SeekSlider.RemoveHandler(UIElement.PointerCanceledEvent, _seekCanceledHandler);
+        SeekSlider.ValueChanged -= OnSeekSliderValueChanged;
+
+        if (_fsSeekPressedHandler is not null) FsSeekSlider.RemoveHandler(UIElement.PointerPressedEvent, _fsSeekPressedHandler);
+        if (_fsSeekReleasedHandler is not null) FsSeekSlider.RemoveHandler(UIElement.PointerReleasedEvent, _fsSeekReleasedHandler);
+        if (_fsSeekCanceledHandler is not null) FsSeekSlider.RemoveHandler(UIElement.PointerCanceledEvent, _fsSeekCanceledHandler);
+        FsSeekSlider.ValueChanged -= OnFsSeekSliderValueChanged;
+
+        if (_lyricsWheelHandler is not null) FsLyricsListView.RemoveHandler(UIElement.PointerWheelChangedEvent, _lyricsWheelHandler);
+        if (_barVolumeWheelHandler is not null) BarVolumePanel.RemoveHandler(UIElement.PointerWheelChangedEvent, _barVolumeWheelHandler);
+        if (_fsVolumeWheelHandler is not null) FsVolumePanel.RemoveHandler(UIElement.PointerWheelChangedEvent, _fsVolumeWheelHandler);
+        VolumeSlider.ValueChanged -= OnVolumeChanged;
+        FsVolumeSlider.ValueChanged -= OnVolumeChanged;
+
+        foreach (var (sv, h) in _scrollViewHandlers)
+        {
+            sv.ViewChanged -= h;
+        }
+        _scrollViewHandlers.Clear();
+
+        TracksListView.Loaded -= OnTracksListViewLoaded;
+        AlbumsGridView.Loaded -= OnAlbumsGridViewLoaded;
+        ArtistsGridView.Loaded -= OnArtistsGridViewLoaded;
 
         if (_trackedXamlRoot is not null)
         {
             _trackedXamlRoot.Changed -= OnXamlRootChanged;
             _trackedXamlRoot = null;
         }
-        if (_rootGrid is not null)
+
+        foreach (var (sv, wheel, vh, sh) in _carouselHooks)
         {
-            _rootGrid.Loaded -= OnRootLoaded;
-            _rootGrid.ActualThemeChanged -= OnRootThemeChanged;
+            sv.RemoveHandler(UIElement.PointerWheelChangedEvent, wheel);
+            sv.ViewChanged -= vh;
+            sv.SizeChanged -= sh;
         }
+        _carouselHooks.Clear();
+
+        foreach (var (obj, prop, token) in _propCallbacks)
+        {
+            try { obj.UnregisterPropertyChangedCallback(prop, token); } catch { }
+        }
+        _propCallbacks.Clear();
+
+        RootGrid.SizeChanged -= OnRootGridSizeChanged;
+        AppTitleBar.SizeChanged -= OnAppTitleBarSizeChanged;
+        TopLeftNavGroup.SizeChanged -= OnAppTitleBarSizeChanged;
+        TopRightActionsGroup.SizeChanged -= OnAppTitleBarSizeChanged;
+        PlayerBar.SizeChanged -= OnPlayerBarSizeChanged;
+        FullscreenOverlay.SizeChanged -= OnFullscreenOverlaySizeChanged;
+        MainShellGrid.SizeChanged -= OnMainShellSizeChanged;
+        HomeQuickPicksGrid.SizeChanged -= OnHomeQuickPicksSizeChanged;
+        HomeQuickPicksGrid.Loaded -= OnHomeQuickPicksLoaded;
+        RightNpCoverBorder.SizeChanged -= OnRightNpCoverBorderSizeChanged;
+        GlobalSearchBox.GotFocus -= OnSearchBoxGotFocus;
+        GlobalSearchBox.LostFocus -= OnSearchBoxLostFocus;
+        RootGrid.Loaded -= OnRootLoaded;
+        RootGrid.ActualThemeChanged -= OnRootActualThemeChanged;
+        RootGrid.PreviewKeyDown -= OnRootPreviewKeyDown;
 
         _playlistDetailTracks.CollectionChanged -= OnPlaylistDetailTracksChanged;
         _queueItems.CollectionChanged -= OnQueueItemsCollectionChanged;
-        Content.PreviewKeyDown -= OnRootPreviewKeyDown;
         _interop.AppWindow.Closing -= OnAppWindowClosing;
+        Closed -= OnWindowClosed;
+
+        if (_trayOpenHandler is not null) _tray.OpenRequested -= _trayOpenHandler;
+        if (_trayPlayPauseHandler is not null) _tray.PlayPauseRequested -= _trayPlayPauseHandler;
+        if (_trayNextHandler is not null) _tray.NextRequested -= _trayNextHandler;
+        if (_trayPrevHandler is not null) _tray.PreviousRequested -= _trayPrevHandler;
+        if (_trayExitHandler is not null) _tray.ExitRequested -= _trayExitHandler;
+
+        _artistInfoFetchLimiter.Dispose();
+        _coverBatchLimiter.Dispose();
         _tray.Dispose();
         _interop.Dispose();
+    }
+
+    private static void CancelAndDispose(ref CancellationTokenSource? slot)
+    {
+        var old = Interlocked.Exchange(ref slot, null);
+        if (old is null) return;
+        try { old.Cancel(); } catch { }
+        try { old.Dispose(); } catch { }
+    }
+
+    private static CancellationTokenSource ReplaceCts(ref CancellationTokenSource? slot)
+    {
+        var next = new CancellationTokenSource();
+        var old = Interlocked.Exchange(ref slot, next);
+        if (old is not null)
+        {
+            try { old.Cancel(); } catch { }
+            // Defer dispose slightly or cancel safely; active async tasks catch OperationCanceledException.
+            try { old.Dispose(); } catch { }
+        }
+        return next;
     }
 
     private async Task StartupSyncAndLoadAsync()
     {
         var syncTask = _sync.SyncNowAsync(includeCatalog: true);
-        await NavigateAsync("home");
+        _ = LoadLibrarySidebarAsync();
+        await NavigateAsync(new NavRoute("home"));
         var res = await syncTask;
         if (_tokens.CurrentSession is null) return;
         SetOfflineState(res.IsOffline);
-        if (!res.IsOffline && res.Succeeded && _activeNav == "home")
+        if (!res.IsOffline && res.Succeeded)
         {
-            await LoadHomeAsync();
+            _ = LoadLibrarySidebarAsync();
+            if (_activeNav == "home") await LoadHomeAsync();
         }
     }
 
     private void SetOfflineState(bool offline)
     {
+        if (_settings.Data.ForceOfflineMode && !offline) return;
         _isOffline = offline;
         OfflinePill.Visibility = offline ? Visibility.Visible : Visibility.Collapsed;
-        if (offline)
-        {
-            ShowStatus(Loc.Get("OfflineBanner"), InfoBarSeverity.Warning);
-        }
+        if (offline) ShowStatus(Loc.Get("OfflineBanner"), InfoBarSeverity.Warning);
+        UpdateTitleBarMetrics();
     }
 
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
         var ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(CoreVirtualKeyStates.Down);
-        var focused = FocusManager.GetFocusedElement(Content.XamlRoot);
+        var alt = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(CoreVirtualKeyStates.Down);
+        var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(CoreVirtualKeyStates.Down);
+        var focused = FocusManager.GetFocusedElement(RootGrid.XamlRoot);
         var inTextInput = focused is TextBox or Microsoft.UI.Xaml.Controls.PasswordBox or RichEditBox or AutoSuggestBox or ComboBox;
 
         if (e.Key == VirtualKey.Escape)
@@ -711,10 +1593,20 @@ public sealed partial class MainWindow : Window
                 FullscreenOverlay.Visibility = Visibility.Collapsed;
                 e.Handled = true;
             }
-            else if (QueueDrawer.Visibility == Visibility.Visible)
+            else if (_isMiniPlayer)
             {
-                QueueDrawer.Visibility = Visibility.Collapsed;
-                UpdateQueueToggleHighlight();
+                SetMiniPlayerMode(false);
+                e.Handled = true;
+            }
+            else if (_rightPanelDrawerOpen)
+            {
+                _rightPanelDrawerOpen = false;
+                ApplyRightPanelLayout();
+                e.Handled = true;
+            }
+            else if (_settings.Data.RightPanelMode != "none")
+            {
+                SetRightPanelMode("none");
                 e.Handled = true;
             }
             return;
@@ -722,34 +1614,61 @@ public sealed partial class MainWindow : Window
 
         if (e.Key == VirtualKey.F11)
         {
-            SetWindowFullScreen(!_interop.IsFullScreen);
-            if (FullscreenOverlay.Visibility == Visibility.Visible)
+            if (shift)
             {
-                DispatcherQueue.TryEnqueue(() => ScrollToActiveLyric(force: true));
+                SetWindowFullScreen(!_interop.IsFullScreen);
+            }
+            else if (_tokens.CurrentSession is not null && _player.CurrentTrack is not null)
+            {
+                ToggleFullscreenLyricsOverlay();
             }
             e.Handled = true;
             return;
         }
 
-        if (ctrl && e.Key == VirtualKey.F && _tokens.CurrentSession is not null)
+        if (_tokens.CurrentSession is null) return;
+
+        if (ctrl && e.Key is VirtualKey.K or VirtualKey.F)
         {
             GlobalSearchBox.Focus(FocusState.Keyboard);
+            GlobalSearchBox.SelectAll();
+            e.Handled = true;
+            return;
+        }
+
+        if (alt && e.Key == VirtualKey.Left)
+        {
+            NavigateHistoryBack();
+            e.Handled = true;
+            return;
+        }
+
+        if (alt && e.Key == VirtualKey.Right)
+        {
+            NavigateHistoryForward();
             e.Handled = true;
             return;
         }
 
         if (inTextInput) return;
 
-        if (ctrl && e.Key == VirtualKey.Right && _tokens.CurrentSession is not null)
+        if (ctrl && e.Key == VirtualKey.Right) { _ = _player.NextAsync(); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.Left) { _ = _player.PreviousAsync(); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.Up) { AdjustVolumeBy(5); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.Down) { AdjustVolumeBy(-5); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.L) { OnToggleCurrentLikeClick(this, new RoutedEventArgs()); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.S) { OnToggleShuffleClick(this, new RoutedEventArgs()); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.R) { OnCycleRepeatClick(this, new RoutedEventArgs()); e.Handled = true; return; }
+
+        if (e.Key == VirtualKey.Right && _player.CurrentTrack is not null)
         {
-            _ = _player.NextAsync();
+            _player.Seek(_player.Position + TimeSpan.FromSeconds(5));
             e.Handled = true;
             return;
         }
-
-        if (ctrl && e.Key == VirtualKey.Left && _tokens.CurrentSession is not null)
+        if (e.Key == VirtualKey.Left && _player.CurrentTrack is not null)
         {
-            _ = _player.PreviousAsync();
+            _player.Seek(TimeSpan.FromSeconds(Math.Max(0, _player.Position.TotalSeconds - 5)));
             e.Handled = true;
             return;
         }
@@ -758,29 +1677,47 @@ public sealed partial class MainWindow : Window
             or Microsoft.UI.Xaml.Controls.Primitives.SelectorItem
             or Slider
             or ToggleSwitch;
-        if (e.Key == VirtualKey.Space && _tokens.CurrentSession is not null && !inInteractiveControl)
+        if (e.Key == VirtualKey.Space && !inInteractiveControl)
         {
             _player.TogglePlayPause();
             e.Handled = true;
         }
-        else if (e.Key == VirtualKey.M && _tokens.CurrentSession is not null)
+        else if (e.Key == VirtualKey.M)
         {
             OnToggleMuteClick(this, new RoutedEventArgs());
             e.Handled = true;
         }
     }
 
+    private void AdjustVolumeBy(double deltaPct)
+    {
+        VolumeSlider.Value = Math.Clamp(VolumeSlider.Value + deltaPct, 0.0, 100.0);
+        ScheduleVolumeSave();
+    }
+
     private void HandleSessionExpired()
     {
-        // Stop playback before clearing mirror so final play flush cannot leak into the next session.
-        _player.StopAndClear();
+        SignOutAndClearAll();
+    }
+
+    private void SignOutAndClearAll()
+    {
+        _player.StopAndClear(suppressFlush: true);
         _cache.ClearMirror();
+        try { _cache.ClearCoverCache(); } catch { }
+        try { _cache.EvictAutoCache(0); } catch { }
+        try
+        {
+            foreach (var id in _cache.GetPinnedTrackIds()) _cache.RemoveTrack(id);
+        }
+        catch { }
         ShowAuthView();
     }
 
     private void ShowAuthView()
     {
         Interlocked.Increment(ref _homeVersion);
+        Interlocked.Increment(ref _discoverVersion);
         Interlocked.Increment(ref _tracksVersion);
         Interlocked.Increment(ref _albumsVersion);
         Interlocked.Increment(ref _artistsVersion);
@@ -796,24 +1733,19 @@ public sealed partial class MainWindow : Window
         _searchDebounceTimer.Stop();
         _playlistReorderTimer.Stop();
         _fsIdleTimer.Stop();
+        _volumeSaveTimer.Stop();
+        _sleepTimer.Stop();
+        _importPollTimer.Stop();
         _scanPollTimer?.Stop();
 
-        var oldPinCts = _pinBatchCts;
-        _pinBatchCts = null;
-        oldPinCts?.Cancel();
-        DownloadAlbumBtn.Content = Loc.Get("SaveOffline");
-        DownloadAlbumBtn.IsEnabled = true;
-        DownloadPlaylistBtn.Content = Loc.Get("SaveOffline");
-        DownloadPlaylistBtn.IsEnabled = true;
-        _lyricsCts?.Cancel();
-        _lyricsCts?.Dispose();
-        _lyricsCts = null;
-        _artistCts?.Cancel();
-        _artistCts?.Dispose();
-        _artistCts = null;
-        _searchCts?.Cancel();
-        _searchCts?.Dispose();
-        _searchCts = null;
+        CancelAndDispose(ref _pinBatchCts);
+        CancelAndDispose(ref _lyricsCts);
+        CancelAndDispose(ref _artistCts);
+        CancelAndDispose(ref _searchCts);
+        CancelAndDispose(ref _coverLoadCts);
+
+        _navHistory.Clear();
+        UpdateNavButtons();
 
         _pendingReorderPlaylistId = null;
         _pendingReorderTrackIds = null;
@@ -835,53 +1767,89 @@ public sealed partial class MainWindow : Window
         _artistsLoadMoreFailed = false;
         _pinningTrackIds.Clear();
         _pendingSearchQuery = string.Empty;
+        _suppressSearchBox = true;
         GlobalSearchBox.Text = string.Empty;
+        _suppressSearchBox = false;
+        SearchClearBtn.Visibility = Visibility.Collapsed;
 
+        _homeQuickPicks.Clear();
+        _homeMadeForYou.Clear();
+        _homeAlbums.Clear();
+        _homeBecauseTracks.Clear();
         _homeTracks.Clear();
+        _homeDiscoverTracks.Clear();
+        _homeTopArtists.Clear();
+        _discoverTracks.Clear();
         _tracks.Clear();
         _searchTracks.Clear();
+        _searchOnlineTracks.Clear();
+        _searchMixed.Clear();
         _albumDetailTracks.Clear();
         _artistDetailTracks.Clear();
         _playlistDetailTracks.Clear();
-        _homeAlbums.Clear();
         _albums.Clear();
         _searchAlbums.Clear();
         _artistDetailAlbums.Clear();
         _artists.Clear();
         _searchArtists.Clear();
+        _artistSimilar.Clear();
         _playlists.Clear();
+        _libraryItems.Clear();
         _queueItems.Clear();
+        _recentQueueItems.Clear();
+        _recentPlayedTracks.Clear();
         _lyricLines.Clear();
+        _importJobs.Clear();
         _loadedTrackDtos.Clear();
         _loadedAlbumDtos.Clear();
         _loadedArtistDtos.Clear();
+        _externalTracksById.Clear();
+        _externalArtistsById.Clear();
         lock (_attemptedArtistInfoIds) _attemptedArtistInfoIds.Clear();
 
         _player.StopAndClear();
+        _sleepRemaining = null;
+        _sleepEndOfTrack = false;
+        UpdateSleepBadge();
+        if (_isMiniPlayer) SetMiniPlayerMode(false);
         FullscreenOverlay.Visibility = Visibility.Collapsed;
         if (_interop.IsFullScreen) SetWindowFullScreen(false);
         SetOfflineState(false);
-        QueueDrawer.Visibility = Visibility.Collapsed;
-        UpdateQueueToggleHighlight();
+
         AuthOverlay.Visibility = Visibility.Visible;
-        NavView.Visibility = Visibility.Collapsed;
+        AppTitleBar.Visibility = Visibility.Collapsed;
+        MainShellGrid.Visibility = Visibility.Collapsed;
         PlayerBar.Visibility = Visibility.Collapsed;
-        NavAdminItem.Visibility = Visibility.Collapsed;
-        HeaderUserText.Text = string.Empty;
+        TopAdminBtn.Visibility = Visibility.Collapsed;
+        MenuAdminItem.Visibility = Visibility.Collapsed;
+        MenuWebAdminItem.Visibility = Visibility.Collapsed;
         StatusBanner.IsOpen = false;
     }
 
     private void ShowMainShell()
     {
         var session = _tokens.CurrentSession;
+        var isAdmin = string.Equals(session?.Role, "admin", StringComparison.OrdinalIgnoreCase);
         AuthOverlay.Visibility = Visibility.Collapsed;
-        NavView.Visibility = Visibility.Visible;
+        AppTitleBar.Visibility = Visibility.Visible;
+        MainShellGrid.Visibility = Visibility.Visible;
         PlayerBar.Visibility = Visibility.Visible;
-        HeaderUserText.Text = session?.Username ?? string.Empty;
-        NavAdminItem.Visibility = string.Equals(session?.Role, "admin", StringComparison.OrdinalIgnoreCase)
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        var username = session?.Username ?? "User";
+        MenuUserHeader.Text = $"{username} ({session?.Role ?? "member"})";
+        ProfileInitialText.Text = string.IsNullOrEmpty(username) ? "M" : username[..1].ToUpperInvariant();
+        TopAdminBtn.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
+        MenuAdminItem.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
+        MenuWebAdminItem.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
         _progressTimer.Start();
+    }
+
+    private void OnAuthFieldKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter && AuthSubmitButton.IsEnabled)
+        {
+            e.Handled = true;
+            OnAuthSubmitClick(this, new RoutedEventArgs());
+        }
     }
 
     private void OnAuthModeToggleClick(object sender, RoutedEventArgs e)
@@ -939,869 +1907,28 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void OnNavSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    private async void OnProfileSignOutClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressNavSelection) return;
-        if (args.IsSettingsSelected)
-        {
-            await NavigateAsync("settings");
-            return;
-        }
-
-        var tag = (args.SelectedItemContainer as NavigationViewItem)?.Tag?.ToString() ?? "home";
-        await NavigateAsync(tag);
+        _player.StopAndClear();
+        try { await _api.LogoutAsync(); } catch { _tokens.Clear(); }
+        SignOutAndClearAll();
     }
 
-    private async void OnQuickNavClick(object sender, RoutedEventArgs e)
+    private void OnOpenWebAdminFromMenuClick(object sender, RoutedEventArgs e) => OpenWebAdminInBrowser();
+
+    private void OpenWebAdminInBrowser()
     {
-        if (sender is Button btn && btn.Tag is string tag)
-        {
-            await NavigateAsync(tag);
-        }
-    }
-
-    private void SetActiveView(string navKey, FrameworkElement targetView)
-    {
-        _activeNav = navKey;
-        _scanPollTimer?.Stop();
-        if (navKey != "search")
-        {
-            _searchDebounceTimer.Stop();
-        }
-        _playlistReorderTimer.Stop();
-        if (!string.IsNullOrEmpty(_pendingReorderPlaylistId))
-        {
-            _ = PersistPlaylistOrderAsync();
-        }
-
-        HomeTracksList.Visibility = Visibility.Collapsed;
-        TracksView.Visibility = Visibility.Collapsed;
-        SearchTracksList.Visibility = Visibility.Collapsed;
-        AlbumsView.Visibility = Visibility.Collapsed;
-        AlbumDetailTracksList.Visibility = Visibility.Collapsed;
-        ArtistsView.Visibility = Visibility.Collapsed;
-        ArtistDetailTracksList.Visibility = Visibility.Collapsed;
-        PlaylistsView.Visibility = Visibility.Collapsed;
-        PlaylistDetailView.Visibility = Visibility.Collapsed;
-        StatsView.Visibility = Visibility.Collapsed;
-        AdminView.Visibility = Visibility.Collapsed;
-        SettingsView.Visibility = Visibility.Collapsed;
-
-        targetView.Visibility = Visibility.Visible;
-
-        _suppressNavSelection = true;
         try
         {
-            if (navKey == "settings")
+            var url = new Uri(new Uri(_api.BaseUrl.TrimEnd('/') + "/"), "admin/");
+            if (url.Scheme is "http" or "https")
             {
-                NavView.SelectedItem = NavView.SettingsItem;
+                _ = Launcher.LaunchUriAsync(url);
             }
-            else if (navKey == "search")
-            {
-                NavView.SelectedItem = NavSearchItem;
-            }
-            else
-            {
-                var match = NavView.MenuItems
-                    .OfType<NavigationViewItem>()
-                    .FirstOrDefault(item => item.Tag?.ToString() == navKey);
-                if (match is not null) NavView.SelectedItem = match;
-            }
-        }
-        finally
-        {
-            _suppressNavSelection = false;
-        }
-    }
-
-    private async Task NavigateAsync(string tag)
-    {
-        if (!_isOffline) StatusBanner.IsOpen = false;
-        switch (tag)
-        {
-            case "home":
-                SetActiveView("home", HomeTracksList);
-                await LoadHomeAsync();
-                break;
-            case "search":
-                SetActiveView("search", SearchTracksList);
-                await ExecuteSearchAsync(GlobalSearchBox.Text.Trim());
-                break;
-            case "library":
-                SetActiveView("library", TracksView);
-                await LoadTracksViewAsync(likedOnly: false);
-                break;
-            case "liked":
-                SetActiveView("liked", TracksView);
-                await LoadTracksViewAsync(likedOnly: true);
-                break;
-            case "downloads":
-                SetActiveView("downloads", TracksView);
-                LoadDownloadsView();
-                break;
-            case "albums":
-                SetActiveView("albums", AlbumsView);
-                await LoadAlbumsAsync();
-                break;
-            case "artists":
-                SetActiveView("artists", ArtistsView);
-                await LoadArtistsAsync();
-                break;
-            case "playlists":
-                SetActiveView("playlists", PlaylistsView);
-                await LoadPlaylistsAsync();
-                break;
-            case "stats":
-                SetActiveView("stats", StatsView);
-                await LoadStatsAsync();
-                break;
-            case "admin":
-                SetActiveView("admin", AdminView);
-                await LoadAdminAsync();
-                break;
-            case "settings":
-                SetActiveView("settings", SettingsView);
-                await RenderSettingsAsync();
-                break;
-        }
-    }
-
-    private async Task LoadHomeAsync()
-    {
-        var version = Interlocked.Increment(ref _homeVersion);
-        try
-        {
-            var albumsPage = await _api.GetAlbumsAsync(limit: 10);
-            if (version != Interlocked.Read(ref _homeVersion)) return;
-            _cache.UpsertAlbums(albumsPage.Items);
-            PopulateAlbumCards(_homeAlbums, albumsPage.Items);
-
-            var tracksPage = await _api.GetTracksAsync(limit: 40, sort: "added");
-            if (version != Interlocked.Read(ref _homeVersion)) return;
-            _cache.UpsertTracks(tracksPage.Items);
-            PopulateTrackRows(_homeTracks, tracksPage.Items);
-            SetOfflineState(false);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (version != Interlocked.Read(ref _homeVersion)) return;
-            SetOfflineState(true);
-            PopulateAlbumCards(_homeAlbums, _cache.GetMirrorAlbums().Take(10).ToList());
-            PopulateTrackRows(_homeTracks, _cache.GetMirrorTracks(sort: "added", limit: 40));
         }
         catch (Exception ex)
         {
-            if (version != Interlocked.Read(ref _homeVersion)) return;
             ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async Task LoadTracksViewAsync(bool likedOnly)
-    {
-        var version = Interlocked.Increment(ref _tracksVersion);
-        _tracksLikedOnly = likedOnly;
-        LikedHero.Visibility = likedOnly ? Visibility.Visible : Visibility.Collapsed;
-        StandardTracksHeader.Visibility = likedOnly ? Visibility.Collapsed : Visibility.Visible;
-        DownloadsPlayAllBtn.Visibility = Visibility.Collapsed;
-        DownloadsUnpinAllBtn.Visibility = Visibility.Collapsed;
-        TrackSortBox.Visibility = likedOnly ? Visibility.Collapsed : Visibility.Visible;
-        TracksPageTitle.Text = Loc.Get("NavLibrary");
-        TracksPageSubtitle.Text = Loc.Get("LibrarySubtitle");
-        _tracksNextCursor = null;
-        _tracksLoadMoreFailed = false;
-        TracksLoadMoreBtn.Visibility = Visibility.Collapsed;
-        _loadedTrackDtos.Clear();
-
-        var sort = likedOnly ? "added" : _settings.Data.TrackSort;
-        try
-        {
-            var page = await _api.GetTracksAsync(limit: 200, sort: sort, likedOnly: likedOnly);
-            if (version != Interlocked.Read(ref _tracksVersion)) return;
-            _cache.UpsertTracks(page.Items);
-            _loadedTrackDtos.AddRange(page.Items);
-            _tracksNextCursor = string.IsNullOrEmpty(page.NextCursor) ? null : page.NextCursor;
-            PopulateTrackRows(_tracks, _loadedTrackDtos);
-            TracksLoadMoreBtn.Visibility = _tracksNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-            UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, likedOnly ? Loc.Get("EmptyLiked") : Loc.Get("EmptyLibrary"));
-            SetOfflineState(false);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (version != Interlocked.Read(ref _tracksVersion)) return;
-            SetOfflineState(true);
-            var cached = _cache.GetMirrorTracks(likedOnly: likedOnly, sort: sort);
-            _loadedTrackDtos.AddRange(cached);
-            PopulateTrackRows(_tracks, cached);
-            UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, likedOnly ? Loc.Get("EmptyLiked") : Loc.Get("EmptyLibrary"));
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _tracksVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async Task LoadMoreTracksAsync()
-    {
-        if (_isLoadingMoreTracks || _tracksNextCursor is null) return;
-        var version = Interlocked.Read(ref _tracksVersion);
-        _isLoadingMoreTracks = true;
-        try
-        {
-            var sort = _tracksLikedOnly ? "added" : _settings.Data.TrackSort;
-            var page = await _api.GetTracksAsync(limit: 200, cursor: _tracksNextCursor, sort: sort, likedOnly: _tracksLikedOnly);
-            if (version != Interlocked.Read(ref _tracksVersion)) return;
-            _cache.UpsertTracks(page.Items);
-            _tracksNextCursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
-            var existingIds = _loadedTrackDtos.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
-            var unique = page.Items.Where(t => existingIds.Add(t.Id)).ToList();
-            AppendTrackRows(_tracks, unique);
-            _loadedTrackDtos.AddRange(unique);
-            _tracksLoadMoreFailed = false;
-            TracksLoadMoreBtn.Visibility = _tracksNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _tracksVersion)) return;
-            _tracksLoadMoreFailed = true;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-        finally
-        {
-            _isLoadingMoreTracks = false;
-        }
-    }
-
-    private void LoadDownloadsView()
-    {
-        Interlocked.Increment(ref _tracksVersion);
-        LikedHero.Visibility = Visibility.Collapsed;
-        StandardTracksHeader.Visibility = Visibility.Visible;
-        TrackSortBox.Visibility = Visibility.Collapsed;
-        DownloadsPlayAllBtn.Visibility = Visibility.Visible;
-        DownloadsUnpinAllBtn.Visibility = Visibility.Visible;
-        TracksLoadMoreBtn.Visibility = Visibility.Collapsed;
-        _tracksNextCursor = null;
-        _tracksLoadMoreFailed = false;
-
-        var pinned = _cache.GetPinnedTracks();
-        var totalBytes = pinned.Sum(p => p.CacheEntry.SizeBytes);
-        TracksPageTitle.Text = Loc.Get("NavDownloads");
-        TracksPageSubtitle.Text = $"{pinned.Count} {(pinned.Count == 1 ? "track" : "tracks")} · {AudioQualityFormatter.FormatBytes(totalBytes)}";
-
-        var dtos = pinned.Select(p => p.Track ?? new TrackDto(
-            p.CacheEntry.TrackId, p.CacheEntry.TrackId, string.Empty, "Offline Track", string.Empty, string.Empty,
-            null, null, null, null, 0, null, null, InferMimeTypeFromPath(p.CacheEntry.LocalFilePath), p.CacheEntry.SizeBytes, p.CacheEntry.ContentEtag,
-            null, true, false, p.CacheEntry.DownloadedAt.ToString("O"))).ToList();
-
-        PopulateTrackRows(_tracks, dtos);
-        UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, Loc.Get("EmptyDownloads"));
-    }
-
-    private static string InferMimeTypeFromPath(string? path)
-    {
-        var ext = Path.GetExtension(path ?? string.Empty).ToLowerInvariant();
-        return ext switch
-        {
-            ".flac" => "audio/flac",
-            ".m4a" or ".mp4" => "audio/mp4",
-            ".aac" => "audio/aac",
-            ".ogg" or ".oga" => "audio/ogg",
-            ".opus" => "audio/opus",
-            ".wav" => "audio/wav",
-            ".aif" or ".aiff" => "audio/aiff",
-            ".wma" => "audio/x-ms-wma",
-            ".mp3" => "audio/mpeg",
-            _ => "application/octet-stream",
-        };
-    }
-
-    private async void OnDownloadsPlayAllClick(object sender, RoutedEventArgs e)
-    {
-        if (_tracks.Count == 0) return;
-        var list = _tracks.Select(t => t.Track).ToList();
-        await _player.PlayTrackAsync(list[0], list);
-    }
-
-    private void OnDownloadsUnpinAllClick(object sender, RoutedEventArgs e)
-    {
-        foreach (var id in _cache.GetPinnedTrackIds())
-        {
-            _cache.SetPinned(id, false);
-        }
-        foreach (var col in AllTrackCollections())
-        {
-            foreach (var row in col) row.IsPinned = false;
-        }
-        LoadDownloadsView();
-        ShowStatus("All offline pins removed.", InfoBarSeverity.Informational);
-    }
-
-    private async Task LoadAlbumsAsync()
-    {
-        var version = Interlocked.Increment(ref _albumsVersion);
-        _albumsNextCursor = null;
-        _albumsLoadMoreFailed = false;
-        AlbumsLoadMoreBtn.Visibility = Visibility.Collapsed;
-        _loadedAlbumDtos.Clear();
-        var sort = _settings.Data.AlbumSort;
-        try
-        {
-            var page = await _api.GetAlbumsAsync(limit: 200, sort: sort);
-            if (version != Interlocked.Read(ref _albumsVersion)) return;
-            _loadedAlbumDtos.AddRange(page.Items);
-            _albumsNextCursor = string.IsNullOrEmpty(page.NextCursor) ? null : page.NextCursor;
-            _cache.UpsertAlbums(page.Items, replaceAll: _albumsNextCursor is null && sort == "title");
-            PopulateAlbumCards(_albums, _loadedAlbumDtos);
-            AlbumsLoadMoreBtn.Visibility = _albumsNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-            UpdateEmptyState(_albums.Count == 0, AlbumsEmptyState, AlbumsEmptyText, Loc.Get("EmptyAlbums"));
-            SetOfflineState(false);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (version != Interlocked.Read(ref _albumsVersion)) return;
-            SetOfflineState(true);
-            _loadedAlbumDtos.AddRange(_cache.GetMirrorAlbums());
-            ApplyAlbumSortAndRender();
-            UpdateEmptyState(_albums.Count == 0, AlbumsEmptyState, AlbumsEmptyText, Loc.Get("EmptyAlbums"));
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _albumsVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async Task LoadMoreAlbumsAsync()
-    {
-        if (_isLoadingMoreAlbums || _albumsNextCursor is null) return;
-        var version = Interlocked.Read(ref _albumsVersion);
-        _isLoadingMoreAlbums = true;
-        try
-        {
-            var page = await _api.GetAlbumsAsync(limit: 200, cursor: _albumsNextCursor, sort: _settings.Data.AlbumSort);
-            if (version != Interlocked.Read(ref _albumsVersion)) return;
-            _cache.UpsertAlbums(page.Items);
-            var existingIds = _loadedAlbumDtos.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
-            var unique = page.Items.Where(a => existingIds.Add(a.Id)).ToList();
-            _loadedAlbumDtos.AddRange(unique);
-            _albumsNextCursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
-            foreach (var album in unique)
-            {
-                var card = new AlbumCardViewModel(album);
-                _albums.Add(card);
-                _ = LoadAlbumCardCoverAsync(card);
-            }
-            _albumsLoadMoreFailed = false;
-            AlbumsLoadMoreBtn.Visibility = _albumsNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _albumsVersion)) return;
-            _albumsLoadMoreFailed = true;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-        finally
-        {
-            _isLoadingMoreAlbums = false;
-        }
-    }
-
-    private void ApplyAlbumSortAndRender()
-    {
-        IEnumerable<AlbumDto> ordered = _settings.Data.AlbumSort switch
-        {
-            "year_desc" => _loadedAlbumDtos.OrderByDescending(a => a.Year ?? 0).ThenBy(a => a.Title, StringComparer.OrdinalIgnoreCase),
-            "year_asc" => _loadedAlbumDtos.OrderBy(a => a.Year ?? int.MaxValue).ThenBy(a => a.Title, StringComparer.OrdinalIgnoreCase),
-            "artist" => _loadedAlbumDtos.OrderBy(a => a.AlbumArtist, StringComparer.OrdinalIgnoreCase).ThenBy(a => a.Title, StringComparer.OrdinalIgnoreCase),
-            _ => _loadedAlbumDtos.OrderBy(a => a.Title, StringComparer.OrdinalIgnoreCase),
-        };
-        PopulateAlbumCards(_albums, ordered.ToList());
-    }
-
-    private async Task LoadArtistsAsync()
-    {
-        var version = Interlocked.Increment(ref _artistsVersion);
-        _artistsNextCursor = null;
-        _artistsLoadMoreFailed = false;
-        ArtistsLoadMoreBtn.Visibility = Visibility.Collapsed;
-        _loadedArtistDtos.Clear();
-        try
-        {
-            var page = await _api.GetArtistsAsync(limit: 200);
-            if (version != Interlocked.Read(ref _artistsVersion)) return;
-            _loadedArtistDtos.AddRange(page.Items);
-            _artistsNextCursor = string.IsNullOrEmpty(page.NextCursor) ? null : page.NextCursor;
-            _cache.UpsertArtists(page.Items, replaceAll: _artistsNextCursor is null);
-            PopulateArtistCards(_artists, _loadedArtistDtos);
-            ArtistsLoadMoreBtn.Visibility = _artistsNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-            UpdateEmptyState(_artists.Count == 0, ArtistsEmptyState, ArtistsEmptyText, Loc.Get("EmptyArtists"));
-            SetOfflineState(false);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (version != Interlocked.Read(ref _artistsVersion)) return;
-            SetOfflineState(true);
-            var cached = _cache.GetMirrorArtists();
-            _loadedArtistDtos.AddRange(cached);
-            PopulateArtistCards(_artists, cached);
-            UpdateEmptyState(_artists.Count == 0, ArtistsEmptyState, ArtistsEmptyText, Loc.Get("EmptyArtists"));
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _artistsVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async Task LoadMoreArtistsAsync()
-    {
-        if (_isLoadingMoreArtists || _artistsNextCursor is null) return;
-        var version = Interlocked.Read(ref _artistsVersion);
-        _isLoadingMoreArtists = true;
-        try
-        {
-            var page = await _api.GetArtistsAsync(limit: 200, cursor: _artistsNextCursor);
-            if (version != Interlocked.Read(ref _artistsVersion)) return;
-            _cache.UpsertArtists(page.Items);
-            var existingIds = _loadedArtistDtos.Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
-            var unique = page.Items.Where(a => existingIds.Add(a.Id)).ToList();
-            _loadedArtistDtos.AddRange(unique);
-            _artistsNextCursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
-            foreach (var artist in unique)
-            {
-                var card = new ArtistCardViewModel(artist);
-                _artists.Add(card);
-                _ = LoadArtistCardImageAsync(card);
-            }
-            _artistsLoadMoreFailed = false;
-            ArtistsLoadMoreBtn.Visibility = _artistsNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _artistsVersion)) return;
-            _artistsLoadMoreFailed = true;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-        finally
-        {
-            _isLoadingMoreArtists = false;
-        }
-    }
-
-    private async Task LoadPlaylistsAsync()
-    {
-        var version = Interlocked.Increment(ref _playlistsVersion);
-        try
-        {
-            var list = await _api.GetPlaylistsAsync();
-            if (version != Interlocked.Read(ref _playlistsVersion)) return;
-            _cache.UpsertPlaylists(list);
-            RenderPlaylists(list);
-            SetOfflineState(false);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (version != Interlocked.Read(ref _playlistsVersion)) return;
-            SetOfflineState(true);
-            RenderPlaylists(_cache.GetMirrorPlaylists());
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _playlistsVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private void RenderPlaylists(IReadOnlyList<PlaylistDto> list)
-    {
-        _playlists.Clear();
-        foreach (var p in list)
-        {
-            _playlists.Add(new PlaylistRowItem(p.Id, p.Name, $"{p.TrackCount} {(p.TrackCount == 1 ? "track" : "tracks")}", p));
-        }
-        UpdateEmptyState(_playlists.Count == 0, PlaylistsEmptyState, PlaylistsEmptyText, Loc.Get("EmptyPlaylists"));
-    }
-
-    private async void OnTrackSortChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressSortEvents || TrackSortBox.SelectedItem is not ComboBoxItem item || item.Tag is not string sort) return;
-        _settings.Data.TrackSort = sort;
-        _settings.Save();
-        if (_activeNav == "library") await LoadTracksViewAsync(likedOnly: false);
-    }
-
-    private async void OnAlbumSortChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressSortEvents || AlbumSortBox.SelectedItem is not ComboBoxItem item || item.Tag is not string sort) return;
-        _settings.Data.AlbumSort = sort;
-        _settings.Save();
-        if (_activeNav == "albums")
-        {
-            if (_isOffline) ApplyAlbumSortAndRender();
-            else await LoadAlbumsAsync();
-        }
-    }
-
-    private async void OnLoadMoreTracksClick(object sender, RoutedEventArgs e)
-    {
-        _tracksLoadMoreFailed = false;
-        await LoadMoreTracksAsync();
-    }
-
-    private async void OnLoadMoreAlbumsClick(object sender, RoutedEventArgs e)
-    {
-        _albumsLoadMoreFailed = false;
-        await LoadMoreAlbumsAsync();
-    }
-
-    private async void OnLoadMoreArtistsClick(object sender, RoutedEventArgs e)
-    {
-        _artistsLoadMoreFailed = false;
-        await LoadMoreArtistsAsync();
-    }
-
-    private void OnSearchTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
-    {
-        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
-        _pendingSearchQuery = sender.Text.Trim();
-        _searchDebounceTimer.Stop();
-        _searchDebounceTimer.Start();
-    }
-
-    private async void OnSearchSubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
-    {
-        _searchDebounceTimer.Stop();
-        await ExecuteSearchAsync(args.QueryText.Trim());
-    }
-
-    private async Task ExecuteSearchAsync(string query)
-    {
-        if (_activeNav != "search" && !string.IsNullOrEmpty(query))
-        {
-            SetActiveView("search", SearchTracksList);
-        }
-
-        _searchCts?.Cancel();
-        _searchCts?.Dispose();
-        _searchCts = new CancellationTokenSource();
-        var ct = _searchCts.Token;
-
-        if (string.IsNullOrEmpty(query))
-        {
-            SearchSubtitle.Text = Loc.Get("SearchPlaceholder");
-            SearchArtistsSection.Visibility = Visibility.Collapsed;
-            SearchAlbumsSection.Visibility = Visibility.Collapsed;
-            SearchTracksHeader.Visibility = Visibility.Collapsed;
-            _searchArtists.Clear();
-            _searchAlbums.Clear();
-            _searchTracks.Clear();
-            SearchEmptyText.Text = Loc.Get("SearchPrompt");
-            SearchEmptyText.Visibility = Visibility.Visible;
-            return;
-        }
-
-        SearchSubtitle.Text = $"\"{query}\"";
-        try
-        {
-            var res = await _api.SearchAsync(query, limit: 30, ct);
-            if (ct.IsCancellationRequested) return;
-            ApplySearchResult(query, res);
-            SetOfflineState(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (ct.IsCancellationRequested) return;
-            SetOfflineState(true);
-            ApplySearchResult(query, _cache.SearchMirror(query, 30));
-        }
-        catch (Exception ex)
-        {
-            if (ct.IsCancellationRequested) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private void ApplySearchResult(string query, SearchResponseDto res)
-    {
-        PopulateArtistCards(_searchArtists, res.Artists);
-        PopulateAlbumCards(_searchAlbums, res.Albums);
-        PopulateTrackRows(_searchTracks, res.Tracks);
-
-        SearchArtistsSection.Visibility = res.Artists.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        SearchAlbumsSection.Visibility = res.Albums.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        SearchTracksHeader.Visibility = res.Tracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-
-        var empty = res.Artists.Count == 0 && res.Albums.Count == 0 && res.Tracks.Count == 0;
-        SearchEmptyText.Text = $"Nothing found for \"{query}\".";
-        SearchEmptyText.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
-    }
-
-    private async void OnAlbumItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is AlbumCardViewModel card) await OpenAlbumDetailAsync(card.Album.Id);
-    }
-
-    private async Task OpenAlbumDetailAsync(string albumId)
-    {
-        var version = Interlocked.Increment(ref _albumDetailVersion);
-        try
-        {
-            AlbumDetailDto detail;
-            try
-            {
-                detail = await _api.GetAlbumAsync(albumId);
-                if (version != Interlocked.Read(ref _albumDetailVersion)) return;
-                _cache.UpsertAlbumDetail(detail);
-                _cache.UpsertTracks(detail.Tracks);
-                SetOfflineState(false);
-            }
-            catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-            {
-                if (version != Interlocked.Read(ref _albumDetailVersion)) return;
-                SetOfflineState(true);
-                detail = _cache.GetMirrorAlbumDetail(albumId)
-                    ?? throw new InvalidOperationException("Album is not cached offline.");
-            }
-
-            _openedAlbum = detail;
-            AlbumDetailType.Text = Loc.Get(detail.TrackCount <= 1 ? "SingleEyebrow" : "AlbumEyebrow");
-            AlbumDetailTitle.Text = detail.Title;
-            AlbumDetailArtistLink.Content = detail.AlbumArtist;
-            AlbumDetailArtistLink.IsEnabled = !string.IsNullOrEmpty(ResolveAlbumArtistId(detail));
-            var yearText = detail.Year.HasValue ? $"{detail.Year} · " : string.Empty;
-            var durText = TrackRowViewModel.FormatTime(TimeSpan.FromSeconds(Math.Max(0, detail.TotalDurationSec)));
-            AlbumDetailMeta.Text = $"{yearText}{detail.TrackCount} {(detail.TrackCount == 1 ? "track" : "tracks")} · {durText}";
-
-            AlbumDetailCover.Source = null;
-            AlbumDetailPlaceholderIcon.Visibility = Visibility.Visible;
-            PopulateTrackRows(_albumDetailTracks, detail.Tracks);
-            SetActiveView("albums", AlbumDetailTracksList);
-
-            var coverPath = await _covers.GetCachedOrFetchAlbumCoverPathAsync(detail.Id, detail.CoverHash, "full");
-            if (coverPath is not null && version == Interlocked.Read(ref _albumDetailVersion) && _openedAlbum?.Id == detail.Id)
-            {
-                var bmp = CoverLoaderService.CreateBitmapFromFile(coverPath, decodePixelWidth: 192);
-                if (bmp is not null)
-                {
-                    AlbumDetailCover.Source = bmp;
-                    AlbumDetailPlaceholderIcon.Visibility = Visibility.Collapsed;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _albumDetailVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private string? ResolveAlbumArtistId(AlbumDetailDto album)
-    {
-        if (!string.IsNullOrEmpty(album.AlbumArtistId)) return album.AlbumArtistId;
-        var match = _loadedArtistDtos.FirstOrDefault(a =>
-            string.Equals(a.Name, album.AlbumArtist, StringComparison.OrdinalIgnoreCase));
-        if (match is not null) return match.Id;
-        var cachedMatch = _cache.GetMirrorArtists().FirstOrDefault(a =>
-            string.Equals(a.Name, album.AlbumArtist, StringComparison.OrdinalIgnoreCase));
-        return cachedMatch?.Id;
-    }
-
-    private async void OnDownloadAlbumClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedAlbum is not { Tracks.Count: > 0 } album) return;
-        await PinTrackBatchAsync(album.Tracks, DownloadAlbumBtn, album.Title, expectedId: album.Id, isAlbum: true);
-    }
-
-    private async void OnAlbumArtistLinkClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedAlbum is null) return;
-        var artistId = ResolveAlbumArtistId(_openedAlbum);
-        if (!string.IsNullOrEmpty(artistId)) await OpenArtistDetailAsync(artistId);
-    }
-
-    private async void OnBackToAlbumsClick(object sender, RoutedEventArgs e) => await NavigateAsync("albums");
-
-    private async void OnPlayAlbumClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedAlbum is { Tracks.Count: > 0 })
-        {
-            await _player.PlayTrackAsync(_openedAlbum.Tracks[0], _openedAlbum.Tracks);
-        }
-    }
-
-    private async void OnArtistItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is ArtistCardViewModel card) await OpenArtistDetailAsync(card.Artist.Id);
-    }
-
-    private async Task OpenArtistDetailAsync(string artistId)
-    {
-        var version = Interlocked.Increment(ref _artistDetailVersion);
-        _artistCts?.Cancel();
-        _artistCts?.Dispose();
-        _artistCts = new CancellationTokenSource();
-        var ct = _artistCts.Token;
-
-        try
-        {
-            ArtistDetailDto detail;
-            bool offlineDetail = false;
-            try
-            {
-                detail = await _api.GetArtistAsync(artistId, ct);
-                if (ct.IsCancellationRequested || version != Interlocked.Read(ref _artistDetailVersion)) return;
-                _cache.UpsertArtistDetail(detail);
-                SetOfflineState(false);
-            }
-            catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-            {
-                if (ct.IsCancellationRequested || version != Interlocked.Read(ref _artistDetailVersion)) return;
-                SetOfflineState(true);
-                offlineDetail = true;
-                detail = _cache.GetMirrorArtistDetail(artistId)
-                    ?? throw new InvalidOperationException("Artist is not cached offline.");
-            }
-
-            _openedArtist = detail;
-            _openedArtistInfo = null;
-            _translatedArtistBio = null;
-            _showingTranslatedArtistBio = false;
-
-            var artistEyebrow = Loc.Get("ArtistEyebrow");
-            ArtistDetailTitle.Text = detail.Name;
-            ArtistDetailMeta.Text = string.IsNullOrWhiteSpace(detail.Genre) ? artistEyebrow : $"{artistEyebrow} · {detail.Genre.ToUpperInvariant()}";
-            ArtistDetailCount.Text = $"{detail.Tracks.Count} {(detail.Tracks.Count == 1 ? "track" : "tracks")}";
-            ArtistBannerImage.Source = null;
-            ArtistBioCard.Visibility = Visibility.Collapsed;
-
-            PopulateAlbumCards(_artistDetailAlbums, detail.Albums);
-            ArtistAlbumsSection.Visibility = detail.Albums.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            PopulateTrackRows(_artistDetailTracks, detail.Tracks);
-            SetActiveView("artists", ArtistDetailTracksList);
-
-            string? bannerUrl = detail.BannerUrl;
-            string? bioEn = detail.BioEn;
-            string? bioRu = detail.BioRu;
-
-            if (!offlineDetail)
-            {
-                try
-                {
-                    var info = await _api.GetArtistInfoAsync(artistId, ct);
-                    if (ct.IsCancellationRequested || version != Interlocked.Read(ref _artistDetailVersion) || _openedArtist?.Id != artistId) return;
-                    _cache.UpsertArtistInfo(info);
-                    _openedArtistInfo = info;
-                    if (!string.IsNullOrWhiteSpace(info.Genre))
-                    {
-                        ArtistDetailMeta.Text = $"{artistEyebrow} · {info.Genre.ToUpperInvariant()}";
-                    }
-                    bannerUrl = info.BannerUrl;
-                    bioEn = info.BioEn;
-                    bioRu = info.BioRu;
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch
-                {
-                    // Keep cached artist detail metadata when optional artist info fails.
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(bannerUrl))
-            {
-                var localBanner = await _covers.GetCachedOrFetchArtistImagePathAsync(artistId, "banner", bannerUrl, ct);
-                if (localBanner is not null && !ct.IsCancellationRequested && version == Interlocked.Read(ref _artistDetailVersion) && _openedArtist?.Id == artistId)
-                {
-                    ArtistBannerImage.Source = CoverLoaderService.CreateBitmapFromFile(localBanner);
-                }
-            }
-
-            var preferRu = string.Equals(_settings.Data.TranslateTargetLang, "ru", StringComparison.OrdinalIgnoreCase);
-            var hasRu = preferRu && !string.IsNullOrWhiteSpace(bioRu);
-            var initialBio = hasRu ? bioRu : bioEn;
-            if (!string.IsNullOrWhiteSpace(initialBio))
-            {
-                _translatedArtistBio = hasRu ? bioRu : null;
-                _showingTranslatedArtistBio = hasRu;
-                ArtistBioText.Text = initialBio;
-                ArtistBioTranslateBtn.Content = hasRu ? Loc.Get("ShowOriginal") : Loc.Get("Translate");
-                ArtistBioTranslateBtn.Visibility = !string.IsNullOrWhiteSpace(bioEn) ? Visibility.Visible : Visibility.Collapsed;
-                ArtistBioCard.Visibility = Visibility.Visible;
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (ct.IsCancellationRequested || version != Interlocked.Read(ref _artistDetailVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async void OnTranslateArtistBioClick(object sender, RoutedEventArgs e)
-    {
-        var artistId = _openedArtist?.Id;
-        var bioEn = _openedArtistInfo?.BioEn ?? _openedArtist?.BioEn;
-        if (string.IsNullOrEmpty(artistId) || string.IsNullOrWhiteSpace(bioEn)) return;
-
-        if (_showingTranslatedArtistBio)
-        {
-            _showingTranslatedArtistBio = false;
-            ArtistBioText.Text = bioEn;
-            ArtistBioTranslateBtn.Content = Loc.Get("Translate");
-            return;
-        }
-
-        if (!string.IsNullOrWhiteSpace(_translatedArtistBio))
-        {
-            _showingTranslatedArtistBio = true;
-            ArtistBioText.Text = _translatedArtistBio;
-            ArtistBioTranslateBtn.Content = Loc.Get("ShowOriginal");
-            return;
-        }
-
-        ArtistBioTranslateBtn.IsEnabled = false;
-        try
-        {
-            var ct = _artistCts?.Token ?? CancellationToken.None;
-            var lang = _settings.Data.TranslateTargetLang;
-            var cached = _cache.GetTranslation(bioEn, lang);
-            var translated = cached ?? await _api.TranslateAsync(bioEn, lang, ct);
-            if (ct.IsCancellationRequested || _openedArtist?.Id != artistId) return;
-            if (cached is null) _cache.PutTranslation(bioEn, lang, translated);
-
-            _translatedArtistBio = translated;
-            _showingTranslatedArtistBio = true;
-            ArtistBioText.Text = translated;
-            ArtistBioTranslateBtn.Content = Loc.Get("ShowOriginal");
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (_openedArtist?.Id == artistId) ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-        finally
-        {
-            ArtistBioTranslateBtn.IsEnabled = true;
-        }
-    }
-
-    private async void OnBackToArtistsClick(object sender, RoutedEventArgs e) => await NavigateAsync("artists");
-
-    private async void OnPlayArtistClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedArtist is { Tracks.Count: > 0 })
-        {
-            await _player.PlayTrackAsync(_openedArtist.Tracks[0], _openedArtist.Tracks);
         }
     }
 
@@ -1809,1514 +1936,10 @@ public sealed partial class MainWindow : Window
     {
         if (_isDialogOpen) return null;
         _isDialogOpen = true;
-        try
-        {
-            return await dialog.ShowAsync();
-        }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            _isDialogOpen = false;
-        }
-    }
-
-    private async void OnCreatePlaylistClick(object sender, RoutedEventArgs e)
-    {
-        var nameInput = new TextBox { PlaceholderText = Loc.Get("PlaylistName") };
-        var descInput = new TextBox { PlaceholderText = Loc.Get("PlaylistDescription"), Margin = new Thickness(0, 8, 0, 0) };
-        var panel = new StackPanel();
-        panel.Children.Add(nameInput);
-        panel.Children.Add(descInput);
-
-        var dialog = new ContentDialog
-        {
-            Title = Loc.Get("NewPlaylist").TrimStart('+', ' '),
-            Content = panel,
-            PrimaryButtonText = Loc.Get("Create"),
-            CloseButtonText = Loc.Get("Cancel"),
-            XamlRoot = Content.XamlRoot,
-        };
-        if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return;
-
-        var name = nameInput.Text.Trim();
-        if (string.IsNullOrWhiteSpace(name)) return;
-        try
-        {
-            await _api.CreatePlaylistAsync(name, descInput.Text.Trim());
-            await LoadPlaylistsAsync();
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async void OnPlaylistItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is not PlaylistRowItem item) return;
-        await OpenPlaylistDetailAsync(item.Id);
-    }
-
-    private async Task OpenPlaylistDetailAsync(string playlistId)
-    {
-        var version = Interlocked.Increment(ref _playlistDetailVersion);
-        _playlistReorderTimer.Stop();
-        if (!string.IsNullOrEmpty(_pendingReorderPlaylistId))
-        {
-            await PersistPlaylistOrderAsync();
-        }
-        try
-        {
-            PlaylistDetailDto detail;
-            try
-            {
-                detail = await _api.GetPlaylistAsync(playlistId);
-                if (version != Interlocked.Read(ref _playlistDetailVersion)) return;
-                _cache.UpsertPlaylistDetail(detail);
-                SetOfflineState(false);
-            }
-            catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-            {
-                if (version != Interlocked.Read(ref _playlistDetailVersion)) return;
-                SetOfflineState(true);
-                detail = _cache.GetMirrorPlaylistDetail(playlistId)
-                    ?? throw new InvalidOperationException("Playlist is not cached offline.");
-            }
-
-            _openedPlaylist = detail;
-            PlaylistDetailTitle.Text = detail.Name;
-            PlaylistDetailDescription.Text = detail.Description;
-            PlaylistDetailDescription.Visibility = string.IsNullOrWhiteSpace(detail.Description) ? Visibility.Collapsed : Visibility.Visible;
-            PlaylistDetailMeta.Text = $"{detail.TrackCount} {(detail.TrackCount == 1 ? "track" : "tracks")}";
-
-            _suppressPlaylistReorder = true;
-            try
-            {
-                PopulateTrackRows(_playlistDetailTracks, detail.Tracks, canRemoveFromPlaylist: true);
-            }
-            finally
-            {
-                _suppressPlaylistReorder = false;
-            }
-            PlaylistDetailEmptyText.Text = Loc.Get("EmptyPlaylistTracks");
-            PlaylistDetailEmptyText.Visibility = detail.Tracks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            SetActiveView("playlists", PlaylistDetailView);
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _playlistDetailVersion)) return;
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private void OnPlaylistDetailTracksChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        if (_suppressPlaylistReorder || _openedPlaylist is null) return;
-        for (var i = 0; i < _playlistDetailTracks.Count; i++)
-        {
-            _playlistDetailTracks[i].IndexNumber = i + 1;
-        }
-        if (e.Action is NotifyCollectionChangedAction.Add or NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Move)
-        {
-            _pendingReorderPlaylistId = _openedPlaylist.Id;
-            _pendingReorderTrackIds = _playlistDetailTracks.Select(r => r.Id).ToList();
-            _playlistReorderTimer.Stop();
-            _playlistReorderTimer.Start();
-        }
-    }
-
-    private async Task PersistPlaylistOrderAsync()
-    {
-        var playlistId = _pendingReorderPlaylistId ?? _openedPlaylist?.Id;
-        var ids = _pendingReorderTrackIds ?? _playlistDetailTracks.Select(r => r.Id).ToList();
-        _pendingReorderPlaylistId = null;
-        _pendingReorderTrackIds = null;
-        if (string.IsNullOrEmpty(playlistId)) return;
-
-        try
-        {
-            await _api.ReplacePlaylistTracksAsync(playlistId, ids);
-            _cache.ReplaceLocalPlaylistTracks(playlistId, ids);
-            if (_openedPlaylist?.Id == playlistId)
-            {
-                PlaylistDetailMeta.Text = $"{ids.Count} {(ids.Count == 1 ? "track" : "tracks")}";
-            }
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            SetOfflineState(true);
-            _sync.QueuePlaylistReplaceTracks(playlistId, ids);
-            if (_openedPlaylist?.Id == playlistId)
-            {
-                PlaylistDetailMeta.Text = $"{ids.Count} {(ids.Count == 1 ? "track" : "tracks")}";
-            }
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async void OnEditPlaylistClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedPlaylist is null) return;
-        var nameInput = new TextBox { Text = _openedPlaylist.Name, PlaceholderText = Loc.Get("PlaylistName") };
-        var descInput = new TextBox { Text = _openedPlaylist.Description, PlaceholderText = Loc.Get("PlaylistDescription"), Margin = new Thickness(0, 8, 0, 0) };
-        var panel = new StackPanel();
-        panel.Children.Add(nameInput);
-        panel.Children.Add(descInput);
-
-        var dialog = new ContentDialog
-        {
-            Title = Loc.Get("EditPlaylistTitle"),
-            Content = panel,
-            PrimaryButtonText = Loc.Get("Save"),
-            CloseButtonText = Loc.Get("Cancel"),
-            XamlRoot = Content.XamlRoot,
-        };
-        if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return;
-
-        var nextName = nameInput.Text.Trim();
-        var nextDesc = descInput.Text.Trim();
-        if (string.IsNullOrWhiteSpace(nextName)) return;
-
-        try
-        {
-            var updated = await _api.UpdatePlaylistAsync(_openedPlaylist.Id, nextName, nextDesc);
-            _cache.UpsertPlaylist(updated);
-            _openedPlaylist = _openedPlaylist with { Name = updated.Name, Description = updated.Description, UpdatedAt = updated.UpdatedAt };
-            PlaylistDetailTitle.Text = updated.Name;
-            PlaylistDetailDescription.Text = updated.Description;
-            PlaylistDetailDescription.Visibility = string.IsNullOrWhiteSpace(updated.Description) ? Visibility.Collapsed : Visibility.Visible;
-            ShowStatus("Playlist updated.", InfoBarSeverity.Success);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            SetOfflineState(true);
-            _sync.QueuePlaylistUpdate(_openedPlaylist.Id, nextName, nextDesc);
-            _openedPlaylist = _openedPlaylist with { Name = nextName, Description = nextDesc };
-            PlaylistDetailTitle.Text = nextName;
-            PlaylistDetailDescription.Text = nextDesc;
-            PlaylistDetailDescription.Visibility = string.IsNullOrWhiteSpace(nextDesc) ? Visibility.Collapsed : Visibility.Visible;
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async void OnDeletePlaylistClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn || btn.Tag is not string id) return;
-        await ConfirmAndDeletePlaylistAsync(id, returnToList: false);
-    }
-
-    private async void OnDeleteOpenedPlaylistClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedPlaylist is null) return;
-        await ConfirmAndDeletePlaylistAsync(_openedPlaylist.Id, returnToList: true);
-    }
-
-    private async Task ConfirmAndDeletePlaylistAsync(string playlistId, bool returnToList)
-    {
-        var dialog = new ContentDialog
-        {
-            Title = Loc.Get("ConfirmDeletePlaylistTitle"),
-            Content = Loc.Get("ConfirmDeletePlaylistBody"),
-            PrimaryButtonText = Loc.Get("Delete"),
-            CloseButtonText = Loc.Get("Cancel"),
-            XamlRoot = Content.XamlRoot,
-        };
-        if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return;
-
-        try
-        {
-            await _api.DeletePlaylistAsync(playlistId);
-            _cache.RemoveLocalPlaylist(playlistId);
-            if (_openedPlaylist?.Id == playlistId)
-            {
-                _playlistReorderTimer.Stop();
-                _pendingReorderPlaylistId = null;
-                _pendingReorderTrackIds = null;
-                _openedPlaylist = null;
-            }
-            if (returnToList) await NavigateAsync("playlists");
-            else await LoadPlaylistsAsync();
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            SetOfflineState(true);
-            _sync.QueuePlaylistDelete(playlistId);
-            if (_openedPlaylist?.Id == playlistId)
-            {
-                _playlistReorderTimer.Stop();
-                _pendingReorderPlaylistId = null;
-                _pendingReorderTrackIds = null;
-                _openedPlaylist = null;
-            }
-            if (returnToList) await NavigateAsync("playlists");
-            else RenderPlaylists(_cache.GetMirrorPlaylists());
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async void OnDownloadPlaylistClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedPlaylist is not { Tracks.Count: > 0 } pl) return;
-        await PinTrackBatchAsync(pl.Tracks, DownloadPlaylistBtn, pl.Name, expectedId: pl.Id, isAlbum: false);
-    }
-
-    private async void OnBackToPlaylistsClick(object sender, RoutedEventArgs e) => await NavigateAsync("playlists");
-
-    private async void OnPlayPlaylistClick(object sender, RoutedEventArgs e)
-    {
-        if (_openedPlaylist is { Tracks.Count: > 0 })
-        {
-            await _player.PlayTrackAsync(_openedPlaylist.Tracks[0], _openedPlaylist.Tracks);
-        }
-    }
-
-    private async Task PinTrackBatchAsync(IReadOnlyList<TrackDto> tracks, Button triggerBtn, string title, string expectedId, bool isAlbum)
-    {
-        var cts = new CancellationTokenSource();
-        var oldCts = _pinBatchCts;
-        var oldBtn = _pinBatchButton;
-        _pinBatchCts = cts;
-        _pinBatchButton = triggerBtn;
-        oldCts?.Cancel();
-        if (oldBtn is not null && !ReferenceEquals(oldBtn, triggerBtn))
-        {
-            oldBtn.Content = Loc.Get("SaveOffline");
-            oldBtn.IsEnabled = true;
-        }
-        var ct = cts.Token;
-
-        triggerBtn.IsEnabled = false;
-        var originalLabel = Loc.Get("SaveOffline");
-        var saved = 0;
-        bool IsSameEntityOpen() => isAlbum ? _openedAlbum?.Id == expectedId : _openedPlaylist?.Id == expectedId;
-        try
-        {
-            for (var i = 0; i < tracks.Count; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                if (IsSameEntityOpen())
-                {
-                    triggerBtn.Content = $"{i + 1} / {tracks.Count}";
-                }
-                await _cache.DownloadTrackAsync(
-                    _api.HttpClient,
-                    _api.GetStreamUri(tracks[i].Id),
-                    tracks[i],
-                    isPinned: true,
-                    _player.MaxAutoCacheBytes,
-                    ct);
-                if (ct.IsCancellationRequested) break;
-                foreach (var col in AllTrackCollections())
-                {
-                    foreach (var row in col.Where(r => r.Id == tracks[i].Id)) row.IsPinned = true;
-                }
-                saved++;
-            }
-            if (!ct.IsCancellationRequested)
-            {
-                ShowStatus($"Saved {saved} tracks from \"{title}\" offline.", InfoBarSeverity.Success);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (!ct.IsCancellationRequested)
-            {
-                ShowStatus($"Saved {saved}/{tracks.Count} tracks: {ex.Message}", InfoBarSeverity.Warning);
-            }
-        }
-        finally
-        {
-            if (ReferenceEquals(_pinBatchCts, cts))
-            {
-                triggerBtn.Content = originalLabel;
-                triggerBtn.IsEnabled = true;
-                _pinBatchCts = null;
-                _pinBatchButton = null;
-            }
-            else if (!ReferenceEquals(_pinBatchButton, triggerBtn))
-            {
-                triggerBtn.Content = originalLabel;
-                triggerBtn.IsEnabled = true;
-            }
-            cts.Dispose();
-        }
-    }
-
-    private void OnTrackMoreClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn || btn.Tag is not string trackId || !btn.IsLoaded) return;
-        var row = btn.DataContext as TrackRowViewModel ?? FindTrackRow(trackId);
-        if (row is null) return;
-
-        var flyout = new MenuFlyout();
-
-        var playNextItem = new MenuFlyoutItem { Text = Loc.Get("PlayNext"), Icon = new FontIcon { Glyph = "\uE893" } };
-        playNextItem.Click += (_, _) =>
-        {
-            _player.PlayNextInQueue(row.Track);
-            ShowStatus($"Queued next: \"{row.Title}\".", InfoBarSeverity.Informational);
-        };
-        flyout.Items.Add(playNextItem);
-
-        var addQueueItem = new MenuFlyoutItem { Text = Loc.Get("AddToQueue"), Icon = new FontIcon { Glyph = "\uE710" } };
-        addQueueItem.Click += (_, _) =>
-        {
-            _player.AddToQueue(row.Track);
-            ShowStatus($"Added \"{row.Title}\" to queue.", InfoBarSeverity.Informational);
-        };
-        flyout.Items.Add(addQueueItem);
-
-        if (!string.IsNullOrEmpty(row.Track.ArtistId) || !string.IsNullOrEmpty(row.Track.AlbumId))
-        {
-            flyout.Items.Add(new MenuFlyoutSeparator());
-            if (!string.IsNullOrEmpty(row.Track.ArtistId))
-            {
-                var goArtistItem = new MenuFlyoutItem { Text = Loc.Get("GoToArtist"), Icon = new FontIcon { Glyph = "\uE77B" } };
-                var artistId = row.Track.ArtistId;
-                goArtistItem.Click += async (_, _) => await OpenArtistDetailAsync(artistId);
-                flyout.Items.Add(goArtistItem);
-            }
-            if (!string.IsNullOrEmpty(row.Track.AlbumId))
-            {
-                var goAlbumItem = new MenuFlyoutItem { Text = Loc.Get("GoToAlbum"), Icon = new FontIcon { Glyph = "\uE93C" } };
-                var albumId = row.Track.AlbumId;
-                goAlbumItem.Click += async (_, _) => await OpenAlbumDetailAsync(albumId);
-                flyout.Items.Add(goAlbumItem);
-            }
-        }
-
-        flyout.Items.Add(new MenuFlyoutSeparator());
-
-        var playlistSub = new MenuFlyoutSubItem { Text = Loc.Get("AddToPlaylist"), Icon = new FontIcon { Glyph = "\uE90B" } };
-        var lists = _cache.GetMirrorPlaylists();
-
-        if (lists.Count == 0)
-        {
-            playlistSub.Items.Add(new MenuFlyoutItem { Text = Loc.Get("EmptyPlaylists"), IsEnabled = false });
-        }
-        else
-        {
-            foreach (var p in lists)
-            {
-                var pItem = new MenuFlyoutItem { Text = p.Name };
-                pItem.Click += async (_, _) => await AddTrackToPlaylistAsync(p, trackId);
-                playlistSub.Items.Add(pItem);
-            }
-        }
-        flyout.Items.Add(playlistSub);
-
-        if (_activeNav == "playlists" && _openedPlaylist is not null && row.RemoveFromPlaylistVisibility == Visibility.Visible)
-        {
-            flyout.Items.Add(new MenuFlyoutSeparator());
-            var expectedPlaylistId = _openedPlaylist.Id;
-            var removeItem = new MenuFlyoutItem { Text = Loc.Get("RemoveFromPlaylist"), Icon = new FontIcon { Glyph = "\uE74D" } };
-            removeItem.Click += async (_, _) =>
-            {
-                if (_openedPlaylist?.Id != expectedPlaylistId) return;
-                _playlistReorderTimer.Stop();
-                _pendingReorderPlaylistId = null;
-                _pendingReorderTrackIds = null;
-                if (_playlistDetailTracks.Contains(row))
-                {
-                    _suppressPlaylistReorder = true;
-                    _playlistDetailTracks.Remove(row);
-                    for (var i = 0; i < _playlistDetailTracks.Count; i++)
-                    {
-                        _playlistDetailTracks[i].IndexNumber = i + 1;
-                    }
-                    _suppressPlaylistReorder = false;
-                    await PersistPlaylistOrderAsync();
-                    PlaylistDetailEmptyText.Visibility = _playlistDetailTracks.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-                }
-            };
-            flyout.Items.Add(removeItem);
-        }
-
-        try
-        {
-            if (btn.IsLoaded) flyout.ShowAt(btn);
-        }
-        catch
-        {
-            // Ignore flyout race when container is recycled during scroll.
-        }
-    }
-
-    private async Task AddTrackToPlaylistAsync(PlaylistDto p, string trackId)
-    {
-        try
-        {
-            var detail = await _api.GetPlaylistAsync(p.Id);
-            var ids = detail.Tracks.Select(t => t.Id).ToList();
-            if (!ids.Contains(trackId)) ids.Add(trackId);
-            await _api.ReplacePlaylistTracksAsync(p.Id, ids);
-            _cache.ReplaceLocalPlaylistTracks(p.Id, ids);
-            ShowStatus($"Added to \"{p.Name}\".", InfoBarSeverity.Success);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            SetOfflineState(true);
-            var detail = _cache.GetMirrorPlaylistDetail(p.Id);
-            if (detail is null || !_cache.IsPlaylistCompleteLocally(p.Id, p.TrackCount))
-            {
-                ShowStatus("Open this playlist while online before editing it offline.", InfoBarSeverity.Warning);
-                return;
-            }
-            var ids = detail.Tracks.Select(t => t.Id).ToList();
-            if (!ids.Contains(trackId)) ids.Add(trackId);
-            _sync.QueuePlaylistReplaceTracks(p.Id, ids);
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private async void OnTrackItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is not TrackRowViewModel row) return;
-        var queue = sender is ListView lv && lv.ItemsSource is ObservableCollection<TrackRowViewModel> col
-            ? col.Select(r => r.Track).ToList()
-            : [row.Track];
-        await _player.PlayTrackAsync(row.Track, queue);
-    }
-
-    private void OnToggleQueueClick(object sender, RoutedEventArgs e)
-    {
-        QueueDrawer.Visibility = QueueDrawer.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
-        UpdateQueueToggleHighlight();
-        if (QueueDrawer.Visibility == Visibility.Visible) RefreshQueueUI();
-    }
-
-    private void OnCloseQueueClick(object sender, RoutedEventArgs e)
-    {
-        QueueDrawer.Visibility = Visibility.Collapsed;
-        UpdateQueueToggleHighlight();
-    }
-
-    private void UpdateQueueToggleHighlight()
-    {
-        var open = QueueDrawer.Visibility == Visibility.Visible;
-        QueueToggleBtn.Background = open ? GetThemeBrush("SubtleFillColorSecondaryBrush") : new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        QueueToggleIcon.Foreground = GetThemeBrush(open ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
-    }
-
-    private async void OnOpenCurrentArtistClick(object sender, RoutedEventArgs e)
-    {
-        var artistId = _player.CurrentTrack?.ArtistId;
-        if (!string.IsNullOrEmpty(artistId)) await OpenArtistDetailAsync(artistId);
-    }
-
-    private async void OnFsArtistClick(object sender, RoutedEventArgs e)
-    {
-        var artistId = _player.CurrentTrack?.ArtistId;
-        if (string.IsNullOrEmpty(artistId)) return;
-        _fsIdleTimer.Stop();
-        FullscreenOverlay.Visibility = Visibility.Collapsed;
-        if (_interop.IsFullScreen) SetWindowFullScreen(false);
-        await OpenArtistDetailAsync(artistId);
-    }
-
-    private void OnClearQueueClick(object sender, RoutedEventArgs e) => _player.ClearQueue();
-
-    private async void OnQueueItemClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is QueueItemViewModel item) await _player.PlayQueueIndexAsync(item.QueueIndex);
-    }
-
-    private void OnRemoveQueueItemClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is Button btn && btn.Tag is int idx) _player.RemoveFromQueue(idx);
-    }
-
-    private void OnQueueItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        if (_suppressQueueReorder) return;
-        if (e.Action == NotifyCollectionChangedAction.Remove && e.OldItems?.Count == 1)
-        {
-            // Store pending drag source index when WinUI splits drag-reorder into Remove + Add.
-            _pendingDragFromIdx = e.OldStartingIndex;
-        }
-        else if (e.Action == NotifyCollectionChangedAction.Add && _pendingDragFromIdx >= 0)
-        {
-            var from = _pendingDragFromIdx;
-            _pendingDragFromIdx = -1;
-            var to = e.NewStartingIndex;
-            if (from != to)
-            {
-                DispatcherQueue.TryEnqueue(() => _player.MoveQueueItem(from, to));
-            }
-        }
-    }
-
-    private int _pendingDragFromIdx = -1;
-
-    private void RefreshQueueUI()
-    {
-        _suppressQueueReorder = true;
-        _pendingDragFromIdx = -1;
-        try
-        {
-            _queueItems.Clear();
-            var list = _player.Queue;
-            var currentIdx = _player.CurrentIndex;
-            for (var i = 0; i < list.Count; i++)
-            {
-                _queueItems.Add(new QueueItemViewModel(list[i], i, i == currentIdx));
-            }
-            QueueEmptyText.Visibility = _queueItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            UpdateShuffleAndRepeatUI();
-        }
-        finally
-        {
-            _suppressQueueReorder = false;
-        }
-    }
-
-    private void OnToggleShuffleClick(object sender, RoutedEventArgs e)
-    {
-        _player.SetShuffle(!_player.IsShuffleEnabled);
-        UpdateShuffleAndRepeatUI();
-    }
-
-    private void OnCycleRepeatClick(object sender, RoutedEventArgs e)
-    {
-        _player.CycleRepeatMode();
-        UpdateShuffleAndRepeatUI();
-    }
-
-    private void UpdateShuffleAndRepeatUI()
-    {
-        var activeBg = GetThemeBrush("SubtleFillColorSecondaryBrush");
-        var transparentBg = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        var fsWhite = new SolidColorBrush(Microsoft.UI.Colors.White);
-        var fsMuted = new SolidColorBrush(global::Windows.UI.Color.FromArgb(180, 255, 255, 255));
-        var fsActiveBg = new SolidColorBrush(global::Windows.UI.Color.FromArgb(46, 255, 255, 255));
-
-        var shuffleBrush = GetThemeBrush(_player.IsShuffleEnabled ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
-        BarShuffleIcon.Foreground = shuffleBrush;
-        BarShuffleBtn.Background = _player.IsShuffleEnabled ? activeBg : transparentBg;
-        FsShuffleIcon.Foreground = _player.IsShuffleEnabled ? fsWhite : fsMuted;
-        FsShuffleBtn.Background = _player.IsShuffleEnabled ? fsActiveBg : transparentBg;
-
-        var mode = _player.RepeatMode;
-        var repeatGlyph = mode == QueueRepeatMode.One ? "\uE8ED" : "\uE8EE";
-        var repeatBrush = GetThemeBrush(mode == QueueRepeatMode.Off ? "TextFillColorSecondaryBrush" : "AccentTextFillColorPrimaryBrush");
-        BarRepeatIcon.Glyph = repeatGlyph;
-        BarRepeatIcon.Foreground = repeatBrush;
-        BarRepeatBtn.Background = mode == QueueRepeatMode.Off ? transparentBg : activeBg;
-        FsRepeatIcon.Glyph = repeatGlyph;
-        FsRepeatIcon.Foreground = mode == QueueRepeatMode.Off ? fsMuted : fsWhite;
-        FsRepeatBtn.Background = mode == QueueRepeatMode.Off ? transparentBg : fsActiveBg;
-    }
-
-    private async void OnToggleLikeClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn || btn.Tag is not string trackId) return;
-        var existing = FindTrackRow(trackId);
-        if (existing is null) return;
-        await ToggleLikeAsync(trackId, !existing.IsLiked);
-    }
-
-    private async void OnToggleCurrentLikeClick(object sender, RoutedEventArgs e)
-    {
-        var current = _player.CurrentTrack;
-        if (current is null) return;
-        await ToggleLikeAsync(current.Id, !current.IsLiked);
-    }
-
-    private async Task ToggleLikeAsync(string trackId, bool nextLiked)
-    {
-        try
-        {
-            await _api.SetLikeAsync(trackId, nextLiked);
-            _cache.SetLocalLike(trackId, nextLiked);
-            ApplyLikeVisual(trackId, nextLiked);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            SetOfflineState(true);
-            _sync.QueueLike(trackId, nextLiked);
-            ApplyLikeVisual(trackId, nextLiked);
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-    }
-
-    private void ApplyLikeVisual(string trackId, bool nextLiked)
-    {
-        foreach (var col in AllTrackCollections())
-        {
-            foreach (var row in col.Where(r => r.Id == trackId)) row.IsLiked = nextLiked;
-        }
-        var queueTrack = _player.Queue.FirstOrDefault(t => t.Id == trackId);
-        if (queueTrack is not null)
-        {
-            _player.SyncTrackMetadata(queueTrack with { IsLiked = nextLiked });
-        }
-        if (_player.CurrentTrack?.Id == trackId)
-        {
-            BarLikeIcon.Glyph = nextLiked ? "\uEB52" : "\uEB51";
-            BarLikeIcon.Foreground = GetThemeBrush(nextLiked ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
-        }
-    }
-
-    private async void OnTogglePinClick(object sender, RoutedEventArgs e)
-    {
-        if (sender is not Button btn || btn.Tag is not string trackId) return;
-        var row = FindTrackRow(trackId);
-        if (row is null || !_pinningTrackIds.Add(trackId)) return;
-
-        try
-        {
-            var cached = _cache.GetValidTrack(row.Id, row.Track.ContentEtag, allowStalePinned: true);
-            bool pinned;
-            if (cached?.IsPinned == true)
-            {
-                _cache.SetPinned(row.Id, false);
-                pinned = false;
-                ShowStatus($"Unpinned \"{row.Title}\" from offline cache.", InfoBarSeverity.Informational);
-            }
-            else
-            {
-                await _cache.DownloadTrackAsync(
-                    _api.HttpClient,
-                    _api.GetStreamUri(row.Id),
-                    row.Track,
-                    isPinned: true,
-                    _player.MaxAutoCacheBytes);
-                pinned = true;
-                ShowStatus($"Saved \"{row.Title}\" offline.", InfoBarSeverity.Success);
-            }
-
-            foreach (var col in AllTrackCollections())
-            {
-                foreach (var item in col.Where(r => r.Id == trackId)) item.IsPinned = pinned;
-            }
-            if (_activeNav == "downloads") LoadDownloadsView();
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
-        finally
-        {
-            _pinningTrackIds.Remove(trackId);
-        }
-    }
-
-    private void SetWindowFullScreen(bool enable)
-    {
-        var isFull = _interop.SetFullScreen(enable);
-        FsCloseBtn.Margin = isFull ? new Thickness(0, 20, 28, 0) : new Thickness(0, 48, 28, 0);
-        AppTitleBar.Visibility = isFull ? Visibility.Collapsed : Visibility.Visible;
-    }
-
-    private void OnFsLeftPointerEntered(object sender, PointerRoutedEventArgs e)
-    {
-        _fsPointerInside = true;
-        SetFsControlsVisible(true);
-        _fsIdleTimer.Stop();
-        _fsIdleTimer.Start();
-    }
-
-    private void OnFsLeftPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (!_fsPointerInside) _fsPointerInside = true;
-        SetFsControlsVisible(true);
-        _fsIdleTimer.Stop();
-        _fsIdleTimer.Start();
-    }
-
-    private void OnFsLeftPointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        _fsPointerInside = false;
-        _fsIdleTimer.Stop();
-        if (!_fsComboOpen && !_isUserSeeking)
-        {
-            SetFsControlsVisible(false);
-        }
-    }
-
-    private void OnFsComboDropDownOpened(object? sender, object e)
-    {
-        _fsComboOpen = true;
-        _fsIdleTimer.Stop();
-        SetFsControlsVisible(true);
-    }
-
-    private void OnFsComboDropDownClosed(object? sender, object e)
-    {
-        _fsComboOpen = false;
-        if (_fsPointerInside)
-        {
-            _fsIdleTimer.Stop();
-            _fsIdleTimer.Start();
-        }
-        else
-        {
-            SetFsControlsVisible(false);
-        }
-    }
-
-    private void OnFsLeftTapped(object sender, TappedRoutedEventArgs e)
-    {
-        SetFsControlsVisible(true);
-        _fsIdleTimer.Stop();
-        _fsIdleTimer.Start();
-    }
-
-    private void OnFsLeftGotFocus(object sender, RoutedEventArgs e)
-    {
-        SetFsControlsVisible(true);
-        _fsIdleTimer.Stop();
-        _fsIdleTimer.Start();
-    }
-
-    private void OnFsLyricsListViewSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        var pad = Math.Clamp(e.NewSize.Height / 2.0, 48.0, 320.0);
-        FsLyricsListView.Padding = new Thickness(0, pad, 0, pad);
-    }
-
-    private void SetFsControlsVisible(bool visible)
-    {
-        float shiftY = 0;
-        if (visible && FsLeftBlock.RowDefinitions.Count == 3)
-        {
-            var topSpace = FsLeftBlock.RowDefinitions[0].ActualHeight;
-            var bottomSpace = FsLeftBlock.RowDefinitions[2].ActualHeight;
-            var needed = FsControlsArea.ActualHeight + 20;
-            if (bottomSpace > 0 && needed > bottomSpace)
-            {
-                // Clamp upward shift so the cover is never pushed above y = 0 at short window heights.
-                var maxShift = Math.Max(0, topSpace);
-                shiftY = -(float)Math.Ceiling(Math.Min(needed - bottomSpace, maxShift));
-            }
-        }
-
-        FsHeroArea.Translation = new System.Numerics.Vector3(0, shiftY, 0);
-        FsControlsArea.Translation = new System.Numerics.Vector3(0, shiftY, 0);
-        FsControlsArea.Opacity = visible ? 1.0 : 0.0;
-        FsControlsArea.IsHitTestVisible = visible;
-    }
-
-    private void OnOpenFullscreenClick(object sender, RoutedEventArgs e)
-    {
-        if (_player.CurrentTrack is null) return;
-        FullscreenOverlay.Visibility = Visibility.Visible;
-        UpdateFsCoverSize();
-        SetFsControlsVisible(false);
-        ScrollToActiveLyric(force: true);
-    }
-
-    private void OnCloseFullscreenClick(object sender, RoutedEventArgs e)
-    {
-        _fsIdleTimer.Stop();
-        FullscreenOverlay.Visibility = Visibility.Collapsed;
-        if (_interop.IsFullScreen) SetWindowFullScreen(false);
-    }
-
-    private void ApplyFullscreenPalette(BackdropPalette palette)
-    {
-        FsBgStopTop.Color = palette.Top;
-        FsBgStopBottom.Color = palette.Bottom;
-    }
-
-    private async void OnPlayerTrackChanged(TrackDto? track)
-    {
-        foreach (var col in AllTrackCollections())
-        {
-            foreach (var row in col) row.IsCurrent = track is not null && row.Id == track.Id;
-        }
-
-        if (track is null)
-        {
-            NowPlayingTitle.Text = Loc.Get("NothingPlaying");
-            NowPlayingArtist.Text = Loc.Get("SelectTrack");
-            BarQualityBadge.Visibility = Visibility.Collapsed;
-            FsQualityBadge.Visibility = Visibility.Collapsed;
-            FsTitleText.Text = string.Empty;
-            FsArtistText.Text = string.Empty;
-            FsAlbumText.Text = string.Empty;
-            BarCoverImage.Source = null;
-            FsCoverImage.Source = null;
-            BarNoCoverIcon.Visibility = Visibility.Visible;
-            FsNoCoverIcon.Visibility = Visibility.Visible;
-            ApplyFullscreenPalette(CoverColorExtractor.Default);
-            _lyricsCts?.Cancel();
-            _lyricLines.Clear();
-            _parsedLyrics = new ParsedLyrics(false, []);
-            _lyricsTrackId = null;
-            _lyricsRawText = null;
-            _activeLyricIdx = -1;
-            _showLyricsTranslation = false;
-            _showLyricsRomanization = false;
-            FsTranslateButton.IsEnabled = false;
-            FsRomanizeButton.IsEnabled = false;
-            FsTranslateButton.Content = Loc.Get("Translate");
-            FsRomanizeButton.Content = Loc.Get("Romanize");
-            FsLyricsEmptyText.Visibility = Visibility.Collapsed;
-            _tray.UpdateTooltip("MWL Music");
-            return;
-        }
-
-        NowPlayingTitle.Text = track.Title;
-        NowPlayingArtist.Text = track.ArtistName;
-        var quality = AudioQualityFormatter.FormatFullBadge(track);
-        BarQualityText.Text = AudioQualityFormatter.FormatCompactBadge(track);
-        BarQualityBadge.Visibility = string.IsNullOrEmpty(BarQualityText.Text) ? Visibility.Collapsed : Visibility.Visible;
-        ToolTipService.SetToolTip(BarQualityBadge, quality);
-
-        FsQualityText.Text = quality;
-        FsQualityBadge.Visibility = string.IsNullOrEmpty(quality) ? Visibility.Collapsed : Visibility.Visible;
-
-        BarLikeIcon.Glyph = track.IsLiked ? "\uEB52" : "\uEB51";
-        BarLikeIcon.Foreground = GetThemeBrush(track.IsLiked ? "AccentTextFillColorPrimaryBrush" : "TextFillColorSecondaryBrush");
-
-        FsTitleText.Text = track.Title;
-        FsArtistText.Text = track.ArtistName;
-        FsAlbumText.Text = track.AlbumTitle;
-        _tray.UpdateTooltip($"{track.Title} — {track.ArtistName}");
-
-        _ = LoadLyricsForTrackAsync(track);
-
-        try
-        {
-            var thumbPath = await _covers.GetCachedOrFetchTrackCoverPathAsync(track.Id, track.CoverHash, "thumb");
-            if (_player.CurrentTrack?.Id == track.Id)
-            {
-                if (thumbPath is not null)
-                {
-                    BarCoverImage.Source = CoverLoaderService.CreateBitmapFromFile(thumbPath, decodePixelWidth: 48);
-                    BarNoCoverIcon.Visibility = Visibility.Collapsed;
-                    _player.UpdateSmtcThumbnail(thumbPath);
-                }
-                else
-                {
-                    BarCoverImage.Source = null;
-                    BarNoCoverIcon.Visibility = Visibility.Visible;
-                }
-            }
-        }
-        catch
-        {
-            if (_player.CurrentTrack?.Id == track.Id)
-            {
-                BarCoverImage.Source = null;
-                BarNoCoverIcon.Visibility = Visibility.Visible;
-            }
-        }
-
-        try
-        {
-            var fullPath = await _covers.GetCachedOrFetchTrackCoverPathAsync(track.Id, track.CoverHash, "full");
-            if (_player.CurrentTrack?.Id == track.Id)
-            {
-                if (fullPath is not null)
-                {
-                    var full = CoverLoaderService.CreateBitmapFromFile(fullPath, decodePixelWidth: 336);
-                    FsCoverImage.Source = full;
-                    FsNoCoverIcon.Visibility = Visibility.Collapsed;
-                    var palette = await CoverColorExtractor.ExtractAsync(fullPath);
-                    if (_player.CurrentTrack?.Id == track.Id)
-                    {
-                        ApplyFullscreenPalette(palette);
-                    }
-                }
-                else
-                {
-                    FsCoverImage.Source = null;
-                    FsNoCoverIcon.Visibility = Visibility.Visible;
-                    ApplyFullscreenPalette(CoverColorExtractor.Default);
-                }
-            }
-        }
-        catch
-        {
-            if (_player.CurrentTrack?.Id == track.Id)
-            {
-                FsCoverImage.Source = null;
-                FsNoCoverIcon.Visibility = Visibility.Visible;
-                ApplyFullscreenPalette(CoverColorExtractor.Default);
-            }
-        }
-    }
-
-    private async Task LoadLyricsForTrackAsync(TrackDto track)
-    {
-        if (_lyricsTrackId == track.Id) return;
-        _lyricsTrackId = track.Id;
-
-        _lyricsCts?.Cancel();
-        _lyricsCts?.Dispose();
-        _lyricsCts = new CancellationTokenSource();
-        var ct = _lyricsCts.Token;
-
-        _lyricLines.Clear();
-        _parsedLyrics = new ParsedLyrics(false, []);
-        _lyricsRawText = null;
-        _activeLyricIdx = -1;
-        _showLyricsTranslation = false;
-        _showLyricsRomanization = false;
-        FsTranslateButton.IsEnabled = false;
-        FsRomanizeButton.IsEnabled = false;
-        FsTranslateButton.Content = Loc.Get("Translate");
-        FsRomanizeButton.Content = Loc.Get("Romanize");
-        FsLyricsEmptyText.Visibility = Visibility.Collapsed;
-
-        string? content = null;
-        try
-        {
-            var res = await _api.GetLyricsAsync(track.Id, ct);
-            if (ct.IsCancellationRequested || _player.CurrentTrack?.Id != track.Id) return;
-            _cache.PutLyrics(track.Id, res.Content, res.IsSynced);
-            content = res.Content;
-        }
-        catch (OperationCanceledException)
-        {
-            if (_lyricsTrackId == track.Id) _lyricsTrackId = null;
-            return;
-        }
-        catch
-        {
-            var cached = _cache.GetLyrics(track.Id);
-            if (cached is not null && !ct.IsCancellationRequested && _player.CurrentTrack?.Id == track.Id)
-            {
-                content = cached.Value.Content;
-            }
-            else if (!ct.IsCancellationRequested && _lyricsTrackId == track.Id)
-            {
-                // Allow retry on replay when network fetch failed with no cache.
-                _lyricsTrackId = null;
-            }
-        }
-
-        if (ct.IsCancellationRequested || _player.CurrentTrack?.Id != track.Id) return;
-        _lyricsRawText = content;
-        _parsedLyrics = LrcParser.Parse(content);
-
-        FsLyricsListView.IsItemClickEnabled = _parsedLyrics.IsSynced;
-        FsLyricsListView.ItemContainerStyle = _parsedLyrics.IsSynced
-            ? _defaultLyricContainerStyle
-            : _staticLyricContainerStyle;
-
-        for (var i = 0; i < _parsedLyrics.Lines.Count; i++)
-        {
-            var line = _parsedLyrics.Lines[i];
-            var vm = new LyricLineViewModel(i, line.Time, line.Text, _parsedLyrics.IsSynced);
-            if (_parsedLyrics.IsSynced) vm.SetDistance(i + 1);
-            _lyricLines.Add(vm);
-        }
-
-        FsLyricsEmptyText.Visibility = _lyricLines.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        FsTranslateButton.IsEnabled = _lyricLines.Count > 0;
-        FsRomanizeButton.IsEnabled = _lyricLines.Count > 0;
-    }
-
-    private void OnTranslateLangChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (FsTranslateLangBox.SelectedItem is not ComboBoxItem item || item.Tag is not string lang) return;
-        if (_settings.Data.TranslateTargetLang == lang) return;
-
-        _settings.Data.TranslateTargetLang = lang;
-        _settings.Save();
-        foreach (var line in _lyricLines)
-        {
-            line.TranslatedText = null;
-            line.ShowTranslation = false;
-        }
-        _showLyricsTranslation = false;
-        FsTranslateButton.Content = Loc.Get("Translate");
-
-        _translatedArtistBio = null;
-        _showingTranslatedArtistBio = false;
-        var bioEn = _openedArtistInfo?.BioEn ?? _openedArtist?.BioEn;
-        if (!string.IsNullOrWhiteSpace(bioEn))
-        {
-            ArtistBioText.Text = bioEn;
-            ArtistBioTranslateBtn.Content = Loc.Get("Translate");
-        }
-    }
-
-    private async void OnToggleLyricsTranslationClick(object sender, RoutedEventArgs e)
-    {
-        if (_lyricLines.Count == 0 || _isTranslatingLyrics) return;
-
-        if (_lyricLines.Any(l => !string.IsNullOrWhiteSpace(l.TranslatedText)))
-        {
-            _showLyricsTranslation = !_showLyricsTranslation;
-            foreach (var l in _lyricLines) l.ShowTranslation = _showLyricsTranslation;
-            FsTranslateButton.Content = _showLyricsTranslation ? Loc.Get("HideTranslation") : Loc.Get("Translate");
-            return;
-        }
-
-        var trackId = _player.CurrentTrack?.Id;
-        if (trackId is null) return;
-        var ct = _lyricsCts?.Token ?? CancellationToken.None;
-
-        _isTranslatingLyrics = true;
-        FsTranslateButton.IsEnabled = false;
-        try
-        {
-            var targetLang = _settings.Data.TranslateTargetLang;
-            var batch = TranslationAligner.Prepare(_lyricLines.Select(l => l.Text).ToList());
-            if (batch.OriginalIndices.Count == 0) return;
-
-            var cached = _cache.GetTranslation(batch.PayloadText, targetLang);
-            var translated = cached ?? await _api.TranslateAsync(batch.PayloadText, targetLang, ct);
-            if (ct.IsCancellationRequested || _player.CurrentTrack?.Id != trackId || _settings.Data.TranslateTargetLang != targetLang) return;
-
-            if (cached is null)
-            {
-                _cache.PutTranslation(batch.PayloadText, targetLang, translated);
-            }
-
-            var aligned = TranslationAligner.Align(_lyricLines.Count, batch, translated);
-            for (var i = 0; i < _lyricLines.Count; i++)
-            {
-                _lyricLines[i].TranslatedText = aligned[i];
-                _lyricLines[i].ShowTranslation = true;
-            }
-            _showLyricsTranslation = true;
-            FsTranslateButton.Content = Loc.Get("HideTranslation");
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (!ct.IsCancellationRequested && _player.CurrentTrack?.Id == trackId)
-            {
-                ShowStatus($"Translation failed: {ex.Message}", InfoBarSeverity.Error);
-            }
-        }
-        finally
-        {
-            _isTranslatingLyrics = false;
-            FsTranslateButton.IsEnabled = _lyricLines.Count > 0;
-        }
-    }
-
-    private async void OnToggleLyricsRomanizationClick(object sender, RoutedEventArgs e)
-    {
-        if (_lyricLines.Count == 0 || _isRomanizingLyrics) return;
-
-        if (_lyricLines.Any(l => !string.IsNullOrWhiteSpace(l.RomanizedText)))
-        {
-            _showLyricsRomanization = !_showLyricsRomanization;
-            foreach (var l in _lyricLines) l.ShowRomanization = _showLyricsRomanization;
-            FsRomanizeButton.Content = _showLyricsRomanization ? Loc.Get("HideRomanization") : Loc.Get("Romanize");
-            return;
-        }
-
-        var trackId = _player.CurrentTrack?.Id;
-        if (trackId is null) return;
-        var ct = _lyricsCts?.Token ?? CancellationToken.None;
-
-        _isRomanizingLyrics = true;
-        FsRomanizeButton.IsEnabled = false;
-        try
-        {
-            var sourceLines = _lyricLines.Select(l => l.Text).ToList();
-            var batch = TranslationAligner.Prepare(sourceLines);
-            if (batch.OriginalIndices.Count == 0) return;
-
-            var cached = _cache.GetTranslation(batch.PayloadText, Romanizer.CacheLangKey);
-            string? romanized = cached;
-            var shouldCache = false;
-
-            if (romanized is null)
-            {
-                try
-                {
-                    romanized = await _api.RomanizeAsync(batch.PayloadText, ct);
-                    shouldCache = !string.IsNullOrWhiteSpace(romanized);
-                }
-                catch (MwlApiException ex) when (ex.StatusCode == 404)
-                {
-                    // Fallback for older server deployments without /api/v1/romanize.
-                    try
-                    {
-                        romanized = await Romanizer.RomanizeViaTranslateEndpointAsync(batch.PayloadText, ct);
-                        shouldCache = !string.IsNullOrWhiteSpace(romanized);
-                    }
-                    catch (Exception fallbackEx) when (OfflineSyncService.IsNetworkError(fallbackEx))
-                    {
-                        romanized = Romanizer.RomanizeOffline(batch.PayloadText);
-                    }
-                }
-                catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-                {
-                    romanized = Romanizer.RomanizeOffline(batch.PayloadText);
-                }
-            }
-
-            if (ct.IsCancellationRequested || _player.CurrentTrack?.Id != trackId) return;
-
-            if (shouldCache && !string.IsNullOrWhiteSpace(romanized))
-            {
-                _cache.PutTranslation(batch.PayloadText, Romanizer.CacheLangKey, romanized);
-            }
-
-            var aligned = TranslationAligner.Align(_lyricLines.Count, batch, romanized ?? string.Empty);
-            for (var i = 0; i < _lyricLines.Count; i++)
-            {
-                var candidate = aligned[i]?.Trim();
-                var original = _lyricLines[i].Text.Trim();
-                var isDuplicate = !string.IsNullOrEmpty(candidate)
-                    && string.Equals(candidate, original, StringComparison.OrdinalIgnoreCase);
-                _lyricLines[i].RomanizedText = isDuplicate ? null : candidate;
-                _lyricLines[i].ShowRomanization = true;
-            }
-            _showLyricsRomanization = true;
-            FsRomanizeButton.Content = Loc.Get("HideRomanization");
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (Exception ex)
-        {
-            if (!ct.IsCancellationRequested && _player.CurrentTrack?.Id == trackId)
-            {
-                ShowStatus($"Romanization failed: {ex.Message}", InfoBarSeverity.Error);
-            }
-        }
-        finally
-        {
-            _isRomanizingLyrics = false;
-            FsRomanizeButton.IsEnabled = _lyricLines.Count > 0;
-        }
-    }
-
-    private void OnLyricLineClick(object sender, ItemClickEventArgs e)
-    {
-        if (e.ClickedItem is LyricLineViewModel line && line.IsSynced)
-        {
-            _player.Seek(line.Time);
-        }
-    }
-
-    private void OnProgressTick(object? sender, object e)
-    {
-        var track = _player.CurrentTrack;
-        if (track is null) return;
-
-        var pos = _player.Position;
-        var dur = _player.Duration;
-        if (!_isUserSeeking)
-        {
-            _isUpdatingSeek = true;
-            try
-            {
-                if (dur > TimeSpan.Zero && double.IsFinite(dur.TotalSeconds))
-                {
-                    SeekSlider.Maximum = dur.TotalSeconds;
-                    SeekSlider.Value = Math.Clamp(pos.TotalSeconds, 0, dur.TotalSeconds);
-                    FsSeekSlider.Maximum = dur.TotalSeconds;
-                    FsSeekSlider.Value = Math.Clamp(pos.TotalSeconds, 0, dur.TotalSeconds);
-                    var durText = TrackRowViewModel.FormatTime(dur);
-                    TotalTimeText.Text = durText;
-                    FsTotalTimeText.Text = durText;
-                    _player.UpdateSmtcTimeline(pos, dur);
-                }
-                var posText = TrackRowViewModel.FormatTime(pos);
-                CurrentTimeText.Text = posText;
-                FsCurrentTimeText.Text = posText;
-            }
-            finally
-            {
-                _isUpdatingSeek = false;
-            }
-        }
-
-        if (_parsedLyrics.IsSynced && _lyricLines.Count > 0)
-        {
-            var nextIdx = LrcParser.FindActiveIndex(_parsedLyrics, pos);
-            if (nextIdx != _activeLyricIdx)
-            {
-                _activeLyricIdx = nextIdx;
-                for (var i = 0; i < _lyricLines.Count; i++)
-                {
-                    _lyricLines[i].SetDistance(_activeLyricIdx < 0 ? 1 + i : Math.Abs(i - _activeLyricIdx));
-                }
-                if (_activeLyricIdx >= 0 && _activeLyricIdx < _lyricLines.Count)
-                {
-                    ScrollToActiveLyric(force: false);
-                }
-            }
-        }
-    }
-
-    private void ScrollToActiveLyric(bool force)
-    {
-        if (FullscreenOverlay.Visibility != Visibility.Visible) return;
-        if (!force && DateTimeOffset.UtcNow < _manualScrollUntil) return;
-        if (_activeLyricIdx < 0 || _activeLyricIdx >= _lyricLines.Count) return;
-
-        var item = _lyricLines[_activeLyricIdx];
-        if (FsLyricsListView.ContainerFromIndex(_activeLyricIdx) is FrameworkElement container
-            && FindDescendant<ScrollViewer>(FsLyricsListView) is { } sv)
-        {
-            try
-            {
-                var pt = container.TransformToVisual(sv).TransformPoint(new global::Windows.Foundation.Point(0, 0));
-                var target = Math.Max(0, sv.VerticalOffset + pt.Y - (sv.ViewportHeight / 2) + (container.ActualHeight / 2));
-                sv.ChangeView(null, target, null, disableAnimation: false);
-                return;
-            }
-            catch
-            {
-                // Fallback when container is not yet measured.
-            }
-        }
-        FsLyricsListView.ScrollIntoView(item, ScrollIntoViewAlignment.Default);
-    }
-
-    private void UpdatePlayPauseIcons(bool playing)
-    {
-        var glyph = playing ? "\uE769" : "\uE768";
-        PlayPauseIcon.Glyph = glyph;
-        FsPlayPauseIcon.Glyph = glyph;
-    }
-
-    private void OnPlayPauseClick(object sender, RoutedEventArgs e) => _player.TogglePlayPause();
-    private async void OnNextClick(object sender, RoutedEventArgs e) => await _player.NextAsync();
-    private async void OnPrevClick(object sender, RoutedEventArgs e) => await _player.PreviousAsync();
-
-    private void CommitSeekFromSlider(Slider slider, bool isFs)
-    {
-        if (!ReferenceEquals(_seekingSlider, slider)) return;
-        _seekingSlider = null;
-        if (double.IsFinite(slider.Value))
-        {
-            _player.Seek(TimeSpan.FromSeconds(slider.Value));
-        }
-        ResetFsIdleAfterSeek(isFs);
-    }
-
-    private void CancelSeekFromSlider(Slider slider, bool isFs)
-    {
-        if (!ReferenceEquals(_seekingSlider, slider)) return;
-        _seekingSlider = null;
-        ResetFsIdleAfterSeek(isFs);
-    }
-
-    private void ResetFsIdleAfterSeek(bool isFs)
-    {
-        if (isFs)
-        {
-            if (_fsPointerInside)
-            {
-                _fsIdleTimer.Stop();
-                _fsIdleTimer.Start();
-            }
-            else
-            {
-                SetFsControlsVisible(false);
-            }
-        }
-    }
-
-    private void OnSeekSliderReleased(object sender, PointerRoutedEventArgs e) => CommitSeekFromSlider(SeekSlider, isFs: false);
-    private void OnFsSeekSliderReleased(object sender, PointerRoutedEventArgs e) => CommitSeekFromSlider(FsSeekSlider, isFs: true);
-
-    private void OnSeekSliderValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
-    {
-        if (_isUpdatingSeek || _isUserSeeking || !double.IsFinite(e.NewValue)) return;
-        if (Math.Abs(e.NewValue - _player.Position.TotalSeconds) > 0.75)
-        {
-            _player.Seek(TimeSpan.FromSeconds(e.NewValue));
-        }
-    }
-
-    private void OnFsSeekSliderValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
-    {
-        if (_isUpdatingSeek || _isUserSeeking || !double.IsFinite(e.NewValue)) return;
-        if (Math.Abs(e.NewValue - _player.Position.TotalSeconds) > 0.75)
-        {
-            _player.Seek(TimeSpan.FromSeconds(e.NewValue));
-        }
-    }
-
-    private void OnVolumeChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)
-    {
-        if (_player is null || _isUpdatingVolume || !double.IsFinite(e.NewValue)) return;
-        _isUpdatingVolume = true;
-        try
-        {
-            var vol = Math.Clamp(e.NewValue / 100.0, 0.0, 1.0);
-            _player.Volume = vol;
-            _settings.Data.Volume = vol;
-            if (vol > 0.01)
-            {
-                _lastNonZeroVolume = vol;
-                _settings.Data.LastNonZeroVolume = vol;
-            }
-            VolumeSlider.Value = vol * 100.0;
-            FsVolumeSlider.Value = vol * 100.0;
-            UpdateVolumeIcons(vol);
-        }
-        finally
-        {
-            _isUpdatingVolume = false;
-        }
-    }
-
-    private void UpdateVolumeIcons(double vol)
-    {
-        var glyph = vol <= 0.001 ? "\uE74F" : vol < 0.5 ? "\uE993" : "\uE767";
-        VolumeIcon.Glyph = glyph;
-        FsVolumeIcon.Glyph = glyph;
-    }
-
-    private void OnToggleMuteClick(object sender, RoutedEventArgs e)
-    {
-        var next = _player.Volume > 0.001 ? 0.0 : _lastNonZeroVolume;
-        VolumeSlider.Value = next * 100.0;
-    }
-
-    private void PopulateTrackRows(ObservableCollection<TrackRowViewModel> target, IReadOnlyList<TrackDto> tracks, bool canRemoveFromPlaylist = false)
-    {
-        target.Clear();
-        AppendTrackRows(target, tracks, canRemoveFromPlaylist);
-    }
-
-    private void AppendTrackRows(ObservableCollection<TrackRowViewModel> target, IReadOnlyList<TrackDto> tracks, bool canRemoveFromPlaylist = false)
-    {
-        var pinnedIds = _cache.GetPinnedTrackIds();
-        var currentId = _player.CurrentTrack?.Id;
-        var baseIdx = target.Count;
-        for (var i = 0; i < tracks.Count; i++)
-        {
-            var t = tracks[i];
-            var row = new TrackRowViewModel(t, baseIdx + i + 1, pinnedIds.Contains(t.Id), currentId == t.Id, canRemoveFromPlaylist);
-            target.Add(row);
-            _ = LoadRowCoverAsync(row, t);
-        }
-    }
-
-    private void PopulateAlbumCards(ObservableCollection<AlbumCardViewModel> target, IReadOnlyList<AlbumDto> albums)
-    {
-        target.Clear();
-        foreach (var album in albums)
-        {
-            var card = new AlbumCardViewModel(album);
-            target.Add(card);
-            _ = LoadAlbumCardCoverAsync(card);
-        }
-    }
-
-    private void PopulateArtistCards(ObservableCollection<ArtistCardViewModel> target, IReadOnlyList<ArtistDto> artists)
-    {
-        target.Clear();
-        foreach (var artist in artists)
-        {
-            var card = new ArtistCardViewModel(artist);
-            target.Add(card);
-            _ = LoadArtistCardImageAsync(card);
-        }
-    }
-
-    private async Task LoadRowCoverAsync(TrackRowViewModel row, TrackDto track)
-    {
-        try
-        {
-            var path = await _covers.GetCachedOrFetchTrackCoverPathAsync(track.Id, track.CoverHash, "thumb");
-            if (path is not null)
-            {
-                DispatcherQueue.TryEnqueue(() => row.CoverImage = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 40));
-            }
-        }
-        catch { }
-    }
-
-    private async Task LoadAlbumCardCoverAsync(AlbumCardViewModel card)
-    {
-        try
-        {
-            var path = await _covers.GetCachedOrFetchAlbumCoverPathAsync(card.Id, card.Album.CoverHash, "thumb");
-            if (path is not null)
-            {
-                DispatcherQueue.TryEnqueue(() => card.CoverImage = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 152));
-            }
-        }
-        catch { }
-    }
-
-    private async Task LoadArtistCardImageAsync(ArtistCardViewModel card)
-    {
-        try
-        {
-            if (!string.IsNullOrWhiteSpace(card.Artist.ThumbUrl))
-            {
-                var path = await _covers.GetCachedOrFetchArtistImagePathAsync(card.Id, "thumb", card.Artist.ThumbUrl);
-                if (path is not null)
-                {
-                    DispatcherQueue.TryEnqueue(() => card.CoverImage = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 136));
-                    return;
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(card.Artist.CoverHash))
-            {
-                var coverPath = await _covers.GetCachedOrFetchArtistCoverPathAsync(card.Id, card.Artist.CoverHash, "thumb");
-                if (coverPath is not null)
-                {
-                    DispatcherQueue.TryEnqueue(() =>
-                    {
-                        if (card.CoverImage is null)
-                        {
-                            card.CoverImage = CoverLoaderService.CreateBitmapFromFile(coverPath, decodePixelWidth: 136);
-                        }
-                    });
-                }
-            }
-
-            if (_isOffline || _tokens.CurrentSession is null) return;
-            lock (_attemptedArtistInfoIds)
-            {
-                if (!_attemptedArtistInfoIds.Add(card.Id)) return;
-            }
-
-            await _artistInfoFetchLimiter.WaitAsync();
-            try
-            {
-                if (_isOffline || _tokens.CurrentSession is null) return;
-                var info = await _api.GetArtistInfoAsync(card.Id);
-                _cache.UpsertArtistInfo(info);
-                if (!string.IsNullOrWhiteSpace(info.ThumbUrl))
-                {
-                    var photoPath = await _covers.GetCachedOrFetchArtistImagePathAsync(card.Id, "thumb", info.ThumbUrl);
-                    if (photoPath is not null)
-                    {
-                        DispatcherQueue.TryEnqueue(() => card.CoverImage = CoverLoaderService.CreateBitmapFromFile(photoPath, decodePixelWidth: 136));
-                    }
-                }
-            }
-            finally
-            {
-                _artistInfoFetchLimiter.Release();
-            }
-        }
-        catch { }
+        dialog.RequestedTheme = RootGrid.RequestedTheme;
+        try { return await dialog.ShowAsync(); }
+        catch { return null; }
+        finally { _isDialogOpen = false; }
     }
 
     private static void UpdateEmptyState(bool isEmpty, FrameworkElement container, TextBlock textBlock, string message)
@@ -3341,8 +1964,12 @@ public sealed partial class MainWindow : Window
     private IEnumerable<ObservableCollection<TrackRowViewModel>> AllTrackCollections()
     {
         yield return _homeTracks;
+        yield return _homeBecauseTracks;
+        yield return _homeDiscoverTracks;
+        yield return _discoverTracks;
         yield return _tracks;
         yield return _searchTracks;
+        yield return _searchOnlineTracks;
         yield return _albumDetailTracks;
         yield return _artistDetailTracks;
         yield return _playlistDetailTracks;
@@ -3358,21 +1985,7 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
-    private static Brush GetThemeBrush(string key) =>
-        Application.Current.Resources.TryGetValue(key, out var val) && val is Brush brush
-            ? brush
-            : new SolidColorBrush(Microsoft.UI.Colors.Gray);
-
-    private void ShowAuthError(string message)
-    {
-        AuthErrorBar.Message = message;
-        AuthErrorBar.IsOpen = true;
-    }
-
-    private void ShowStatus(string message, InfoBarSeverity severity)
-    {
-        StatusBanner.Severity = severity;
-        StatusBanner.Message = message;
-        StatusBanner.IsOpen = true;
-    }
+    private static Brush GetThemeBrush(string key) => ThemeBrushes.Get(key);
+    private void ShowAuthError(string message) { AuthErrorBar.Message = message; AuthErrorBar.IsOpen = true; }
+    private void ShowStatus(string message, InfoBarSeverity severity) { StatusBanner.Severity = severity; StatusBanner.Message = message; StatusBanner.IsOpen = true; }
 }

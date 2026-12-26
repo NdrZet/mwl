@@ -318,7 +318,17 @@ public sealed class TrayIconService : IDisposable
     {
         try
         {
-            var dpi = GetDpiForSystem();
+            uint dpi = 0;
+            var taskbar = FindWindowW("Shell_TrayWnd", null);
+            if (taskbar != IntPtr.Zero)
+            {
+                var monitor = MonitorFromWindow(taskbar, MonitorDefaultToNearest);
+                if (monitor != IntPtr.Zero && GetDpiForMonitor(monitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX > 0)
+                {
+                    dpi = dpiX;
+                }
+            }
+            if (dpi == 0) dpi = GetDpiForSystem();
             if (dpi == 0) dpi = 96;
             var cx = GetSystemMetricsForDpi(SmCxSmIcon, dpi);
             var cy = GetSystemMetricsForDpi(SmCySmIcon, dpi);
@@ -332,6 +342,18 @@ public sealed class TrayIconService : IDisposable
         var fallbackY = GetSystemMetrics(SmCySmIcon);
         return (fallbackX > 0 ? fallbackX : 16, fallbackY > 0 ? fallbackY : 16);
     }
+
+    private const uint MonitorDefaultToNearest = 2;
+    private const int MdtEffectiveDpi = 0;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindowW(string lpClassName, string? lpWindowName);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(IntPtr hWnd);

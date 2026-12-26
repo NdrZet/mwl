@@ -4,14 +4,15 @@ using Windows.UI;
 
 namespace Mwl.Windows.Services;
 
-public sealed record BackdropPalette(Color Top, Color Bottom, Color ControlSurface);
+public sealed record BackdropPalette(Color Top, Color Bottom, Color ControlSurface, Color Accent);
 
 public static class CoverColorExtractor
 {
     public static readonly BackdropPalette Default = new(
         Color.FromArgb(255, 34, 34, 40),
         Color.FromArgb(255, 18, 18, 22),
-        Color.FromArgb(46, 255, 255, 255));
+        Color.FromArgb(46, 255, 255, 255),
+        Color.FromArgb(255, 100, 116, 139));
 
     public static async Task<BackdropPalette> ExtractAsync(string? localPath)
     {
@@ -66,8 +67,9 @@ public static class CoverColorExtractor
 
             var top = HslToRgb(h, Math.Clamp(s * 0.9, 0.22, 0.58), 0.23);
             var bottom = HslToRgb(h, Math.Clamp(s * 0.85, 0.20, 0.54), 0.14);
+            var accent = HslToRgb(h, Math.Clamp(s * 1.05, 0.28, 0.72), 0.52);
             var ctrl = Color.FromArgb(42, 255, 255, 255);
-            return new BackdropPalette(top, bottom, ctrl);
+            return new BackdropPalette(top, bottom, ctrl, accent);
         }
         catch
         {

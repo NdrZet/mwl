@@ -8,7 +8,13 @@ public static partial class LrcParser
     [GeneratedRegex(@"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")]
     private static partial Regex TimestampRegex();
 
-    [GeneratedRegex(@"^\[(ar|ti|al|au|by|length|re|ve|id):.*\]$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"<\d{1,3}:[0-5]\d(?:[.:]\d{1,3})?>")]
+    private static partial Regex WordTimestampRegex();
+
+    [GeneratedRegex(@"[ \t]{2,}")]
+    private static partial Regex MultiSpaceRegex();
+
+    [GeneratedRegex(@"^\[(ar|ti|al|au|by|length|re|ve|id|la|tl|lang|tool|total):.*\]$", RegexOptions.IgnoreCase)]
     private static partial Regex MetaTagRegex();
 
     [GeneratedRegex(@"^\[offset:\s*([+-]?\d+)\s*\]$", RegexOptions.IgnoreCase)]
@@ -52,7 +58,11 @@ public static partial class LrcParser
             var matches = TimestampRegex().Matches(trimmed);
             if (matches.Count > 0)
             {
-                var text = TimestampRegex().Replace(trimmed, string.Empty).Trim();
+                var withoutLineTs = TimestampRegex().Replace(trimmed, string.Empty);
+                var hadWordTs = WordTimestampRegex().IsMatch(withoutLineTs);
+                var text = hadWordTs
+                    ? MultiSpaceRegex().Replace(WordTimestampRegex().Replace(withoutLineTs, " "), " ").Trim()
+                    : withoutLineTs.Trim();
                 foreach (Match m in matches)
                 {
                     var minutes = long.Parse(m.Groups[1].Value);

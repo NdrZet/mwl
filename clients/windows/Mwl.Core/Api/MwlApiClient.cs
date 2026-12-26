@@ -15,7 +15,11 @@ public sealed class MwlApiClient : IDisposable
     {
         _baseUrl = AuthTokenManager.NormalizeBaseUrl(baseUrl);
         _tokens = tokens;
-        var handler = new AuthDelegatingHandler(tokens, innerHandler ?? new SocketsHttpHandler());
+        var transport = innerHandler ?? new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        var handler = new AuthDelegatingHandler(tokens, transport);
         _http = new HttpClient(handler)
         {
             Timeout = TimeSpan.FromSeconds(30),
@@ -24,13 +28,13 @@ public sealed class MwlApiClient : IDisposable
 
     public string BaseUrl
     {
-        get => _baseUrl;
-        set => _baseUrl = AuthTokenManager.NormalizeBaseUrl(value);
+        get => Volatile.Read(ref _baseUrl);
+        set => Volatile.Write(ref _baseUrl, AuthTokenManager.NormalizeBaseUrl(value));
     }
 
     public HttpClient HttpClient => _http;
 
-    public Uri BuildUri(string relativePath) => new(new Uri(_baseUrl), relativePath.TrimStart('/'));
+    public Uri BuildUri(string relativePath) => new(new Uri(Volatile.Read(ref _baseUrl)), relativePath.TrimStart('/'));
 
     public async Task<AuthTokensResponse> LoginAsync(
         string username,
@@ -38,12 +42,13 @@ public sealed class MwlApiClient : IDisposable
         string deviceName,
         CancellationToken ct = default)
     {
+        var baseUrl = BaseUrl;
         using var res = await _http.PostAsJsonAsync(
             BuildUri("api/v1/auth/login"),
             new { username, password, deviceName, platform = "desktop" },
             ct).ConfigureAwait(false);
         var tokens = await ReadJsonOrThrowAsync<AuthTokensResponse>(res, ct).ConfigureAwait(false);
-        _tokens.SaveTokens(_baseUrl, tokens);
+        _tokens.SaveTokens(baseUrl, tokens);
         return tokens;
     }
 
@@ -55,12 +60,13 @@ public sealed class MwlApiClient : IDisposable
         string? email = null,
         CancellationToken ct = default)
     {
+        var baseUrl = BaseUrl;
         using var res = await _http.PostAsJsonAsync(
             BuildUri("api/v1/auth/register"),
             new { inviteCode, username, email, password, deviceName, platform = "desktop" },
             ct).ConfigureAwait(false);
         var tokens = await ReadJsonOrThrowAsync<AuthTokensResponse>(res, ct).ConfigureAwait(false);
-        _tokens.SaveTokens(_baseUrl, tokens);
+        _tokens.SaveTokens(baseUrl, tokens);
         return tokens;
     }
 
@@ -358,6 +364,204 @@ public sealed class MwlApiClient : IDisposable
         await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
     }
 
+    public async Task ReportPlayEventAsync(
+        string trackId,
+        double? listenedSec = null,
+        double? durationPlayedSec = null,
+        bool? completed = null,
+        bool? skipped = null,
+        string? sourceContext = null,
+        DateTimeOffset? playedAt = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(trackId)) return;
+
+        var safeListened = listenedSec.HasValue && double.IsFinite(listenedSec.Value) && listenedSec.Value > 0
+            ? listenedSec
+            : null;
+        var safeDurationPlayed = durationPlayedSec.HasValue && double.IsFinite(durationPlayedSec.Value) && durationPlayedSec.Value > 0
+            ? durationPlayedSec
+            : null;
+
+        if (safeListened is null && safeDurationPlayed is null && completed != true && skipped != true)
+        {
+            return;
+        }
+
+        if (playedAt.HasValue && playedAt.Value.ToUniversalTime() > DateTimeOffset.UtcNow.AddMinutes(5))
+        {
+            playedAt = DateTimeOffset.UtcNow;
+        }
+
+        var payload = new Dictionary<string, object> { ["trackId"] = trackId };
+        if (safeListened.HasValue) payload["listenedSec"] = safeListened.Value;
+        if (safeDurationPlayed.HasValue) payload["durationPlayedSec"] = safeDurationPlayed.Value;
+        if (completed.HasValue) payload["completed"] = completed.Value;
+        if (skipped.HasValue) payload["skipped"] = skipped.Value;
+        if (!string.IsNullOrWhiteSpace(sourceContext)) payload["sourceContext"] = sourceContext;
+        if (playedAt.HasValue) payload["playedAt"] = playedAt.Value.ToUniversalTime().ToString("O");
+
+        using var res = await _http.PostAsJsonAsync(
+            BuildUri("api/v1/user/play-events"),
+            payload,
+            ct).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<HomeRecommendationsDto> GetHomeRecommendationsAsync(
+        bool includeExternal = true,
+        CancellationToken ct = default)
+    {
+        var path = $"api/v1/recommendations/home?includeExternal={(includeExternal ? "true" : "false")}";
+        using var res = await _http.GetAsync(BuildUri(path), ct).ConfigureAwait(false);
+        var dto = await ReadJsonOrThrowAsync<HomeRecommendationsDto>(res, ct).ConfigureAwait(false);
+        return dto with
+        {
+            QuickPicks = (dto.QuickPicks ?? []).Select(t => t.Normalize()).ToList(),
+            RecentlyPlayed = (dto.RecentlyPlayed ?? []).Select(t => t.Normalize()).ToList(),
+            RecommendedTracks = (dto.RecommendedTracks ?? []).Select(t => t.Normalize()).ToList(),
+            MadeForYou = (dto.MadeForYou ?? []).Select(m => m with
+            {
+                Tracks = (m.Tracks ?? []).Select(t => t.Normalize()).ToList(),
+            }).ToList(),
+            BecauseYouListenedTo = dto.BecauseYouListenedTo is null
+                ? null
+                : dto.BecauseYouListenedTo with
+                {
+                    SeedTrack = dto.BecauseYouListenedTo.SeedTrack?.Normalize(),
+                    Tracks = (dto.BecauseYouListenedTo.Tracks ?? []).Select(t => t.Normalize()).ToList(),
+                },
+            TopArtists = dto.TopArtists ?? [],
+            DiscoverOnline = dto.DiscoverOnline ?? [],
+        };
+    }
+
+    public async Task<RadioResponseDto> GetRadioAsync(
+        string? trackId = null,
+        string? artistId = null,
+        int limit = 25,
+        bool includeExternal = true,
+        CancellationToken ct = default)
+    {
+        var query = new List<string>
+        {
+            $"limit={Math.Clamp(limit, 1, 100)}",
+            $"includeExternal={(includeExternal ? "true" : "false")}",
+        };
+        if (!string.IsNullOrWhiteSpace(trackId)) query.Add($"trackId={Uri.EscapeDataString(trackId)}");
+        if (!string.IsNullOrWhiteSpace(artistId)) query.Add($"artistId={Uri.EscapeDataString(artistId)}");
+
+        using var res = await _http.GetAsync(BuildUri($"api/v1/recommendations/radio?{string.Join('&', query)}"), ct).ConfigureAwait(false);
+        var dto = await ReadJsonOrThrowAsync<RadioResponseDto>(res, ct).ConfigureAwait(false);
+        return dto with
+        {
+            Tracks = (dto.Tracks ?? []).Select(t => t.Normalize()).ToList(),
+        };
+    }
+
+    public async Task<SimilarArtistsResponseDto> GetSimilarArtistsAsync(string artistId, CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(
+            BuildUri($"api/v1/recommendations/similar-artists/{Uri.EscapeDataString(artistId)}"),
+            ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<SimilarArtistsResponseDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<DiscoverCapabilitiesDto> GetDiscoverCapabilitiesAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/discover/capabilities"), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DiscoverCapabilitiesDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<DiscoverSearchResponseDto> SearchDiscoverAsync(
+        string query,
+        string type = "all",
+        int limit = 20,
+        CancellationToken ct = default)
+    {
+        var safeType = string.IsNullOrWhiteSpace(type) ? "all" : type.Trim().ToLowerInvariant();
+        var path = $"api/v1/discover/search?q={Uri.EscapeDataString(query)}&type={Uri.EscapeDataString(safeType)}&limit={Math.Clamp(limit, 1, 50)}";
+        using var res = await _http.GetAsync(BuildUri(path), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DiscoverSearchResponseDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<DiscoverTrendingResponseDto> GetDiscoverTrendingAsync(int limit = 20, CancellationToken ct = default)
+    {
+        var path = $"api/v1/discover/trending?limit={Math.Clamp(limit, 1, 50)}";
+        using var res = await _http.GetAsync(BuildUri(path), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DiscoverTrendingResponseDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<DiscoverRelatedResponseDto> GetDiscoverRelatedAsync(
+        string? artist = null,
+        string? track = null,
+        int limit = 20,
+        CancellationToken ct = default)
+    {
+        var query = new List<string> { $"limit={Math.Clamp(limit, 1, 50)}" };
+        if (!string.IsNullOrWhiteSpace(artist)) query.Add($"artist={Uri.EscapeDataString(artist)}");
+        if (!string.IsNullOrWhiteSpace(track)) query.Add($"track={Uri.EscapeDataString(track)}");
+
+        using var res = await _http.GetAsync(BuildUri($"api/v1/discover/related?{string.Join('&', query)}"), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<DiscoverRelatedResponseDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public Uri BuildDiscoverStreamUrl(string provider, string externalId) =>
+        BuildUri($"api/v1/discover/stream/{Uri.EscapeDataString(provider)}/{Uri.EscapeDataString(externalId)}");
+
+    public Uri BuildDiscoverCoverUrl(string externalUrl) =>
+        BuildUri($"api/v1/discover/cover?url={Uri.EscapeDataString(externalUrl)}");
+
+    public Task<ImportJobDto> ImportExternalTrackAsync(
+        ExternalTrackDto track,
+        bool allowPreviewFallback = false,
+        CancellationToken ct = default) =>
+        ImportExternalTrackAsync(
+            new ImportTrackRequestDto(
+                track.Provider,
+                track.ExternalId,
+                track.Title,
+                !string.IsNullOrWhiteSpace(track.ArtistName) ? track.ArtistName : (track.Artist ?? string.Empty),
+                !string.IsNullOrWhiteSpace(track.AlbumTitle) ? track.AlbumTitle : track.Album,
+                track.CoverUrl,
+                allowPreviewFallback),
+            ct);
+
+    public async Task<ImportJobDto> ImportExternalTrackAsync(
+        string provider,
+        string externalId,
+        string title,
+        string artist,
+        string? album = null,
+        string? coverUrl = null,
+        bool allowPreviewFallback = false,
+        CancellationToken ct = default) =>
+        await ImportExternalTrackAsync(
+            new ImportTrackRequestDto(provider, externalId, title, artist, album, coverUrl, allowPreviewFallback),
+            ct).ConfigureAwait(false);
+
+    public async Task<ImportJobDto> ImportExternalTrackAsync(
+        ImportTrackRequestDto request,
+        CancellationToken ct = default)
+    {
+        using var res = await _http.PostAsJsonAsync(BuildUri("api/v1/discover/import"), request, ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ImportJobResponseDto>(res, ct).ConfigureAwait(false);
+        return payload.Job;
+    }
+
+    public async Task<IReadOnlyList<ImportJobDto>> GetImportJobsAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/discover/jobs"), ct).ConfigureAwait(false);
+        var payload = await ReadJsonOrThrowAsync<ImportJobsResponseDto>(res, ct).ConfigureAwait(false);
+        return payload.Jobs;
+    }
+
+    public async Task DeleteImportJobAsync(string jobId, CancellationToken ct = default)
+    {
+        using var res = await _http.DeleteAsync(BuildUri($"api/v1/discover/jobs/{Uri.EscapeDataString(jobId)}"), ct).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
+    }
+
     public async Task<StatsResponseDto> GetStatsAsync(string range = "30d", CancellationToken ct = default)
     {
         using var res = await _http.GetAsync(BuildUri($"api/v1/me/stats?range={Uri.EscapeDataString(range)}"), ct).ConfigureAwait(false);
@@ -432,6 +636,24 @@ public sealed class MwlApiClient : IDisposable
     {
         using var res = await _http.GetAsync(BuildUri($"api/v1/admin/scan/{Uri.EscapeDataString(jobId)}"), ct).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<ScanJobDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<ScanJobDto> CancelScanAsync(string jobId, CancellationToken ct = default)
+    {
+        using var res = await _http.PostAsync(BuildUri($"api/v1/admin/scan/{Uri.EscapeDataString(jobId)}/cancel"), content: null, ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<ScanJobDto>(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task DeleteInviteAsync(string inviteId, CancellationToken ct = default)
+    {
+        using var res = await _http.DeleteAsync(BuildUri($"api/v1/admin/invites/{Uri.EscapeDataString(inviteId)}"), ct).ConfigureAwait(false);
+        await EnsureSuccessOrThrowAsync(res, ct).ConfigureAwait(false);
+    }
+
+    public async Task<AdminOverviewDto> GetAdminOverviewAsync(CancellationToken ct = default)
+    {
+        using var res = await _http.GetAsync(BuildUri("api/v1/admin/overview"), ct).ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<AdminOverviewDto>(res, ct).ConfigureAwait(false);
     }
 
     public Uri GetStreamUri(string trackId) => BuildUri($"api/v1/tracks/{Uri.EscapeDataString(trackId)}/stream");

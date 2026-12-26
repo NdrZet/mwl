@@ -42,11 +42,15 @@ public static partial class TranslationAligner
         var normalized = translatedText.Replace("\r\n", "\n").Replace('\r', '\n');
         var minRequired = Math.Max(1, batch.OriginalIndices.Count / 2);
 
-        // Prefer explicit [[MWL:n]] tokens; fall back to legacy [n] only if no unambiguous markers are present.
+        // Prefer explicit [[MWL:n]] tokens; fall back to legacy [n] only when all contiguous slots 0..N-1 start at the beginning.
         var matches = ExtractSequentialMarkers(MwlMarkerRegex(), normalized, batch.OriginalIndices.Count);
         if (matches.Count < minRequired)
         {
-            matches = ExtractSequentialMarkers(InlineMarkerRegex(), normalized, batch.OriginalIndices.Count);
+            var inline = ExtractContiguousLeadingMarkers(InlineMarkerRegex(), normalized, batch.OriginalIndices.Count);
+            if (inline.Count == batch.OriginalIndices.Count)
+            {
+                matches = inline;
+            }
         }
 
         if (matches.Count >= minRequired)
@@ -77,6 +81,30 @@ public static partial class TranslationAligner
             result[batch.OriginalIndices[i]] = rawLines[i];
         }
         return result;
+    }
+
+    private static List<(int Slot, int Start, int End)> ExtractContiguousLeadingMarkers(Regex regex, string normalized, int expectedCount)
+    {
+        var result = new List<(int Slot, int Start, int End)>(expectedCount);
+        var nextSlot = 0;
+        foreach (Match m in regex.Matches(normalized))
+        {
+            if (!int.TryParse(m.Groups[1].Value, out var slot) || slot != nextSlot)
+            {
+                continue;
+            }
+
+            if (nextSlot == 0 && !string.IsNullOrWhiteSpace(normalized[..m.Index]))
+            {
+                // Reject mid-line literal brackets like "Chorus [0] ..." when explicit [[MWL:n]] markers were stripped.
+                return [];
+            }
+
+            result.Add((slot, m.Index, m.Index + m.Length));
+            nextSlot++;
+            if (nextSlot >= expectedCount) break;
+        }
+        return result.Count == expectedCount ? result : [];
     }
 
     private static List<(int Slot, int Start, int End)> ExtractSequentialMarkers(Regex regex, string normalized, int expectedCount)

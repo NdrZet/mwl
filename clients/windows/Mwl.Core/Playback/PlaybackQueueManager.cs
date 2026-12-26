@@ -15,11 +15,15 @@ public sealed class PlaybackQueueManager
 
     private readonly Lock _gate = new();
     private readonly Random _rng;
+    private readonly HashSet<string> _autoplayHistoryIds = new(StringComparer.Ordinal);
+    private readonly Queue<string> _autoplayHistoryOrder = new();
+    private const int MaxAutoplayHistory = 500;
     private long _nextEntryId;
     private List<QueueEntry> _original = [];
     private List<QueueEntry> _active = [];
     private int _currentIndex = -1;
     private bool _shuffle;
+    private bool _autoplayEnabled;
     private QueueRepeatMode _repeat = QueueRepeatMode.Off;
 
     public PlaybackQueueManager(Random? rng = null)
@@ -64,10 +68,17 @@ public sealed class PlaybackQueueManager
         set { lock (_gate) _repeat = value; }
     }
 
+    public bool AutoplayEnabled
+    {
+        get { lock (_gate) return _autoplayEnabled; }
+        set { lock (_gate) _autoplayEnabled = value; }
+    }
+
     public void SetQueue(IReadOnlyList<TrackDto> tracks, string? startTrackId = null)
     {
         lock (_gate)
         {
+            ResetAutoplayHistoryLocked();
             _original = tracks.Select(CreateEntryLocked).ToList();
             if (_original.Count == 0)
             {
@@ -101,25 +112,86 @@ public sealed class PlaybackQueueManager
                     ? 0
                     : Math.Max(0, _active.FindIndex(e => e.Track.Id == startTrackId));
             }
+
+            RecordTrackHistoryLocked(CurrentTrackLocked());
         }
     }
 
-    public TrackDto? SelectTrack(TrackDto track, IReadOnlyList<TrackDto>? queue = null)
+    /// <summary>
+    /// Selects a track from the supplied queue (replacing the current queue) or from the existing queue.
+    /// When <paramref name="queue"/> is null and the track is missing, it is appended for backwards compatibility;
+    /// prefer <see cref="SelectTrackAt"/> when targeting a specific duplicate copy or disabling implicit append.
+    /// </summary>
+    public TrackDto? SelectTrack(TrackDto track, IReadOnlyList<TrackDto>? queue = null) =>
+        SelectTrackCore(track, queue, targetIndex: null, appendIfMissing: true);
+
+    /// <summary>
+    /// Selects a track by queue index (resolving duplicate track IDs accurately) and optionally controls
+    /// whether a missing track should be appended.
+    /// </summary>
+    public TrackDto? SelectTrackAt(
+        TrackDto track,
+        int targetIndex,
+        IReadOnlyList<TrackDto>? queue = null,
+        bool appendIfMissing = false) =>
+        SelectTrackCore(track, queue, targetIndex, appendIfMissing);
+
+    /// <summary>
+    /// Selects the Nth occurrence (0-based) of <paramref name="trackId"/> in the active queue without appending.
+    /// </summary>
+    public TrackDto? SelectOccurrence(string trackId, int occurrenceIndex)
+    {
+        if (occurrenceIndex < 0) return null;
+        lock (_gate)
+        {
+            var seen = 0;
+            for (var i = 0; i < _active.Count; i++)
+            {
+                if (_active[i].Track.Id == trackId)
+                {
+                    if (seen == occurrenceIndex)
+                    {
+                        _currentIndex = i;
+                        RecordTrackHistoryLocked(_active[i].Track);
+                        return _active[i].Track;
+                    }
+                    seen++;
+                }
+            }
+            return null;
+        }
+    }
+
+    private TrackDto? SelectTrackCore(
+        TrackDto track,
+        IReadOnlyList<TrackDto>? queue,
+        int? targetIndex,
+        bool appendIfMissing)
     {
         lock (_gate)
         {
             if (queue is not null)
             {
+                ResetAutoplayHistoryLocked();
                 _original = queue.Select(CreateEntryLocked).ToList();
-                if (!_original.Any(e => e.Track.Id == track.Id))
+
+                var resolvedOrigIdx = ResolveIndexLocked(_original, track.Id, targetIndex);
+                if (resolvedOrigIdx < 0)
                 {
+                    if (!appendIfMissing)
+                    {
+                        _active = _shuffle ? ShuffleCopy(_original) : _original.ToList();
+                        _currentIndex = _active.Count > 0 ? 0 : -1;
+                        return null;
+                    }
                     _original.Add(CreateEntryLocked(track));
+                    resolvedOrigIdx = _original.Count - 1;
                 }
+
                 if (_shuffle)
                 {
-                    var targetIdx = _original.FindIndex(e => e.Track.Id == track.Id);
-                    var current = _original[targetIdx];
-                    var rest = _original.Where((_, i) => i != targetIdx).ToList();
+                    var current = _original[resolvedOrigIdx];
+                    var rest = _original.Where((_, i) => i != resolvedOrigIdx).ToList();
                     ShuffleInPlace(rest);
                     _active = [current, .. rest];
                     _currentIndex = 0;
@@ -127,21 +199,28 @@ public sealed class PlaybackQueueManager
                 else
                 {
                     _active = _original.ToList();
-                    _currentIndex = _active.FindIndex(e => e.Track.Id == track.Id);
+                    _currentIndex = resolvedOrigIdx;
                 }
-                return CurrentTrackLocked();
+
+                var selected = CurrentTrackLocked();
+                RecordTrackHistoryLocked(selected);
+                return selected;
             }
 
-            var idx = _active.FindIndex(e => e.Track.Id == track.Id);
+            var idx = ResolveIndexLocked(_active, track.Id, targetIndex);
             if (idx < 0)
             {
+                if (!appendIfMissing) return null;
                 var entry = CreateEntryLocked(track);
                 _original.Add(entry);
                 _active.Add(entry);
                 idx = _active.Count - 1;
             }
+
             _currentIndex = idx;
-            return CurrentTrackLocked();
+            var currentTrack = CurrentTrackLocked();
+            RecordTrackHistoryLocked(currentTrack);
+            return currentTrack;
         }
     }
 
@@ -151,6 +230,7 @@ public sealed class PlaybackQueueManager
         {
             if (index < 0 || index >= _active.Count) return null;
             _currentIndex = index;
+            RecordTrackHistoryLocked(_active[_currentIndex].Track);
             return _active[_currentIndex].Track;
         }
     }
@@ -260,8 +340,12 @@ public sealed class PlaybackQueueManager
             {
                 if (index >= _active.Count)
                 {
-                    // Removed the last track while others remain; stop playback instead of jumping backward.
-                    _currentIndex = -1;
+                    // Wrap to the start when Repeat All is active; otherwise stop playback.
+                    _currentIndex = _repeat == QueueRepeatMode.All ? 0 : -1;
+                }
+                else
+                {
+                    RecordTrackHistoryLocked(_active[_currentIndex].Track);
                 }
                 return true;
             }
@@ -308,6 +392,67 @@ public sealed class PlaybackQueueManager
             _active.Clear();
             _original.Clear();
             _currentIndex = -1;
+            ResetAutoplayHistoryLocked();
+        }
+    }
+
+    /// <summary>
+    /// Returns true when autoplay is enabled, repeat mode is Off, and remaining queued tracks after the
+    /// current index are at or below <paramref name="remainingThreshold"/>.
+    /// </summary>
+    public bool ShouldFetchAutoplay(int remainingThreshold = 2)
+    {
+        lock (_gate)
+        {
+            if (!_autoplayEnabled || _repeat != QueueRepeatMode.Off || _active.Count == 0 || _currentIndex < 0)
+            {
+                return false;
+            }
+
+            var remaining = (_active.Count - 1) - _currentIndex;
+            return remaining <= Math.Max(0, remainingThreshold);
+        }
+    }
+
+    /// <summary>
+    /// Appends autoplay recommendations while deduplicating against the active queue, session history,
+    /// and duplicate items inside <paramref name="tracks"/>. Returns the number of tracks appended.
+    /// </summary>
+    public int AppendAutoplayTracks(IEnumerable<TrackDto> tracks)
+    {
+        lock (_gate)
+        {
+            var seen = new HashSet<string>(_autoplayHistoryIds, StringComparer.Ordinal);
+            foreach (var entry in _active)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.Track.Id)) seen.Add(entry.Track.Id);
+                if (!string.IsNullOrWhiteSpace(entry.Track.LocalTrackId)) seen.Add(entry.Track.LocalTrackId);
+            }
+
+            var appended = 0;
+            foreach (var raw in tracks)
+            {
+                var track = raw.Normalize();
+                if (string.IsNullOrWhiteSpace(track.Id)) continue;
+                if (seen.Contains(track.Id)) continue;
+                if (!string.IsNullOrWhiteSpace(track.LocalTrackId) && seen.Contains(track.LocalTrackId)) continue;
+
+                seen.Add(track.Id);
+                if (!string.IsNullOrWhiteSpace(track.LocalTrackId)) seen.Add(track.LocalTrackId);
+
+                var entry = CreateEntryLocked(track);
+                _active.Add(entry);
+                _original.Add(entry);
+                RecordTrackHistoryLocked(track);
+                appended++;
+            }
+
+            if (appended > 0 && _currentIndex < 0)
+            {
+                _currentIndex = 0;
+            }
+
+            return appended;
         }
     }
 
@@ -326,6 +471,10 @@ public sealed class PlaybackQueueManager
         }
     }
 
+    /// <summary>
+    /// Returns the next track that would play without mutating state.
+    /// Returns null at the end of the queue unless <see cref="RepeatMode"/> is <see cref="QueueRepeatMode.All"/>.
+    /// </summary>
     public TrackDto? PeekNext(bool forAutoAdvance = false)
     {
         lock (_gate)
@@ -338,12 +487,15 @@ public sealed class PlaybackQueueManager
 
             var nextIdx = _currentIndex + 1;
             if (nextIdx < _active.Count) return _active[nextIdx].Track;
-            return _repeat == QueueRepeatMode.All || (!forAutoAdvance && _active.Count > 0)
-                ? _active[0].Track
-                : null;
+            return _repeat == QueueRepeatMode.All ? _active[0].Track : null;
         }
     }
 
+    /// <summary>
+    /// Advances to the next track honoring <see cref="RepeatMode"/>.
+    /// When <see cref="RepeatMode"/> is <see cref="QueueRepeatMode.Off"/> (or manual skip on <see cref="QueueRepeatMode.One"/>)
+    /// and playback is at the end of the queue, returns null without wrapping.
+    /// </summary>
     public TrackDto? MoveNext(bool forAutoAdvance = false)
     {
         lock (_gate)
@@ -358,12 +510,14 @@ public sealed class PlaybackQueueManager
             if (nextIdx < _active.Count)
             {
                 _currentIndex = nextIdx;
+                RecordTrackHistoryLocked(_active[_currentIndex].Track);
                 return _active[_currentIndex].Track;
             }
 
-            if (_repeat == QueueRepeatMode.All || (!forAutoAdvance && _active.Count > 0))
+            if (_repeat == QueueRepeatMode.All)
             {
                 _currentIndex = 0;
+                RecordTrackHistoryLocked(_active[0].Track);
                 return _active[0].Track;
             }
 
@@ -371,12 +525,40 @@ public sealed class PlaybackQueueManager
         }
     }
 
-    public TrackDto? MovePrevious()
+    /// <summary>
+    /// Moves to the previous track. At index 0, wraps to the end only when <see cref="RepeatMode"/> is
+    /// <see cref="QueueRepeatMode.All"/>; otherwise stays on index 0 as a restart signal.
+    /// </summary>
+    public TrackDto? MovePrevious() => MovePrevious(out _);
+
+    /// <summary>
+    /// Moves to the previous track and sets <paramref name="restartedCurrent"/> to true when
+    /// index 0 is returned as a restart signal because <see cref="RepeatMode"/> is not <see cref="QueueRepeatMode.All"/>.
+    /// </summary>
+    public TrackDto? MovePrevious(out bool restartedCurrent)
     {
         lock (_gate)
         {
+            restartedCurrent = false;
             if (_active.Count == 0) return null;
-            _currentIndex = (_currentIndex - 1 + _active.Count) % _active.Count;
+
+            if (_currentIndex <= 0)
+            {
+                if (_repeat == QueueRepeatMode.All)
+                {
+                    _currentIndex = _active.Count - 1;
+                    RecordTrackHistoryLocked(_active[_currentIndex].Track);
+                    return _active[_currentIndex].Track;
+                }
+
+                _currentIndex = 0;
+                restartedCurrent = true;
+                RecordTrackHistoryLocked(_active[0].Track);
+                return _active[0].Track;
+            }
+
+            _currentIndex--;
+            RecordTrackHistoryLocked(_active[_currentIndex].Track);
             return _active[_currentIndex].Track;
         }
     }
@@ -401,14 +583,30 @@ public sealed class PlaybackQueueManager
             _active = snapshot.Queue.Select(CreateEntryLocked).ToList();
             if (snapshot.OriginalOrder.Count > 0)
             {
+                // Keep _original strictly matched 1:1 with _active entries (preserving duplicate occurrences)
+                // so removed tracks never reappear when unshuffling.
                 var pool = _active
                     .GroupBy(e => e.Track.Id, StringComparer.Ordinal)
                     .ToDictionary(g => g.Key, g => new Queue<QueueEntry>(g), StringComparer.Ordinal);
-                _original = snapshot.OriginalOrder
-                    .Select(track => pool.TryGetValue(track.Id, out var q) && q.Count > 0
-                        ? q.Dequeue()
-                        : CreateEntryLocked(track))
-                    .ToList();
+                var matched = new List<QueueEntry>(_active.Count);
+                var matchedIds = new HashSet<long>();
+                foreach (var track in snapshot.OriginalOrder)
+                {
+                    if (pool.TryGetValue(track.Id, out var q) && q.Count > 0)
+                    {
+                        var entry = q.Dequeue();
+                        matched.Add(entry);
+                        matchedIds.Add(entry.EntryId);
+                    }
+                }
+                foreach (var entry in _active)
+                {
+                    if (!matchedIds.Contains(entry.EntryId))
+                    {
+                        matched.Add(entry);
+                    }
+                }
+                _original = matched;
             }
             else
             {
@@ -422,7 +620,54 @@ public sealed class PlaybackQueueManager
                 : snapshot.CurrentIndex < 0
                     ? -1
                     : Math.Clamp(snapshot.CurrentIndex, 0, _active.Count - 1);
+
+            ResetAutoplayHistoryLocked();
+            RecordTrackHistoryLocked(CurrentTrackLocked());
         }
+    }
+
+    private static int ResolveIndexLocked(List<QueueEntry> list, string trackId, int? targetIndex)
+    {
+        if (targetIndex.HasValue
+            && targetIndex.Value >= 0
+            && targetIndex.Value < list.Count
+            && list[targetIndex.Value].Track.Id == trackId)
+        {
+            return targetIndex.Value;
+        }
+        return list.FindIndex(e => e.Track.Id == trackId);
+    }
+
+    private List<QueueEntry> ShuffleCopy(List<QueueEntry> source)
+    {
+        var copy = source.ToList();
+        ShuffleInPlace(copy);
+        return copy;
+    }
+
+    private void RecordTrackHistoryLocked(TrackDto? track)
+    {
+        if (track is null) return;
+        RecordHistoryIdLocked(track.Id);
+        RecordHistoryIdLocked(track.LocalTrackId);
+    }
+
+    private void RecordHistoryIdLocked(string? id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        if (!_autoplayHistoryIds.Add(id)) return;
+        _autoplayHistoryOrder.Enqueue(id);
+        while (_autoplayHistoryOrder.Count > MaxAutoplayHistory)
+        {
+            var oldest = _autoplayHistoryOrder.Dequeue();
+            _autoplayHistoryIds.Remove(oldest);
+        }
+    }
+
+    private void ResetAutoplayHistoryLocked()
+    {
+        _autoplayHistoryIds.Clear();
+        _autoplayHistoryOrder.Clear();
     }
 
     private QueueEntry CreateEntryLocked(TrackDto track) => new(++_nextEntryId, track);

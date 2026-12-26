@@ -47,6 +47,9 @@ public sealed class AuthTokenManager : IDisposable
     private readonly ITokenStore _store;
     private readonly HttpClient _refreshClient;
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
+    private readonly Lock _lifecycleLock = new();
+    private int _activeRefreshUsers;
+    private bool _disposed;
 
     public event EventHandler? SessionExpired;
 
@@ -86,6 +89,11 @@ public sealed class AuthTokenManager : IDisposable
 
     public async Task<string?> GetValidAccessTokenAsync(bool forceRefresh = false, CancellationToken ct = default)
     {
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return null;
+        }
+
         var current = _store.Load();
         if (current is null) return null;
 
@@ -94,9 +102,13 @@ public sealed class AuthTokenManager : IDisposable
             return current.AccessToken;
         }
 
-        await _refreshLock.WaitAsync(ct).ConfigureAwait(false);
+        if (!TryEnterRefresh()) return null;
+        var lockAcquired = false;
         try
         {
+            await _refreshLock.WaitAsync(ct).ConfigureAwait(false);
+            lockAcquired = true;
+
             // Another caller may have already refreshed while waiting on the semaphore.
             var latest = _store.Load();
             if (latest is null) return null;
@@ -148,7 +160,39 @@ public sealed class AuthTokenManager : IDisposable
         }
         finally
         {
-            _refreshLock.Release();
+            if (lockAcquired)
+            {
+                _refreshLock.Release();
+            }
+            ExitRefresh();
+        }
+    }
+
+    private bool TryEnterRefresh()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return false;
+            _activeRefreshUsers++;
+            return true;
+        }
+    }
+
+    private void ExitRefresh()
+    {
+        var shouldDispose = false;
+        lock (_lifecycleLock)
+        {
+            _activeRefreshUsers--;
+            if (_disposed && _activeRefreshUsers == 0)
+            {
+                shouldDispose = true;
+            }
+        }
+        if (shouldDispose)
+        {
+            _refreshClient.Dispose();
+            _refreshLock.Dispose();
         }
     }
 
@@ -160,13 +204,24 @@ public sealed class AuthTokenManager : IDisposable
 
     public void Dispose()
     {
-        _refreshClient.Dispose();
-        _refreshLock.Dispose();
+        var shouldDispose = false;
+        lock (_lifecycleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            shouldDispose = _activeRefreshUsers == 0;
+        }
+        if (shouldDispose)
+        {
+            _refreshClient.Dispose();
+            _refreshLock.Dispose();
+        }
     }
 }
 
 public sealed class AuthDelegatingHandler : DelegatingHandler
 {
+    private const long MaxRetryBufferBytes = 1024L * 1024L;
     private readonly AuthTokenManager _tokens;
 
     public AuthDelegatingHandler(AuthTokenManager tokens, HttpMessageHandler innerHandler)
@@ -181,6 +236,7 @@ public sealed class AuthDelegatingHandler : DelegatingHandler
         var isPublicAuth = path.EndsWith("/api/v1/auth/login", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith("/api/v1/auth/register", StringComparison.OrdinalIgnoreCase)
             || path.EndsWith("/api/v1/auth/refresh", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(path, "/health", StringComparison.OrdinalIgnoreCase)
             || path.StartsWith("/health/", StringComparison.OrdinalIgnoreCase);
 
         if (isPublicAuth)
@@ -194,13 +250,14 @@ public sealed class AuthDelegatingHandler : DelegatingHandler
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
 
-        if (request.Content is not null)
+        var canRetryBody = request.Content is null || CanBufferForRetry(request.Content);
+        if (request.Content is not null && canRetryBody)
         {
-            await request.Content.LoadIntoBufferAsync(ct).ConfigureAwait(false);
+            await request.Content.LoadIntoBufferAsync(MaxRetryBufferBytes, ct).ConfigureAwait(false);
         }
 
         var response = await base.SendAsync(request, ct).ConfigureAwait(false);
-        if (response.StatusCode != HttpStatusCode.Unauthorized || string.IsNullOrEmpty(token))
+        if (response.StatusCode != HttpStatusCode.Unauthorized || string.IsNullOrEmpty(token) || !canRetryBody)
         {
             return response;
         }
@@ -214,6 +271,13 @@ public sealed class AuthDelegatingHandler : DelegatingHandler
         response.Dispose();
         using var retry = await CloneRequestAsync(request, refreshed).ConfigureAwait(false);
         return await base.SendAsync(retry, ct).ConfigureAwait(false);
+    }
+
+    private static bool CanBufferForRetry(HttpContent content)
+    {
+        if (content is StreamContent or MultipartContent) return false;
+        var length = content.Headers.ContentLength;
+        return length is null || length <= MaxRetryBufferBytes;
     }
 
     private static async Task<HttpRequestMessage> CloneRequestAsync(HttpRequestMessage original, string bearerToken)

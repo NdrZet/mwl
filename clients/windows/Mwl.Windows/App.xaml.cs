@@ -67,7 +67,9 @@ public partial class App : Application
             Settings.Save();
             Player.Dispose();
             CoverLoader.Dispose();
+            SyncService.Dispose();
             ApiClient.Dispose();
+            Mwl.Core.Lyrics.Romanizer.DisposeHttpClient();
             TokenManager.Dispose();
             CacheStore.Dispose();
             _singleInstance?.Dispose();
