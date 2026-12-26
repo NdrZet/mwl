@@ -9,7 +9,7 @@ object LrcParser {
         if (raw.isNullOrBlank()) return ParsedLyrics(isSynced = false, lines = emptyList())
 
         var offsetMs = 0L
-        val synced = mutableListOf<LrcLine>()
+        val rawSynced = mutableListOf<Pair<Long, String>>()
         val plain = mutableListOf<String>()
 
         raw.replace("\r\n", "\n").replace('\r', '\n').lineSequence().forEach { line ->
@@ -36,17 +36,18 @@ object LrcParser {
                         2 -> frac.toLong() * 10L
                         else -> frac.take(3).toLong()
                     }
-                    val totalMs = ((minutes * 60L + seconds) * 1000L + ms - offsetMs).coerceAtLeast(0L)
-                    synced.add(LrcLine(totalMs, text))
+                    rawSynced.add(((minutes * 60L + seconds) * 1000L + ms) to text)
                 }
             } else {
                 plain.add(trimmed)
             }
         }
 
-        return if (synced.isNotEmpty()) {
-            synced.sortBy { it.timeMs }
-            ParsedLyrics(isSynced = true, lines = synced)
+        return if (rawSynced.isNotEmpty()) {
+            val adjusted = rawSynced
+                .map { (rawMs, text) -> LrcLine((rawMs - offsetMs).coerceAtLeast(0L), text) }
+                .sortedBy { it.timeMs }
+            ParsedLyrics(isSynced = true, lines = adjusted)
         } else {
             ParsedLyrics(isSynced = false, lines = plain.map { LrcLine(0L, it) })
         }

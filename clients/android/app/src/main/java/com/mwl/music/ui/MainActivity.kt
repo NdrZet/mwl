@@ -1,411 +1,586 @@
 package com.mwl.music.ui
 
-import android.content.ComponentName
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.QueueMusic
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.LibraryMusic
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
-import androidx.media3.common.Player
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mwl.music.MwlApplication
-import com.mwl.music.data.PlaylistDto
-import com.mwl.music.data.TrackDto
-import com.mwl.music.player.MwlPlaybackService
-import kotlinx.coroutines.launch
+import com.mwl.music.data.MwlApiClient
+import com.mwl.music.ui.components.CreateEditPlaylistDialog
+import com.mwl.music.ui.components.PlaylistPickerSheet
+import com.mwl.music.ui.components.TrackActionsBottomSheet
+import com.mwl.music.ui.i18n.LocalStrings
+import com.mwl.music.ui.i18n.MwlStrings
+import com.mwl.music.ui.screens.AlbumDetailScreen
+import com.mwl.music.ui.screens.ArtistDetailScreen
+import com.mwl.music.ui.screens.AuthScreen
+import com.mwl.music.ui.screens.HomeScreen
+import com.mwl.music.ui.screens.LibraryScreen
+import com.mwl.music.ui.screens.MiniPlayerBar
+import com.mwl.music.ui.screens.MixDetailScreen
+import com.mwl.music.ui.screens.NowPlayingSheet
+import com.mwl.music.ui.screens.PlaylistDetailScreen
+import com.mwl.music.ui.screens.QueueBottomSheet
+import com.mwl.music.ui.screens.SearchScreen
+import com.mwl.music.ui.screens.SettingsScreen
+import com.mwl.music.ui.screens.SleepTimerSheet
+import com.mwl.music.ui.screens.StatsScreen
+import com.mwl.music.ui.theme.MwlTheme
+import com.mwl.music.ui.theme.isDarkTheme
+import com.mwl.music.ui.viewmodel.DetailRoute
+import com.mwl.music.ui.viewmodel.MainViewModel
+import com.mwl.music.ui.viewmodel.TopLevelTab
+
+private const val UI_PREFS_NAME = "mwl_ui_prefs"
+private const val KEY_NOTIF_PERMISSION_ASKED = "post_notifications_requested"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val app = application as MwlApplication
         setContent {
-            MwlTheme {
-                MwlRootScreen(app)
+            val viewModel: MainViewModel = viewModel()
+            val settings by viewModel.settings.collectAsState()
+            val session by viewModel.session.collectAsState()
+            val isNowPlayingVisible by viewModel.isNowPlayingVisible.collectAsState()
+
+            val systemDark = isSystemInDarkTheme()
+            val useDark = isDarkTheme(settings.themeMode, systemDark)
+            val useLightSystemIcons = useDark || (session != null && isNowPlayingVisible)
+
+            DisposableEffect(useLightSystemIcons) {
+                val style = if (useLightSystemIcons) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = style,
+                    navigationBarStyle = style
+                )
+                onDispose {}
+            }
+
+            MwlTheme(
+                themeMode = settings.themeMode,
+                dynamicColor = settings.dynamicColor,
+                language = settings.language
+            ) {
+                if (session == null) {
+                    AuthScreen(
+                        initialUrl = app.apiClient.baseUrl.trimEnd('/'),
+                        onSubmit = { url, user, pass, invite, isRegister ->
+                            app.apiClient.baseUrl = MwlApiClient.normalizeBaseUrl(url)
+                            val device = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+                            if (isRegister) {
+                                app.apiClient.registerWithInvite(
+                                    inviteCode = invite.orEmpty(),
+                                    username = user,
+                                    password = pass,
+                                    deviceName = device
+                                )
+                            } else {
+                                app.apiClient.login(
+                                    username = user,
+                                    password = pass,
+                                    deviceName = device
+                                )
+                            }
+                        }
+                    )
+                } else {
+                    MwlSignedInShell(viewModel = viewModel)
+                }
             }
         }
     }
 }
 
-private enum class Tab(val label: String) {
-    TRACKS("Tracks"),
-    LIKED("Liked"),
-    PLAYLISTS("Playlists"),
-    SETTINGS("Settings")
+private fun TopLevelTab.icon(): ImageVector = when (this) {
+    TopLevelTab.HOME -> Icons.Rounded.Home
+    TopLevelTab.SEARCH -> Icons.Rounded.Search
+    TopLevelTab.LIBRARY -> Icons.Rounded.LibraryMusic
+    TopLevelTab.SETTINGS -> Icons.Rounded.Settings
+}
+
+private fun TopLevelTab.label(strings: MwlStrings): String = when (this) {
+    TopLevelTab.HOME -> strings.navHome
+    TopLevelTab.SEARCH -> strings.navSearch
+    TopLevelTab.LIBRARY -> strings.navLibrary
+    TopLevelTab.SETTINGS -> strings.navSettings
 }
 
 @Composable
-private fun MwlRootScreen(app: MwlApplication) {
-    val scope = rememberCoroutineScope()
-    var isSignedIn by remember { mutableStateOf(app.tokenStore.get() != null) }
+private fun MwlSignedInShell(viewModel: MainViewModel) {
+    val strings = LocalStrings.current
+    val context = LocalContext.current
+    val app = viewModel.app
 
-    if (!isSignedIn) {
-        AuthScreen(
-            initialUrl = app.apiClient.baseUrl.trimEnd('/'),
-            onSubmit = { url, user, pass, invite ->
-                app.apiClient.baseUrl = url
-                val device = "${Build.MANUFACTURER} ${Build.MODEL}"
-                if (invite.isNullOrBlank()) {
-                    app.apiClient.login(user, pass, device)
-                } else {
-                    app.apiClient.registerWithInvite(invite, user, pass, device)
-                }
-                isSignedIn = true
-            }
+    val playbackState by viewModel.playbackState.collectAsState()
+    val activeTab by viewModel.activeTab.collectAsState()
+    val backStack by viewModel.backStack.collectAsState()
+    val isNowPlayingVisible by viewModel.isNowPlayingVisible.collectAsState()
+    val pinnedTrackIds by viewModel.pinnedTrackIds.collectAsState()
+    val pinningTrackIds by viewModel.pinningTrackIds.collectAsState()
+    val playlists by viewModel.playlists.collectAsState()
+    val activeTrackForActions by viewModel.activeTrackForActions.collectAsState()
+    val trackPendingPlaylistAdd by viewModel.trackPendingPlaylistAdd.collectAsState()
+    val isQueueSheetVisible by viewModel.isQueueSheetVisible.collectAsState()
+    val isSleepTimerSheetVisible by viewModel.isSleepTimerSheetVisible.collectAsState()
+    val showSaveQueueDialog by viewModel.showSaveQueueDialog.collectAsState()
+
+    var showCreatePlaylistFromPicker by remember { mutableStateOf(false) }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(viewModel) {
+        viewModel.snackbarEvents.collect { message ->
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val prefs = remember(context) {
+            context.getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+        }
+        val permissionLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.RequestPermission(),
+            onResult = {}
         )
-        return
-    }
-
-    var activeTab by remember { mutableStateOf(Tab.TRACKS) }
-    var tracks by remember { mutableStateOf<List<TrackDto>>(emptyList()) }
-    var playlists by remember { mutableStateOf<List<PlaylistDto>>(emptyList()) }
-    var searchQuery by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-    var controller by remember { mutableStateOf<MediaController?>(null) }
-    var isPlaying by remember { mutableStateOf(false) }
-    var currentTitle by remember { mutableStateOf<String?>(null) }
-    var currentArtist by remember { mutableStateOf<String?>(null) }
-
-    DisposableEffect(app) {
-        val token = SessionToken(app, ComponentName(app, MwlPlaybackService::class.java))
-        val future = MediaController.Builder(app, token).buildAsync()
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(playing: Boolean) {
-                isPlaying = playing
-            }
-
-            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                currentTitle = mediaItem?.mediaMetadata?.title?.toString()
-                currentArtist = mediaItem?.mediaMetadata?.artist?.toString()
-            }
-        }
-        future.addListener({
-            val c = runCatching { future.get() }.getOrNull() ?: return@addListener
-            c.addListener(listener)
-            controller = c
-            isPlaying = c.isPlaying
-            currentTitle = c.currentMediaItem?.mediaMetadata?.title?.toString()
-            currentArtist = c.currentMediaItem?.mediaMetadata?.artist?.toString()
-        }, ContextCompat.getMainExecutor(app))
-
-        onDispose {
-            controller?.removeListener(listener)
-            MediaController.releaseFuture(future)
-        }
-    }
-
-    LaunchedEffect(activeTab, searchQuery) {
-        errorMsg = null
-        runCatching {
-            when (activeTab) {
-                Tab.TRACKS -> {
-                    tracks = if (searchQuery.isBlank()) {
-                        app.apiClient.getTracks(likedOnly = false)
-                    } else {
-                        app.apiClient.search(searchQuery.trim()).tracks
-                    }
-                }
-                Tab.LIKED -> tracks = app.apiClient.getTracks(likedOnly = true)
-                Tab.PLAYLISTS -> playlists = app.apiClient.getPlaylists()
-                Tab.SETTINGS -> Unit
-            }
-        }.onFailure { errorMsg = it.message }
-    }
-
-    Scaffold(
-        bottomBar = {
-            Column {
-                if (currentTitle != null) {
-                    MiniPlayerBar(
-                        title = currentTitle.orEmpty(),
-                        artist = currentArtist.orEmpty(),
-                        isPlaying = isPlaying,
-                        onPrev = { controller?.seekToPrevious() },
-                        onPlayPause = {
-                            controller?.let { if (it.isPlaying) it.pause() else it.play() }
-                        },
-                        onNext = { controller?.seekToNext() }
-                    )
-                }
-                NavigationBar {
-                    NavigationBarItem(
-                        selected = activeTab == Tab.TRACKS,
-                        onClick = { activeTab = Tab.TRACKS },
-                        icon = { Icon(Icons.Filled.LibraryMusic, contentDescription = null) },
-                        label = { Text(Tab.TRACKS.label) }
-                    )
-                    NavigationBarItem(
-                        selected = activeTab == Tab.LIKED,
-                        onClick = { activeTab = Tab.LIKED },
-                        icon = { Icon(Icons.Filled.Favorite, contentDescription = null) },
-                        label = { Text(Tab.LIKED.label) }
-                    )
-                    NavigationBarItem(
-                        selected = activeTab == Tab.PLAYLISTS,
-                        onClick = { activeTab = Tab.PLAYLISTS },
-                        icon = { Icon(Icons.Filled.QueueMusic, contentDescription = null) },
-                        label = { Text(Tab.PLAYLISTS.label) }
-                    )
-                    NavigationBarItem(
-                        selected = activeTab == Tab.SETTINGS,
-                        onClick = { activeTab = Tab.SETTINGS },
-                        icon = { Icon(Icons.Filled.Settings, contentDescription = null) },
-                        label = { Text(Tab.SETTINGS.label) }
-                    )
+        LaunchedEffect(Unit) {
+            if (!prefs.getBoolean(KEY_NOTIF_PERMISSION_ASKED, false)) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                prefs.edit().putBoolean(KEY_NOTIF_PERMISSION_ASKED, true).apply()
+                if (!granted) {
+                    permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             }
         }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp)
-        ) {
-            Spacer(Modifier.height(12.dp))
-            Text(activeTab.label, style = MaterialTheme.typography.headlineSmall)
-            errorMsg?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 6.dp))
-            }
-            Spacer(Modifier.height(8.dp))
+    }
 
-            when (activeTab) {
-                Tab.TRACKS, Tab.LIKED -> {
-                    if (activeTab == Tab.TRACKS) {
-                        OutlinedTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            placeholder = { Text("Search tracks...") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(8.dp))
-                    }
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        itemsIndexed(tracks, key = { _, t -> t.id }) { index, track ->
-                            TrackRow(
-                                track = track,
-                                onClick = {
-                                    val items = tracks.map { t ->
-                                        MediaItem.Builder()
-                                            .setMediaId(t.id)
-                                            .setUri(app.apiClient.streamUrl(t.id))
-                                            .setMediaMetadata(
-                                                MediaMetadata.Builder()
-                                                    .setTitle(t.title)
-                                                    .setArtist(t.artistName)
-                                                    .setAlbumTitle(t.albumTitle)
-                                                    .build()
+    BackHandler(
+        enabled = isNowPlayingVisible || backStack.isNotEmpty() || activeTab != TopLevelTab.HOME
+    ) {
+        viewModel.handleBack()
+    }
+
+    val currentTrack = playbackState.currentTrack
+    val hasMiniPlayer = currentTrack != null
+    val miniCoverUrl = remember(currentTrack?.resolvedId, currentTrack?.coverHash, currentTrack?.coverUrl) {
+        currentTrack?.let { app.apiClient.resolveCoverUrl(it, size = "thumb") }
+    }
+    val currentRoute = backStack.lastOrNull()
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isExpanded = maxWidth >= 600.dp
+
+            if (!isExpanded) {
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    contentWindowInsets = WindowInsets.systemBars,
+                    snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+                    bottomBar = {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            if (hasMiniPlayer) {
+                                MiniPlayerBar(
+                                    playbackState = playbackState,
+                                    coverUrl = miniCoverUrl,
+                                    onOpenNowPlaying = { viewModel.showNowPlaying(true) },
+                                    onToggleLike = { currentTrack?.let(viewModel::toggleLike) },
+                                    onTogglePlayPause = { app.playbackManager.togglePlayPause() },
+                                    onNext = { app.playbackManager.seekToNext() },
+                                    onPrevious = { app.playbackManager.seekToPrevious() },
+                                    isDockedWide = false
+                                )
+                            }
+                            NavigationBar {
+                                TopLevelTab.entries.forEach { tab ->
+                                    val selected = currentRoute == null && activeTab == tab
+                                    val label = tab.label(strings)
+                                    NavigationBarItem(
+                                        selected = selected,
+                                        onClick = { viewModel.selectTab(tab) },
+                                        icon = {
+                                            Icon(
+                                                imageVector = tab.icon(),
+                                                contentDescription = label
                                             )
-                                            .build()
-                                    }
-                                    controller?.setMediaItems(items, index, 0L)
-                                    controller?.prepare()
-                                    controller?.play()
+                                        },
+                                        label = {
+                                            Text(
+                                                text = label,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                ) { innerPadding ->
+                    MwlDestinationHost(
+                        currentRoute = currentRoute,
+                        activeTab = activeTab,
+                        viewModel = viewModel,
+                        contentPadding = innerPadding
+                    )
+                }
+            } else {
+                val layoutDirection = LocalLayoutDirection.current
+                val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                val endInset = WindowInsets.safeDrawing
+                    .only(WindowInsetsSides.End)
+                    .asPaddingValues()
+                    .calculateRightPadding(layoutDirection)
+                val wideContentPadding = PaddingValues(
+                    start = 0.dp,
+                    top = statusTop,
+                    end = endInset,
+                    bottom = navBottom + if (hasMiniPlayer) 88.dp else 0.dp
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                ) {
+                    NavigationRail(
+                        windowInsets = WindowInsets.safeDrawing.only(
+                            WindowInsetsSides.Start + WindowInsetsSides.Vertical
+                        )
+                    ) {
+                        TopLevelTab.entries.forEach { tab ->
+                            val selected = currentRoute == null && activeTab == tab
+                            val label = tab.label(strings)
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = tab.icon(),
+                                        contentDescription = label
+                                    )
                                 },
-                                onToggleLike = {
-                                    scope.launch {
-                                        val next = !track.isLiked
-                                        runCatching { app.apiClient.setLike(track.id, next) }
-                                            .onSuccess {
-                                                tracks = tracks.map {
-                                                    if (it.id == track.id) it.copy(isLiked = next) else it
-                                                }
-                                            }
-                                            .onFailure { errorMsg = it.message }
-                                    }
+                                label = {
+                                    Text(
+                                        text = label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             )
-                            HorizontalDivider()
                         }
                     }
-                }
-                Tab.PLAYLISTS -> {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        itemsIndexed(playlists, key = { _, p -> p.id }) { _, p ->
-                            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
-                                Text(p.name, style = MaterialTheme.typography.titleMedium)
-                                Text("${p.trackCount} tracks", style = MaterialTheme.typography.bodySmall)
-                            }
-                            HorizontalDivider()
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    ) {
+                        MwlDestinationHost(
+                            currentRoute = currentRoute,
+                            activeTab = activeTab,
+                            viewModel = viewModel,
+                            contentPadding = wideContentPadding
+                        )
+
+                        if (hasMiniPlayer) {
+                            MiniPlayerBar(
+                                playbackState = playbackState,
+                                coverUrl = miniCoverUrl,
+                                onOpenNowPlaying = { viewModel.showNowPlaying(true) },
+                                onToggleLike = { currentTrack?.let(viewModel::toggleLike) },
+                                onTogglePlayPause = { app.playbackManager.togglePlayPause() },
+                                onNext = { app.playbackManager.seekToNext() },
+                                onPrevious = { app.playbackManager.seekToPrevious() },
+                                isDockedWide = true,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .navigationBarsPadding()
+                                    .windowInsetsPadding(
+                                        WindowInsets.displayCutout.only(WindowInsetsSides.End)
+                                    )
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .widthIn(max = 680.dp)
+                            )
                         }
-                    }
-                }
-                Tab.SETTINGS -> {
-                    val session = app.tokenStore.get()
-                    val cacheMb = "%.1f".format(app.offlineCache.cacheSizeBytes / (1024.0 * 1024.0))
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("User: ${session?.username ?: "-"} (${session?.role ?: "-"})")
-                        Text("Server: ${session?.serverUrl ?: app.apiClient.baseUrl}")
-                        Text("Audio cache used: $cacheMb MB")
-                        Button(onClick = {
-                            scope.launch {
-                                controller?.stop()
-                                controller?.clearMediaItems()
-                                app.apiClient.logout()
-                                isSignedIn = false
-                            }
-                        }) {
-                            Text("Sign Out")
-                        }
+
+                        SnackbarHost(
+                            hostState = snackbarHostState,
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    bottom = if (hasMiniPlayer) 86.dp else 12.dp
+                                )
+                        )
                     }
                 }
             }
         }
-    }
-}
 
-@Composable
-private fun AuthScreen(
-    initialUrl: String,
-    onSubmit: suspend (url: String, user: String, pass: String, invite: String?) -> Unit
-) {
-    val scope = rememberCoroutineScope()
-    var url by remember { mutableStateOf(initialUrl) }
-    var username by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
-    var inviteCode by remember { mutableStateOf("") }
-    var isRegister by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text("MWL Music", style = MaterialTheme.typography.headlineMedium)
-        Spacer(Modifier.height(16.dp))
-        OutlinedTextField(value = url, onValueChange = { url = it }, label = { Text("Server URL") }, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, modifier = Modifier.fillMaxWidth())
-        Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Password") },
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth()
+        NowPlayingSheet(
+            visible = isNowPlayingVisible,
+            viewModel = viewModel,
+            onDismiss = { viewModel.showNowPlaying(false) }
         )
-        if (isRegister) {
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(value = inviteCode, onValueChange = { inviteCode = it }, label = { Text("Invite Code") }, modifier = Modifier.fillMaxWidth())
-        }
-        error?.let {
-            Spacer(Modifier.height(8.dp))
-            Text(it, color = MaterialTheme.colorScheme.error)
-        }
-        Spacer(Modifier.height(16.dp))
-        Button(
-            modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                error = null
-                scope.launch {
-                    runCatching { onSubmit(url, username.trim(), password, if (isRegister) inviteCode.trim() else null) }
-                        .onFailure { error = it.message ?: "Authentication failed" }
-                }
-            }
-        ) {
-            Text(if (isRegister) "Create Account" else "Sign In")
-        }
-        TextButton(onClick = { isRegister = !isRegister }) {
-            Text(if (isRegister) "Already have an account? Sign in" else "Have an invite? Register")
-        }
-    }
-}
 
-@Composable
-private fun TrackRow(track: TrackDto, onClick: () -> Unit, onToggleLike: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(track.title, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("${track.artistName} · ${track.albumTitle}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (isQueueSheetVisible) {
+            QueueBottomSheet(
+                playbackState = playbackState,
+                resolveCoverUrl = { track -> app.apiClient.resolveCoverUrl(track, size = "thumb") },
+                onDismiss = { viewModel.showQueueSheet(false) },
+                onSkipToIndex = { index -> app.playbackManager.skipToIndex(index) },
+                onMoveItem = { from, to -> app.playbackManager.moveQueueItem(from, to) },
+                onRemoveItem = { index -> app.playbackManager.removeFromQueue(index) },
+                onClearQueue = { app.playbackManager.clearQueue() },
+                onSaveQueueAsPlaylist = {
+                    viewModel.showQueueSheet(false)
+                    viewModel.showSaveQueueAsPlaylistDialog(true)
+                }
+            )
         }
-        IconButton(onClick = onToggleLike) {
-            Icon(
-                imageVector = if (track.isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                contentDescription = "Like"
+
+        if (isSleepTimerSheetVisible) {
+            SleepTimerSheet(
+                currentMode = playbackState.sleepTimerMode,
+                remainingMs = playbackState.sleepTimerRemainingMs,
+                onDismiss = { viewModel.showSleepTimerSheet(false) },
+                onSelectMode = { mode -> app.playbackManager.setSleepTimer(mode) }
+            )
+        }
+
+        activeTrackForActions?.let { track ->
+            TrackActionsBottomSheet(
+                track = track,
+                imageUrl = app.apiClient.resolveCoverUrl(track, size = "thumb"),
+                isPinned = pinnedTrackIds.contains(track.resolvedId),
+                isPinning = pinningTrackIds.containsKey(track.resolvedId),
+                onDismiss = { viewModel.openTrackActions(null) },
+                onPlayNext = {
+                    viewModel.playTrackNext(track)
+                    viewModel.openTrackActions(null)
+                },
+                onAddToQueue = {
+                    viewModel.addToQueue(track)
+                    viewModel.openTrackActions(null)
+                },
+                onAddToPlaylist = {
+                    viewModel.openTrackActions(null)
+                    viewModel.openPlaylistPicker(track)
+                },
+                onToggleLike = {
+                    viewModel.toggleLike(track)
+                    viewModel.openTrackActions(null)
+                },
+                onTogglePin = if (!track.isExternal) {
+                    {
+                        viewModel.togglePinTrack(track)
+                        viewModel.openTrackActions(null)
+                    }
+                } else {
+                    null
+                },
+                onStartRadio = {
+                    viewModel.startRadio(
+                        trackId = track.resolvedId.takeIf { it.isNotBlank() },
+                        artistId = track.artistId.takeIf { it.isNotBlank() }
+                    )
+                    viewModel.openTrackActions(null)
+                },
+                onGoToAlbum = if (!track.isExternal && track.albumId.isNotBlank()) {
+                    {
+                        viewModel.openTrackActions(null)
+                        viewModel.showNowPlaying(false)
+                        viewModel.openRoute(DetailRoute.AlbumDetail(track.albumId))
+                    }
+                } else {
+                    null
+                },
+                onGoToArtist = if (!track.isExternal && track.artistId.isNotBlank()) {
+                    {
+                        viewModel.openTrackActions(null)
+                        viewModel.showNowPlaying(false)
+                        viewModel.openRoute(DetailRoute.ArtistDetail(track.artistId))
+                    }
+                } else {
+                    null
+                },
+                onImport = if (track.isExternal && track.canImport && !track.inLibrary) {
+                    {
+                        viewModel.importExternalTrack(track)
+                        viewModel.openTrackActions(null)
+                    }
+                } else {
+                    null
+                }
+            )
+        }
+
+        trackPendingPlaylistAdd?.let { pendingTrack ->
+            PlaylistPickerSheet(
+                playlists = playlists,
+                onDismiss = { viewModel.openPlaylistPicker(null) },
+                onSelectPlaylist = { playlist ->
+                    viewModel.addTrackToPlaylist(playlist.id, pendingTrack)
+                    viewModel.openPlaylistPicker(null)
+                },
+                onCreateNew = { showCreatePlaylistFromPicker = true }
+            )
+        }
+
+        if (showCreatePlaylistFromPicker) {
+            CreateEditPlaylistDialog(
+                isEdit = false,
+                onDismiss = { showCreatePlaylistFromPicker = false },
+                onConfirm = { name, description ->
+                    viewModel.createPlaylist(name, description)
+                    showCreatePlaylistFromPicker = false
+                }
+            )
+        }
+
+        if (showSaveQueueDialog) {
+            CreateEditPlaylistDialog(
+                isEdit = false,
+                onDismiss = { viewModel.showSaveQueueAsPlaylistDialog(false) },
+                onConfirm = { name, description ->
+                    viewModel.saveQueueAsPlaylist(name, description)
+                    viewModel.showSaveQueueAsPlaylistDialog(false)
+                }
             )
         }
     }
 }
 
 @Composable
-private fun MiniPlayerBar(
-    title: String,
-    artist: String,
-    isPlaying: Boolean,
-    onPrev: () -> Unit,
-    onPlayPause: () -> Unit,
-    onNext: () -> Unit
+private fun MwlDestinationHost(
+    currentRoute: DetailRoute?,
+    activeTab: TopLevelTab,
+    viewModel: MainViewModel,
+    contentPadding: PaddingValues
 ) {
-    Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(artist, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            IconButton(onClick = onPrev) { Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous") }
-            IconButton(onClick = onPlayPause) {
-                Icon(if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow, contentDescription = "Play/Pause")
-            }
-            IconButton(onClick = onNext) { Icon(Icons.Filled.SkipNext, contentDescription = "Next") }
+    val destinationKey: Any = currentRoute ?: activeTab
+    Crossfade(
+        targetState = destinationKey,
+        animationSpec = tween(durationMillis = 180),
+        label = "destinationCrossfade"
+    ) { target ->
+        when (target) {
+            is DetailRoute.AlbumDetail -> AlbumDetailScreen(
+                albumId = target.albumId,
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            is DetailRoute.ArtistDetail -> ArtistDetailScreen(
+                artistId = target.artistId,
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            is DetailRoute.PlaylistDetail -> PlaylistDetailScreen(
+                playlistId = target.playlistId,
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            is DetailRoute.MixDetail -> MixDetailScreen(
+                mix = target.mix,
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            is DetailRoute.Stats -> StatsScreen(
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            TopLevelTab.HOME -> HomeScreen(
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            TopLevelTab.SEARCH -> SearchScreen(
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            TopLevelTab.LIBRARY -> LibraryScreen(
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
+            TopLevelTab.SETTINGS -> SettingsScreen(
+                viewModel = viewModel,
+                contentPadding = contentPadding
+            )
         }
     }
 }
