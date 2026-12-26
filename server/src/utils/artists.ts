@@ -12,7 +12,8 @@ const SLASH_OR_SEMI_RE = /\s*[;\uff1b]\s*|\s+[\/\uff0f]\s*|[\/\uff0f]\s+/;
 const COMMA_SPLIT_RE = /,\s+(?!(?:jr\.?|sr\.?|inc\.?|ltd\.?)\b)|\uff0c\s*/i;
 const TRAILING_PAREN_RE = /^(.+?)\s*[(\uff08]([^()\uff08\uff09]+)[)\uff09]\s*$/;
 const SOFT_COLLAB_RE = /\s+(?:&|\uff06|x|\u00d7|vs\.?|with|\+)\s+/i;
-const BAND_TAIL_RE = /^(?:the|his|her|their)\s+/i;
+const STRICT_BOTH_KNOWN_RE = /^(?:x|with|\+)$/i;
+const BAND_TAIL_RE = /^(?:the|his|her|their|friends|band|orchestra|choir|ensemble|crew|gang|family|boys|girls|brothers|sisters|co\.?|company|machine|rockets)\b/i;
 
 const SOFT_COLLAB_ALLOWLIST = new Set([
   'simon & garfunkel',
@@ -180,13 +181,14 @@ export function collapseParentheticalArtistAliases(db: SqliteDb): number {
     SELECT track_id, ?, position FROM track_artists WHERE artist_id = ?
   `);
   const deleteLinks = db.prepare('DELETE FROM track_artists WHERE artist_id = ?');
-  const updatePrimary = db.prepare('UPDATE tracks SET artist_id = ? WHERE artist_id = ?');
+  const nowIso = new Date().toISOString();
+  const updatePrimary = db.prepare('UPDATE tracks SET artist_id = ?, updated_at = ? WHERE artist_id = ?');
 
   const tx = db.transaction(() => {
     for (const { aliasId, baseId } of redirects) {
       copyLinks.run(baseId, aliasId);
       deleteLinks.run(aliasId);
-      updatePrimary.run(baseId, aliasId);
+      updatePrimary.run(baseId, nowIso, aliasId);
     }
   });
   tx();
@@ -213,7 +215,7 @@ export function splitKnownCollaborations(db: SqliteDb): number {
     'INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)'
   );
   const deleteLinks = db.prepare('DELETE FROM track_artists WHERE artist_id = ?');
-  const updatePrimary = db.prepare('UPDATE tracks SET artist_id = ? WHERE artist_id = ?');
+  const updatePrimary = db.prepare('UPDATE tracks SET artist_id = ?, updated_at = ? WHERE artist_id = ?');
 
   for (let pass = 0; pass < 3; pass++) {
     const active = db
@@ -247,9 +249,11 @@ export function splitKnownCollaborations(db: SqliteDb): number {
       // Protect "<Frontman> & The <Backing Band>" patterns (e.g. "Tom Petty & The Heartbreakers").
       if (rawParts.slice(1).some((p) => BAND_TAIL_RE.test(p))) continue;
 
-      // Only split when at least one part already exists as a standalone artist in the DB.
-      const hasKnownPart = rawParts.some((p) => standaloneNorms.has(normalizeKey(p)));
-      if (!hasKnownPart) continue;
+      // Require all sides to be known standalone artists for ambiguous delimiters (" x ", " + ", " with ").
+      const delimMatches = row.name.match(new RegExp(SOFT_COLLAB_RE.source, 'gi')) ?? [];
+      const hasAmbiguousDelim = delimMatches.some((d) => STRICT_BOTH_KNOWN_RE.test(d.trim()));
+      const knownCount = rawParts.filter((p) => standaloneNorms.has(normalizeKey(p))).length;
+      if (hasAmbiguousDelim ? knownCount < rawParts.length : knownCount < 1) continue;
 
       const seen = new Set<string>();
       const uniqueParts: string[] = [];
@@ -290,7 +294,7 @@ export function splitKnownCollaborations(db: SqliteDb): number {
           }
         }
         deleteLinks.run(oldId);
-        updatePrimary.run(partIds[0], oldId);
+        updatePrimary.run(partIds[0], nowIso, oldId);
         totalSplit++;
       }
     });
@@ -340,7 +344,7 @@ export function backfillTrackArtists(db: SqliteDb, refreshDelimited = false): vo
     'INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)'
   );
   const updateTrackPrimary = db.prepare(
-    'UPDATE tracks SET artist_id = ? WHERE id = ? AND artist_id != ?'
+    'UPDATE tracks SET artist_id = ?, updated_at = ? WHERE id = ? AND artist_id != ?'
   );
 
   const nowIso = new Date().toISOString();
@@ -368,7 +372,7 @@ export function backfillTrackArtists(db: SqliteDb, refreshDelimited = false): vo
         insertLink.run(row.id, artistIds[i], i);
       }
       if (artistIds[0] !== row.artist_id) {
-        updateTrackPrimary.run(artistIds[0], row.id, artistIds[0]);
+        updateTrackPrimary.run(artistIds[0], nowIso, row.id, artistIds[0]);
       }
     }
   });
@@ -393,7 +397,11 @@ function setsOverlap(a: Set<string>, b: Set<string>): boolean {
   return false;
 }
 
-function shouldMergeAlbums(a: AlbumCandidate, b: AlbumCandidate): boolean {
+function shouldMergeAlbums(
+  a: AlbumCandidate,
+  b: AlbumCandidate,
+  albumTitlesByDir: Map<string, Set<string>>
+): boolean {
   const overlapArtist = setsOverlap(a.artistTokens, b.artistTokens);
   const overlapDir = setsOverlap(a.dirs, b.dirs);
   const sameCover = Boolean(a.cover_hash && b.cover_hash && a.cover_hash === b.cover_hash);
@@ -401,8 +409,14 @@ function shouldMergeAlbums(a: AlbumCandidate, b: AlbumCandidate): boolean {
   const compatibleYear = a.year === null || b.year === null || a.year === b.year;
   const compatibleCover = a.cover_hash === null || b.cover_hash === null || a.cover_hash === b.cover_hash;
 
-  // Same title + same directory (e.g. OST/compilations split by track composer).
-  if (overlapDir) return true;
+  // Same title + same dedicated directory (all tracks in that folder belong to this album title).
+  // Prevents merging unrelated "Greatest Hits" / "Untitled" albums dumped in a shared Downloads folder.
+  if (overlapDir) {
+    const dedicatedDir = [...a.dirs].some(
+      (dir) => b.dirs.has(dir) && (albumTitlesByDir.get(dir)?.size ?? 0) === 1
+    );
+    if (dedicatedDir || sameCover) return true;
+  }
   // Same title + same non-null cover + same year (e.g. Cyberpunk 2077 OST split across composers).
   if (sameCover && sameYear) return true;
   // Same title + overlapping artist + (same cover OR same year OR both fields compatible).
@@ -432,17 +446,26 @@ export function mergeDuplicateAlbums(db: SqliteDb): number {
   }>;
 
   const dirRows = db
-    .prepare('SELECT album_id, root_id, rel_path FROM tracks WHERE is_available = 1')
-    .all() as Array<{ album_id: string; root_id: string; rel_path: string }>;
+    .prepare('SELECT album_id, album_title, root_id, rel_path FROM tracks WHERE is_available = 1')
+    .all() as Array<{ album_id: string; album_title: string; root_id: string; rel_path: string }>;
 
   const dirsByAlbum = new Map<string, Set<string>>();
+  const albumTitlesByDir = new Map<string, Set<string>>();
   for (const dr of dirRows) {
+    const dirKey = `${dr.root_id}::${path.posix.dirname(dr.rel_path)}`;
     let set = dirsByAlbum.get(dr.album_id);
     if (!set) {
       set = new Set<string>();
       dirsByAlbum.set(dr.album_id, set);
     }
-    set.add(`${dr.root_id}::${path.posix.dirname(dr.rel_path)}`);
+    set.add(dirKey);
+
+    let titleSet = albumTitlesByDir.get(dirKey);
+    if (!titleSet) {
+      titleSet = new Set<string>();
+      albumTitlesByDir.set(dirKey, titleSet);
+    }
+    titleSet.add(normalizeKey(dr.album_title || 'Unknown Album'));
   }
 
   const byTitle = new Map<string, AlbumCandidate[]>();
@@ -501,7 +524,7 @@ export function mergeDuplicateAlbums(db: SqliteDb): number {
           for (let j = 0; j < group.length; j++) {
             if (visited.has(j)) continue;
             const other = group[j];
-            if (other && shouldMergeAlbums(cur, other)) {
+            if (other && shouldMergeAlbums(cur, other, albumTitlesByDir)) {
               visited.add(j);
               stack.push(j);
             }
@@ -549,4 +572,24 @@ export function mergeDuplicateAlbums(db: SqliteDb): number {
   tx();
 
   return mergedCount;
+}
+
+/**
+ * Removes artists and albums that are no longer referenced by any track row.
+ */
+export function pruneOrphanedEntities(db: SqliteDb): { artists: number; albums: number } {
+  const tx = db.transaction(() => {
+    const albumsInfo = db
+      .prepare('DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM tracks)')
+      .run();
+    const artistsInfo = db
+      .prepare(`
+        DELETE FROM artists
+        WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks)
+          AND id NOT IN (SELECT DISTINCT artist_id FROM track_artists)
+      `)
+      .run();
+    return { artists: artistsInfo.changes, albums: albumsInfo.changes };
+  });
+  return tx();
 }

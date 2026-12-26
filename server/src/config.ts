@@ -16,6 +16,10 @@ const envSchema = z.object({
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30000).default(7000),
   MAX_TRANSLATE_LENGTH: z.coerce.number().int().min(100).max(50000).default(15000),
   COOKIE_SECURE: z.enum(['0', '1']).optional(),
+  TRUST_PROXY: z.string().optional(),
+  YT_DLP_PATH: z.string().optional(),
+  FFMPEG_PATH: z.string().optional(),
+  DISCOVER_ENABLED: z.enum(['0', '1']).default('1'),
 });
 
 export interface AppConfig {
@@ -34,6 +38,19 @@ export interface AppConfig {
   upstreamTimeoutMs: number;
   maxTranslateLength: number;
   cookieSecure: boolean;
+  trustProxy: boolean | number | string;
+  ytDlpPath: string | null;
+  ffmpegPath: string | null;
+  discoverEnabled: boolean;
+}
+
+function parseTrustProxy(raw: string | undefined): boolean | number | string {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '0' || trimmed.toLowerCase() === 'false') return false;
+  if (trimmed === '1' || trimmed.toLowerCase() === 'true') return 1;
+  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  return trimmed;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
@@ -65,5 +82,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     upstreamTimeoutMs: v.UPSTREAM_TIMEOUT_MS,
     maxTranslateLength: v.MAX_TRANSLATE_LENGTH,
     cookieSecure: v.COOKIE_SECURE ? v.COOKIE_SECURE === '1' : v.NODE_ENV === 'production',
+    trustProxy: parseTrustProxy(v.TRUST_PROXY),
+    ytDlpPath: v.YT_DLP_PATH?.trim() || null,
+    ffmpegPath: v.FFMPEG_PATH?.trim() || null,
+    discoverEnabled: v.DISCOVER_ENABLED === '1',
   };
 }

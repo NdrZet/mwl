@@ -5,14 +5,18 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { AppConfig } from './config';
 import { SqliteDb } from './db/client';
-import { createAuthMiddleware, requireRole } from './middleware/auth';
+import { createAuthMiddleware, requireAdminCsrf, requireRole } from './middleware/auth';
 import { errorHandler } from './middleware/errorHandler';
-import { createAuthRouter } from './modules/auth/router';
-import { createLibraryRouter } from './modules/library/router';
-import { createMediaRouter } from './modules/media/router';
-import { createUserRouter } from './modules/user/router';
 import { createAdminRouter } from './modules/admin/router';
 import { LibraryScanner } from './modules/admin/scanner';
+import { createAuthRouter } from './modules/auth/router';
+import { createDiscoverRouter } from './modules/discover/router';
+import { DiscoverService } from './modules/discover/service';
+import { createLibraryRouter } from './modules/library/router';
+import { createMediaRouter } from './modules/media/router';
+import { createRecommendationsRouter } from './modules/recommendations/router';
+import { RecommendationsService } from './modules/recommendations/service';
+import { createPlayEventsLimiter, createRecordPlayHandler, createUserRouter } from './modules/user/router';
 
 function resolveAdminDir(): string {
   const fromDist = path.resolve(__dirname, '..', '..', 'public', 'admin');
@@ -23,6 +27,8 @@ function resolveAdminDir(): string {
 export function createApp(config: AppConfig, db: SqliteDb) {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', config.trustProxy);
+
   app.use(
     helmet({
       contentSecurityPolicy: {
@@ -30,11 +36,14 @@ export function createApp(config: AppConfig, db: SqliteDb) {
           defaultSrc: ["'self'"],
           scriptSrc: ["'self'"],
           styleSrc: ["'self'"],
-          imgSrc: ["'self'", 'data:'],
+          imgSrc: ["'self'", 'data:', 'blob:'],
+          mediaSrc: ["'self'", 'blob:'],
+          fontSrc: ["'self'", 'data:'],
           connectSrc: ["'self'"],
           objectSrc: ["'none'"],
           frameAncestors: ["'none'"],
           baseUri: ["'self'"],
+          formAction: ["'self'"],
         },
       },
     })
@@ -63,13 +72,25 @@ export function createApp(config: AppConfig, db: SqliteDb) {
 
   const requireAuth = createAuthMiddleware(config, db);
   const scanner = new LibraryScanner(config, db);
+  const discover = new DiscoverService(config, db, scanner);
+  const recommendations = new RecommendationsService(db, discover);
+  const playEventsLimiter = createPlayEventsLimiter(config);
 
   const v1 = express.Router();
   v1.use('/auth', createAuthRouter(config, db, requireAuth));
   v1.use('/', requireAuth, createLibraryRouter(config, db));
   v1.use('/', requireAuth, createMediaRouter(config, db));
-  v1.use('/me', requireAuth, createUserRouter(db));
-  v1.use('/admin', requireAuth, requireRole('admin'), createAdminRouter(db, scanner));
+  v1.use('/me', requireAuth, createUserRouter(db, config));
+  v1.post('/user/play-events', requireAuth, playEventsLimiter, createRecordPlayHandler(db));
+  v1.use('/recommendations', requireAuth, createRecommendationsRouter(db, recommendations));
+  v1.use('/discover', requireAuth, createDiscoverRouter(config, db, discover));
+  v1.use(
+    '/admin',
+    requireAuth,
+    requireRole('admin'),
+    requireAdminCsrf(config),
+    createAdminRouter(config, db, scanner)
+  );
 
   app.use('/api/v1', v1);
 
@@ -84,5 +105,5 @@ export function createApp(config: AppConfig, db: SqliteDb) {
 
   app.use(errorHandler);
 
-  return { app, scanner };
+  return { app, scanner, discover, recommendations };
 }

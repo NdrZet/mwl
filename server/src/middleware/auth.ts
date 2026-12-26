@@ -4,26 +4,16 @@ import { AppConfig } from '../config';
 import { Errors } from '../errors';
 import { SqliteDb } from '../db/client';
 import { ACCESS_COOKIE_NAME, parseCookieHeader } from '../utils/cookies';
+import { isSameOriginStrict } from '../utils/http';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-
-function isSameOrigin(req: Request, allowedOrigins: string[]): boolean {
-  const origin = req.headers.origin;
-  if (!origin || typeof origin !== 'string') return true;
-  if (allowedOrigins.includes(origin)) return true;
-  try {
-    const parsed = new URL(origin);
-    return parsed.host === req.headers.host;
-  } catch {
-    return false;
-  }
-}
 
 export interface AuthUser {
   id: string;
   username: string;
   role: 'admin' | 'member';
   sessionId: string;
+  authMethod: 'bearer' | 'cookie';
 }
 
 declare global {
@@ -58,7 +48,11 @@ export function createAuthMiddleware(config: AppConfig, db: SqliteDb) {
 
       if (!token) throw Errors.unauthorized();
 
-      if (usedCookie && !SAFE_METHODS.has(req.method) && !isSameOrigin(req, config.allowedOrigins)) {
+      if (
+        usedCookie &&
+        !SAFE_METHODS.has(req.method) &&
+        !isSameOriginStrict(req, config.allowedOrigins, { allowCustomHeader: true })
+      ) {
         throw Errors.forbidden('Cross-origin cookie request blocked');
       }
 
@@ -93,6 +87,7 @@ export function createAuthMiddleware(config: AppConfig, db: SqliteDb) {
         username: row.username,
         role: row.role,
         sessionId,
+        authMethod: usedCookie ? 'cookie' : 'bearer',
       };
       next();
     } catch (err) {
@@ -110,6 +105,23 @@ export function requireRole(role: 'admin' | 'member') {
     if (!req.user) return next(Errors.unauthorized());
     if (role === 'admin' && req.user.role !== 'admin') {
       return next(Errors.forbidden('Admin privileges required'));
+    }
+    next();
+  };
+}
+
+export function requireAdminCsrf(config: AppConfig) {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    if (SAFE_METHODS.has(req.method)) return next();
+    if (req.user?.authMethod === 'cookie') {
+      if (
+        !isSameOriginStrict(req, config.allowedOrigins, {
+          allowCustomHeader: true,
+          requireAdminHeader: true,
+        })
+      ) {
+        return next(Errors.forbidden('Missing required CSRF header X-MWL-Admin: 1 or invalid origin'));
+      }
     }
     next();
   };

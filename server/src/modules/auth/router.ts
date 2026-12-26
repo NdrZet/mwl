@@ -14,6 +14,7 @@ import {
   REFRESH_COOKIE_NAME,
   setAuthCookies,
 } from '../../utils/cookies';
+import { isSameOriginStrict } from '../../utils/http';
 
 const ARGON2_OPTIONS = {
   memoryCost: 65536,
@@ -73,13 +74,37 @@ export function createAuthRouter(
 ) {
   const router = Router();
 
-  const authLimiter = rateLimit({
+  const loginLimiter = rateLimit({
     windowMs: 60_000,
     limit: config.nodeEnv === 'test' ? 1000 : 15,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
-    message: { error: { code: 'RATE_LIMITED', message: 'Too many authentication attempts' } },
+    message: { error: { code: 'RATE_LIMITED', message: 'Too many login attempts' } },
   });
+
+  const registerLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: config.nodeEnv === 'test' ? 1000 : 10,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: { code: 'RATE_LIMITED', message: 'Too many registration attempts' } },
+  });
+
+  const refreshLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: config.nodeEnv === 'test' ? 1000 : 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: { code: 'RATE_LIMITED', message: 'Too many token refresh attempts' } },
+  });
+
+  let dummyHashPromise: Promise<string> | null = null;
+  const getDummyHash = () => {
+    if (!dummyHashPromise) {
+      dummyHashPromise = hashPassword('mwl-dummy-timing-guard-password-000');
+    }
+    return dummyHashPromise;
+  };
 
   const signAccessToken = async (userId: string, role: string, sessionId: string) => {
     const nowSec = Math.floor(Date.now() / 1000);
@@ -126,11 +151,30 @@ export function createAuthRouter(
 
   router.post(
     '/register',
-    authLimiter,
+    registerLimiter,
     asyncHandler(async (req, res) => {
       const body = registerSchema.parse(req.body);
       const codeHash = sha256Hex(body.inviteCode);
       const nowIso = new Date().toISOString();
+
+      // Validate invite and uniqueness BEFORE running expensive Argon2id hashing.
+      const preInvite = db
+        .prepare('SELECT id, email_hint, expires_at, used_at FROM invites WHERE code_hash = ?')
+        .get(codeHash) as
+        | { id: string; email_hint: string | null; expires_at: string; used_at: string | null }
+        | undefined;
+      if (!preInvite || preInvite.used_at !== null || Date.parse(preInvite.expires_at) <= Date.now()) {
+        throw Errors.validation('Invalid or expired invite code');
+      }
+      if (preInvite.email_hint && body.email?.toLowerCase() !== preInvite.email_hint.toLowerCase()) {
+        throw Errors.validation('Invite code does not match the provided email');
+      }
+      const preUser = db
+        .prepare('SELECT id FROM users WHERE username = ? OR (email IS NOT NULL AND email = ?)')
+        .get(body.username, body.email ?? null);
+      if (preUser) {
+        throw Errors.conflict('Username or email already exists');
+      }
 
       const passwordHash = await hashPassword(body.password);
       const userId = generateId();
@@ -185,7 +229,7 @@ export function createAuthRouter(
 
   router.post(
     '/login',
-    authLimiter,
+    loginLimiter,
     asyncHandler(async (req, res) => {
       const body = loginSchema.parse(req.body);
       const user = db
@@ -195,6 +239,8 @@ export function createAuthRouter(
         .get(body.username) as UserRow | undefined;
 
       if (!user || user.is_active !== 1) {
+        // Equalize timing against unknown/inactive usernames.
+        await verify(await getDummyHash(), body.password, ARGON2_OPTIONS).catch(() => false);
         throw Errors.unauthorized('Invalid username or password');
       }
 
@@ -213,19 +259,42 @@ export function createAuthRouter(
 
   router.post(
     '/refresh',
-    authLimiter,
+    refreshLimiter,
     asyncHandler(async (req, res) => {
       const cookies = parseCookieHeader(req.headers.cookie);
       const bodyToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken : undefined;
       const cookieToken = cookies[REFRESH_COOKIE_NAME];
-      const { refreshToken } = refreshSchema.parse({ refreshToken: bodyToken ?? cookieToken });
       const usedCookie = !bodyToken && Boolean(cookieToken);
+
+      if (usedCookie && !isSameOriginStrict(req, config.allowedOrigins, { allowCustomHeader: true })) {
+        throw Errors.forbidden('Cross-origin cookie refresh blocked');
+      }
+
+      const { refreshToken } = refreshSchema.parse({ refreshToken: bodyToken ?? cookieToken });
       const tokenHash = sha256Hex(refreshToken);
       const now = new Date();
+      const nowIso = now.toISOString();
       const newRefreshToken = generateOpaqueToken(32);
       const newExpiresAt = new Date(now.getTime() + config.refreshTokenTtlDays * 86_400_000);
 
-      const rotateTx = db.transaction(() => {
+      type SessionJoinRow = {
+        id: string;
+        user_id: string;
+        expires_at: string;
+        revoked_at: string | null;
+        username: string;
+        email: string | null;
+        role: 'admin' | 'member';
+        is_active: number;
+        created_at: string;
+      };
+
+      type RotateResult =
+        | { ok: true; session: SessionJoinRow }
+        | { ok: false; reason: 'invalid' | 'reused' | 'revoked' | 'expired' };
+
+      // Return failure variants instead of throwing inside the transaction so revocation updates commit.
+      const rotateTx = db.transaction((): RotateResult => {
         const session = db
           .prepare(`
             SELECT s.id, s.user_id, s.expires_at, s.revoked_at,
@@ -234,39 +303,68 @@ export function createAuthRouter(
             JOIN users u ON u.id = s.user_id
             WHERE s.refresh_token_hash = ?
           `)
-          .get(tokenHash) as
-          | {
-              id: string;
-              user_id: string;
-              expires_at: string;
-              revoked_at: string | null;
-              username: string;
-              email: string | null;
-              role: 'admin' | 'member';
-              is_active: number;
-              created_at: string;
-            }
-          | undefined;
+          .get(tokenHash) as SessionJoinRow | undefined;
 
         if (!session) {
-          throw Errors.unauthorized('Invalid refresh token');
+          const reused = db
+            .prepare(`
+              SELECT s.id, s.user_id, s.expires_at, s.revoked_at,
+                     u.username, u.email, u.role, u.is_active, u.created_at
+              FROM sessions s
+              JOIN users u ON u.id = s.user_id
+              WHERE s.previous_refresh_token_hash = ?
+            `)
+            .get(tokenHash) as SessionJoinRow | undefined;
+
+          if (reused) {
+            db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+              .run(nowIso, reused.user_id);
+            return { ok: false, reason: 'reused' };
+          }
+          return { ok: false, reason: 'invalid' };
         }
-        if (session.revoked_at !== null || session.is_active !== 1 || Date.parse(session.expires_at) <= now.getTime()) {
-          db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
-            .run(now.toISOString(), session.user_id);
-          throw Errors.unauthorized('Session revoked or expired');
+
+        if (session.revoked_at !== null || session.is_active !== 1) {
+          if (session.revoked_at === null) {
+            db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?').run(nowIso, session.id);
+          }
+          return { ok: false, reason: 'revoked' };
+        }
+
+        if (Date.parse(session.expires_at) <= now.getTime()) {
+          // Only revoke this expired session; do not sign out other active devices.
+          db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?').run(nowIso, session.id);
+          return { ok: false, reason: 'expired' };
         }
 
         db.prepare(`
           UPDATE sessions
-          SET refresh_token_hash = ?, expires_at = ?, last_used_at = ?
+          SET previous_refresh_token_hash = refresh_token_hash,
+              refresh_token_hash = ?,
+              expires_at = ?,
+              last_used_at = ?
           WHERE id = ?
-        `).run(sha256Hex(newRefreshToken), newExpiresAt.toISOString(), now.toISOString(), session.id);
+        `).run(sha256Hex(newRefreshToken), newExpiresAt.toISOString(), nowIso, session.id);
 
-        return session;
+        return { ok: true, session };
       });
 
-      const rotated = rotateTx();
+      const outcome = rotateTx();
+      if (!outcome.ok) {
+        if (usedCookie) clearAuthCookies(res, config);
+        if (outcome.reason === 'reused') {
+          throw Errors.unauthorized('Refresh token reuse detected; all sessions revoked');
+        }
+        if (outcome.reason === 'expired') {
+          throw Errors.unauthorized('Session expired');
+        }
+        if (outcome.reason === 'revoked') {
+          throw Errors.unauthorized('Session revoked');
+        }
+        throw Errors.unauthorized('Invalid refresh token');
+      }
+
+      const rotated = outcome.session;
       const accessToken = await signAccessToken(rotated.user_id, rotated.role, rotated.id);
       if (usedCookie) {
         setAuthCookies(res, config, accessToken, newRefreshToken);

@@ -8,24 +8,175 @@ import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
-import { sha256Hex } from '../../utils/crypto';
-import { isValidLangCode, resolveContainedFile, resolveCoverFile } from '../../utils/paths';
+import { splitArtistCredits } from '../../utils/artists';
+import { normalizeKey, sha256Hex } from '../../utils/crypto';
+import { matchesIfRange, parseIfNoneMatch, SingleFlight } from '../../utils/http';
+import {
+  isValidLangCode,
+  resolveContainedFileAsync,
+  resolveCoverFileAsync,
+} from '../../utils/paths';
+import { getServerSettings } from '../../utils/settings';
 
 const translateSchema = z.object({
-  text: z.string().min(1),
+  text: z.string().trim().min(1),
   targetLang: z.string().refine(isValidLangCode, 'Invalid language code'),
 });
 
 const romanizeSchema = z.object({
-  text: z.string().min(1),
+  text: z.string().trim().min(1),
 });
 
 const LRC_TIME_RE = /\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/;
+const CYRILLIC_RE = /[\u0400-\u04FF]/;
+const CYRILLIC_GLOBAL_RE = /[\u0400-\u04FF]/g;
+const LETTER_GLOBAL_RE = /\p{L}/gu;
+const CJK_HANGUL_RE = /[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
+const LYRICS_NONE_TTL_MS = 24 * 60 * 60 * 1000;
 
-function sendCoverFile(req: Request, res: Response, cacheDir: string, coverHash: string | null) {
+export function isPredominantlyCyrillic(text: string): boolean {
+  const stripped = text.replace(/\[[^\]]*\]/g, ' ');
+  const letters = stripped.match(LETTER_GLOBAL_RE);
+  if (!letters || letters.length < 12) return false;
+  const cyrillic = stripped.match(CYRILLIC_GLOBAL_RE);
+  return (cyrillic?.length ?? 0) / letters.length > 0.3;
+}
+
+export interface LrclibCandidate {
+  syncedLyrics?: string;
+  plainLyrics?: string;
+  duration?: number;
+  trackName?: string;
+  artistName?: string;
+}
+
+function tokenOverlapScore(a: string, b: string): number {
+  const normA = normalizeKey(a);
+  const normB = normalizeKey(b);
+  if (!normA || !normB) return 0;
+  if (normA === normB) return 1;
+  if (normA.includes(normB) || normB.includes(normA)) return 0.75;
+  const setA = new Set(normA.split(/\s+/).filter(Boolean));
+  const setB = new Set(normB.split(/\s+/).filter(Boolean));
+  if (setA.size === 0 || setB.size === 0) return 0;
+  let shared = 0;
+  for (const tok of setA) {
+    if (setB.has(tok)) shared++;
+  }
+  return shared / Math.max(setA.size, setB.size);
+}
+
+export function pickBestLrclibCandidate(
+  candidates: LrclibCandidate[],
+  targetDurationSec: number,
+  avoidCyrillic: boolean,
+  targetTitle = '',
+  targetArtist = ''
+): string | null {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+
+  const scored = candidates
+    .map((c) => {
+      const text = c.syncedLyrics || c.plainLyrics || '';
+      if (!text.trim()) return null;
+      const isCyr = isPredominantlyCyrillic(text);
+      if (avoidCyrillic && isCyr) return null;
+
+      const hasKnownDuration = typeof c.duration === 'number' && Number.isFinite(c.duration);
+      const durDiff =
+        targetDurationSec > 0 && hasKnownDuration
+          ? Math.abs(c.duration! - targetDurationSec)
+          : null;
+      if (targetDurationSec > 0 && durDiff !== null && durDiff > 15) return null;
+
+      let titleSim = 0;
+      let artistSim = 0;
+      if (targetTitle && c.trackName) {
+        titleSim = tokenOverlapScore(c.trackName, targetTitle);
+      }
+      if (targetArtist && c.artistName) {
+        const targetPrimary = splitArtistCredits(targetArtist)[0] ?? targetArtist;
+        const candPrimary = splitArtistCredits(c.artistName)[0] ?? c.artistName;
+        artistSim = Math.max(
+          tokenOverlapScore(c.artistName, targetArtist),
+          tokenOverlapScore(candPrimary, targetPrimary)
+        );
+      }
+
+      // Reject clearly unrelated tracks when metadata is provided.
+      if (targetTitle && c.trackName && titleSim < 0.35) return null;
+      if (targetArtist && c.artistName && artistSim < 0.25) return null;
+
+      let score = 0;
+      if (c.syncedLyrics) score += 100;
+      score += titleSim * 60;
+      score += artistSim * 40;
+      if (avoidCyrillic && CJK_HANGUL_RE.test(text)) score += 20;
+      if (durDiff !== null) {
+        score -= Math.min(durDiff, 15);
+      } else if (targetDurationSec > 0) {
+        score -= 8;
+      }
+      return { text, score };
+    })
+    .filter((x): x is { text: string; score: number } => x !== null);
+
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score);
+  return scored[0]!.text;
+}
+
+function logPipelineError(label: string, err: NodeJS.ErrnoException | null) {
+  if (!err || err.code === 'ERR_STREAM_PREMATURE_CLOSE' || err.code === 'ECONNRESET') return;
+  console.error(`${label} stream error:`, err.message);
+}
+
+function decodeLyricsBuffer(buf: Buffer): string {
+  // Strip UTF-8 BOM if present.
+  let data = buf;
+  if (data.length >= 3 && data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf) {
+    data = data.subarray(3);
+  }
+  const utf8 = data.toString('utf8');
+  if (utf8.includes('\uFFFD')) {
+    try {
+      return new TextDecoder('windows-1251').decode(data);
+    } catch {
+      return utf8;
+    }
+  }
+  return utf8;
+}
+
+async function findSidecarLrc(rootPath: string, relPath: string, audioPath: string): Promise<string | null> {
+  const audioStemLower = path.parse(audioPath).name.toLowerCase();
+  const dir = path.dirname(audioPath);
+  const relDir = path.dirname(relPath);
+  try {
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    const match = entries.find(
+      (e) =>
+        e.isFile() &&
+        path.extname(e.name).toLowerCase() === '.lrc' &&
+        path.parse(e.name).name.toLowerCase() === audioStemLower
+    );
+    if (!match) return null;
+    const lrcRel = relDir === '.' ? match.name : path.join(relDir, match.name);
+    return await resolveContainedFileAsync(rootPath, lrcRel);
+  } catch {
+    return null;
+  }
+}
+
+async function sendCoverFile(
+  req: Request,
+  res: Response,
+  cacheDir: string,
+  coverHash: string | null
+) {
   if (!coverHash) throw Errors.notFound('No cover art');
   const size = req.query.size === 'full' ? 'full' : 'thumb';
-  const coverPath = resolveCoverFile(cacheDir, coverHash, size);
+  const coverPath = await resolveCoverFileAsync(cacheDir, coverHash, size);
   if (!coverPath) throw Errors.notFound('Cover file not found');
 
   const etag = `"${coverHash}-${size}"`;
@@ -34,15 +185,25 @@ function sendCoverFile(req: Request, res: Response, cacheDir: string, coverHash:
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Type', 'image/webp');
 
-  if (req.headers['if-none-match'] === etag) {
+  if (parseIfNoneMatch(req.headers['if-none-match'], etag)) {
     res.status(304).end();
     return;
   }
-  pipeline(fs.createReadStream(coverPath), res, () => {});
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  pipeline(fs.createReadStream(coverPath), res, (err) => logPipelineError('cover', err));
 }
 
 export function createMediaRouter(config: AppConfig, db: SqliteDb) {
   const router = Router();
+  const lyricsFlight = new SingleFlight<{
+    trackId: string;
+    content: string | null;
+    isSynced: boolean;
+    source: string;
+  }>();
 
   const translateLimiter = rateLimit({
     windowMs: 60_000,
@@ -78,26 +239,54 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         throw Errors.notFound('Track not found or unavailable');
       }
 
-      const filePath = resolveContainedFile(track.root_path, track.rel_path);
+      const filePath = await resolveContainedFileAsync(track.root_path, track.rel_path);
       if (!filePath) {
         throw Errors.notFound('Audio file unavailable');
       }
 
-      const stat = await fs.promises.stat(filePath);
+      let stat: fs.Stats;
+      try {
+        stat = await fs.promises.stat(filePath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          throw Errors.notFound('Audio file unavailable');
+        }
+        throw err;
+      }
+
       const fileSize = stat.size;
       const etag = `"${track.content_etag}"`;
       res.setHeader('ETag', etag);
+      res.setHeader('Last-Modified', stat.mtime.toUTCString());
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('X-Content-Type-Options', 'nosniff');
 
-      if (!req.headers.range && req.headers['if-none-match'] === etag) {
+      if (!req.headers.range && parseIfNoneMatch(req.headers['if-none-match'], etag)) {
         res.status(304).end();
         return;
       }
 
-      const range = req.headers.range;
-      if (range) {
-        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      const rawRange = req.headers.range;
+      const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined;
+      const rangeAllowed = rawRange && matchesIfRange(ifRange, etag, stat.mtimeMs);
+
+      if (rangeAllowed && rawRange) {
+        // RFC 9110: multi-range requests fall back cleanly to 200 full representation.
+        if (rawRange.includes(',')) {
+          res.writeHead(200, {
+            'Content-Length': fileSize,
+            'Content-Type': track.mime_type,
+          });
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          pipeline(fs.createReadStream(filePath), res, (err) => logPipelineError('stream', err));
+          return;
+        }
+
+        const match = /^bytes=(\d*)-(\d*)$/.exec(rawRange.trim());
         if (!match || (match[1] === '' && match[2] === '')) {
           res.setHeader('Content-Range', `bytes */${fileSize}`);
           res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid Range header' } });
@@ -136,7 +325,9 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
           res.end();
           return;
         }
-        pipeline(fs.createReadStream(filePath, { start, end }), res, () => {});
+        pipeline(fs.createReadStream(filePath, { start, end }), res, (err) =>
+          logPipelineError('stream-range', err)
+        );
         return;
       }
 
@@ -148,7 +339,7 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         res.end();
         return;
       }
-      pipeline(fs.createReadStream(filePath), res, () => {});
+      pipeline(fs.createReadStream(filePath), res, (err) => logPipelineError('stream', err));
     })
   );
 
@@ -159,7 +350,7 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         .prepare('SELECT cover_hash FROM tracks WHERE id = ?')
         .get(req.params.id) as { cover_hash: string | null } | undefined;
       if (!row) throw Errors.notFound('Track not found');
-      sendCoverFile(req, res, config.cacheDir, row.cover_hash);
+      await sendCoverFile(req, res, config.cacheDir, row.cover_hash);
     })
   );
 
@@ -182,7 +373,7 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
           .get(req.params.id) as { cover_hash: string | null } | undefined;
         coverHash = trackCover?.cover_hash ?? null;
       }
-      sendCoverFile(req, res, config.cacheDir, coverHash);
+      await sendCoverFile(req, res, config.cacheDir, coverHash);
     })
   );
 
@@ -212,14 +403,15 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
           ) AS cover_hash
         `)
         .get(req.params.id, req.params.id) as { cover_hash: string | null } | undefined;
-      sendCoverFile(req, res, config.cacheDir, cover?.cover_hash ?? null);
+      await sendCoverFile(req, res, config.cacheDir, cover?.cover_hash ?? null);
     })
   );
 
   router.get(
     '/tracks/:id/lyrics',
     asyncHandler(async (req, res) => {
-      const track = findTrackMedia.get(req.params.id) as
+      const trackId = String(req.params.id);
+      const track = findTrackMedia.get(trackId) as
         | {
             id: string;
             title: string;
@@ -232,101 +424,164 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         | undefined;
       if (!track) throw Errors.notFound('Track not found');
 
-      const cached = db
-        .prepare('SELECT content, is_synced, source FROM lyrics_cache WHERE track_id = ?')
-        .get(track.id) as { content: string | null; is_synced: number; source: string } | undefined;
+      const payload = await lyricsFlight.run(track.id, async () => {
+        const trackHasCyrillic =
+          CYRILLIC_RE.test(track.title) ||
+          CYRILLIC_RE.test(track.artist_name) ||
+          CYRILLIC_RE.test(track.album_title);
 
-      if (cached) {
-        res.json({
-          trackId: track.id,
-          content: cached.content,
-          isSynced: cached.is_synced === 1,
-          source: cached.source,
-        });
-        return;
-      }
+        const cached = db
+          .prepare('SELECT content, is_synced, source, fetched_at FROM lyrics_cache WHERE track_id = ?')
+          .get(track.id) as
+          | { content: string | null; is_synced: number; source: string; fetched_at: string }
+          | undefined;
 
-      let content: string | null = null;
-      let source: 'lrc_file' | 'embedded' | 'lrclib' | 'none' = 'none';
+        const cachedAgeMs = cached?.fetched_at ? Date.now() - Date.parse(cached.fetched_at) : Infinity;
+        const cachedNoneExpired = cached?.source === 'none' && (!Number.isFinite(cachedAgeMs) || cachedAgeMs > LYRICS_NONE_TTL_MS);
 
-      const audioPath = resolveContainedFile(track.root_path, track.rel_path);
-      if (audioPath) {
-        const parsed = path.parse(audioPath);
-        const lrcRel = path.join(path.dirname(track.rel_path), `${parsed.name}.lrc`);
-        const lrcPath = resolveContainedFile(track.root_path, lrcRel);
-        if (lrcPath) {
-          try {
-            content = await fs.promises.readFile(lrcPath, 'utf8');
-            source = 'lrc_file';
-          } catch (err) {
-            console.error('Failed reading .lrc file:', (err as Error).message);
+        // Re-check cached LRCLIB fan-translated Russian lyrics for non-Cyrillic tracks (e.g. Japanese songs)
+        // at most once per 24h so romanized Russian tracks do not hit LRCLIB on every GET.
+        const cachedLooksTranslated =
+          cached?.source === 'lrclib' &&
+          !trackHasCyrillic &&
+          Boolean(cached.content && isPredominantlyCyrillic(cached.content)) &&
+          (!Number.isFinite(cachedAgeMs) || cachedAgeMs > LYRICS_NONE_TTL_MS);
+
+        if (cached && !cachedNoneExpired && !cachedLooksTranslated) {
+          return {
+            trackId: track.id,
+            content: cached.content,
+            isSynced: cached.is_synced === 1,
+            source: cached.source,
+          };
+        }
+
+        let content: string | null = null;
+        let source: 'lrc_file' | 'embedded' | 'lrclib' | 'none' = 'none';
+
+        const audioPath = await resolveContainedFileAsync(track.root_path, track.rel_path);
+        if (audioPath) {
+          const lrcPath = await findSidecarLrc(track.root_path, track.rel_path, audioPath);
+          if (lrcPath) {
+            try {
+              const rawBuf = await fs.promises.readFile(lrcPath);
+              content = decodeLyricsBuffer(rawBuf);
+              source = 'lrc_file';
+            } catch (err) {
+              console.error('Failed reading .lrc file:', (err as Error).message);
+            }
+          }
+
+          if (!content) {
+            try {
+              const mm = await import('music-metadata');
+              const meta = await mm.parseFile(audioPath, { skipCovers: true });
+              if (meta.common.lyrics && meta.common.lyrics.length > 0) {
+                content = meta.common.lyrics.join('\n');
+                source = 'embedded';
+              }
+            } catch (err) {
+              console.error('Failed reading embedded lyrics:', (err as Error).message);
+            }
           }
         }
 
-        if (!content) {
+        const settings = getServerSettings(db, config);
+        let upstreamFailed = false;
+        const primaryArtist = splitArtistCredits(track.artist_name)[0] ?? track.artist_name;
+
+        if (!content && settings.lyricsAutoFetch && track.title && primaryArtist) {
           try {
-            const mm = await import('music-metadata');
-            const meta = await mm.parseFile(audioPath, { skipCovers: true });
-            if (meta.common.lyrics && meta.common.lyrics.length > 0) {
-              content = meta.common.lyrics.join('\n');
-              source = 'embedded';
+            const url = new URL('https://lrclib.net/api/get');
+            url.searchParams.set('track_name', track.title);
+            url.searchParams.set('artist_name', primaryArtist);
+            if (track.album_title) url.searchParams.set('album_name', track.album_title);
+            if (track.duration_sec > 0) {
+              url.searchParams.set('duration', String(Math.round(track.duration_sec)));
+            }
+
+            const upstream = await fetch(url.toString(), {
+              headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
+              signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+            });
+            if (upstream.ok) {
+              const data = (await upstream.json()) as LrclibCandidate;
+              const candidate = data.syncedLyrics || data.plainLyrics || null;
+              if (candidate && (trackHasCyrillic || !isPredominantlyCyrillic(candidate))) {
+                content = candidate;
+                source = 'lrclib';
+              }
+            } else if (upstream.status >= 500 || upstream.status === 429) {
+              upstreamFailed = true;
+            }
+
+            // Fall back to /api/search when /api/get returned a Russian fan translation or no match.
+            if (!content && !upstreamFailed) {
+              const searchUrl = new URL('https://lrclib.net/api/search');
+              searchUrl.searchParams.set('track_name', track.title);
+              searchUrl.searchParams.set('artist_name', primaryArtist);
+              const searchRes = await fetch(searchUrl.toString(), {
+                headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
+                signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+              });
+              if (searchRes.ok) {
+                const list = (await searchRes.json()) as unknown;
+                if (Array.isArray(list)) {
+                  const picked = pickBestLrclibCandidate(
+                    list as LrclibCandidate[],
+                    track.duration_sec,
+                    !trackHasCyrillic,
+                    track.title,
+                    track.artist_name
+                  );
+                  if (picked) {
+                    content = picked;
+                    source = 'lrclib';
+                  }
+                }
+              } else if (searchRes.status >= 500 || searchRes.status === 429) {
+                upstreamFailed = true;
+              }
             }
           } catch (err) {
-            console.error('Failed reading embedded lyrics:', (err as Error).message);
-          }
-        }
-      }
-
-      let upstreamFailed = false;
-      if (!content && track.title && track.artist_name) {
-        try {
-          const url = new URL('https://lrclib.net/api/get');
-          url.searchParams.set('track_name', track.title);
-          url.searchParams.set('artist_name', track.artist_name);
-          if (track.album_title) url.searchParams.set('album_name', track.album_title);
-          if (track.duration_sec > 0) {
-            url.searchParams.set('duration', String(Math.round(track.duration_sec)));
-          }
-
-          const upstream = await fetch(url.toString(), {
-            headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
-            signal: AbortSignal.timeout(config.upstreamTimeoutMs),
-          });
-          if (upstream.ok) {
-            const data = (await upstream.json()) as {
-              syncedLyrics?: string;
-              plainLyrics?: string;
-            };
-            if (data.syncedLyrics) {
-              content = data.syncedLyrics;
-              source = 'lrclib';
-            } else if (data.plainLyrics) {
-              content = data.plainLyrics;
-              source = 'lrclib';
-            }
-          } else if (upstream.status >= 500 || upstream.status === 429) {
             upstreamFailed = true;
+            console.error('LRCLIB fetch failed:', (err as Error).message);
           }
-        } catch (err) {
-          upstreamFailed = true;
-          console.error('LRCLIB fetch failed:', (err as Error).message);
         }
-      }
 
-      const isSynced = content ? LRC_TIME_RE.test(content) : false;
-      if (!upstreamFailed || content) {
-        db.prepare(`
-          INSERT OR REPLACE INTO lyrics_cache (track_id, content, is_synced, source, fetched_at)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(track.id, content, isSynced ? 1 : 0, source, new Date().toISOString());
-      }
+        // Preserve existing cached Russian lyrics when checking a romanized-tag track yields no non-Cyrillic replacement.
+        if (!content && cachedLooksTranslated && cached?.content) {
+          if (!upstreamFailed) {
+            db.prepare('UPDATE lyrics_cache SET fetched_at = ? WHERE track_id = ?').run(
+              new Date().toISOString(),
+              track.id
+            );
+          }
+          return {
+            trackId: track.id,
+            content: cached.content,
+            isSynced: cached.is_synced === 1,
+            source: cached.source,
+          };
+        }
 
-      res.json({
-        trackId: track.id,
-        content,
-        isSynced,
-        source,
+        const isSynced = content ? LRC_TIME_RE.test(content) : false;
+        if (!upstreamFailed || content) {
+          db.prepare(`
+            INSERT OR REPLACE INTO lyrics_cache (track_id, content, is_synced, source, fetched_at)
+            VALUES (?, ?, ?, ?, ?)
+          `).run(track.id, content, isSynced ? 1 : 0, source, new Date().toISOString());
+        }
+
+        return {
+          trackId: track.id,
+          content,
+          isSynced,
+          source,
+        };
       });
+
+      res.json(payload);
     })
   );
 
@@ -383,10 +638,12 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
         .join('');
 
-      db.prepare(`
-        INSERT OR REPLACE INTO translations_cache (cache_key, target_lang, translated, created_at)
-        VALUES (?, ?, ?, ?)
-      `).run(cacheKey, parsed.targetLang, translatedText, new Date().toISOString());
+      if (translatedText.trim().length > 0) {
+        db.prepare(`
+          INSERT OR REPLACE INTO translations_cache (cache_key, target_lang, translated, created_at)
+          VALUES (?, ?, ?, ?)
+        `).run(cacheKey, parsed.targetLang, translatedText, new Date().toISOString());
+      }
 
       res.json({ translatedText });
     })
@@ -406,7 +663,7 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         .prepare('SELECT translated FROM translations_cache WHERE cache_key = ?')
         .get(cacheKey) as { translated: string } | undefined;
 
-      if (cached) {
+      if (cached && cached.translated.trim().length > 0) {
         res.json({ romanizedText: cached.translated });
         return;
       }
@@ -445,10 +702,13 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         .map((seg) => (Array.isArray(seg) && typeof seg[3] === 'string' ? seg[3] : ''))
         .join('');
 
-      db.prepare(`
-        INSERT OR REPLACE INTO translations_cache (cache_key, target_lang, translated, created_at)
-        VALUES (?, ?, ?, ?)
-      `).run(cacheKey, 'romanize', romanizedText, new Date().toISOString());
+      // Never cache empty romanization results permanently.
+      if (romanizedText.trim().length > 0) {
+        db.prepare(`
+          INSERT OR REPLACE INTO translations_cache (cache_key, target_lang, translated, created_at)
+          VALUES (?, ?, ?, ?)
+        `).run(cacheKey, 'romanize', romanizedText, new Date().toISOString());
+      }
 
       res.json({ romanizedText });
     })

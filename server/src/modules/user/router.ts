@@ -1,5 +1,7 @@
 import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
+import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
@@ -20,9 +22,13 @@ const replacePlaylistTracksSchema = z.object({
   trackIds: z.array(z.string().min(1)).max(5000),
 });
 
-const recordPlaySchema = z.object({
+export const recordPlaySchema = z.object({
   trackId: z.string().min(1),
-  listenedSec: z.number().finite().min(0).max(86400),
+  listenedSec: z.number().finite().min(0).max(86400).optional(),
+  durationPlayedSec: z.number().finite().min(0).max(86400).optional(),
+  completed: z.boolean().optional(),
+  skipped: z.boolean().optional(),
+  sourceContext: z.string().trim().max(120).optional(),
   playedAt: z.string().datetime().optional(),
 });
 
@@ -30,8 +36,85 @@ const statsQuerySchema = z.object({
   range: z.enum(['7d', '30d', 'all']).default('30d'),
 });
 
-export function createUserRouter(db: SqliteDb) {
+const MAX_FUTURE_SKEW_MS = 5 * 60_000;
+
+export function createRecordPlayHandler(db: SqliteDb) {
+  return asyncHandler(async (req, res) => {
+    const body = recordPlaySchema.parse(req.body);
+    const rawSec = body.durationPlayedSec ?? body.listenedSec ?? 0;
+    if (!Number.isFinite(rawSec) || rawSec <= 0) {
+      throw Errors.validation('Play duration must be greater than 0 seconds');
+    }
+
+    const nowMs = Date.now();
+    let playedAtIso = new Date(nowMs).toISOString();
+    if (body.playedAt) {
+      const parsedMs = Date.parse(body.playedAt);
+      if (!Number.isFinite(parsedMs)) {
+        throw Errors.validation('Invalid playedAt timestamp');
+      }
+      if (parsedMs > nowMs + MAX_FUTURE_SKEW_MS) {
+        throw Errors.validation('playedAt cannot be more than 5 minutes in the future');
+      }
+      playedAtIso = new Date(parsedMs).toISOString();
+    }
+
+    const track = db
+      .prepare('SELECT id, duration_sec FROM tracks WHERE id = ?')
+      .get(body.trackId) as { id: string; duration_sec: number } | undefined;
+    if (!track) throw Errors.notFound('Track not found');
+
+    const maxAllowed = track.duration_sec > 0 ? Math.max(track.duration_sec * 1.5, 60) : 86400;
+    const clampedSec = Math.min(rawSec, maxAllowed);
+    const completed =
+      body.completed !== undefined
+        ? body.completed
+        : track.duration_sec > 0 && clampedSec >= track.duration_sec * 0.8;
+    const skipped =
+      body.skipped !== undefined
+        ? body.skipped
+        : !completed && track.duration_sec > 0 && clampedSec < Math.min(30, track.duration_sec * 0.3);
+
+    const info = db
+      .prepare(`
+        INSERT INTO play_events (user_id, track_id, listened_sec, duration_played_sec, completed, skipped, source_context, played_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        req.user!.id,
+        body.trackId,
+        clampedSec,
+        clampedSec,
+        completed ? 1 : 0,
+        skipped ? 1 : 0,
+        body.sourceContext ?? null,
+        playedAtIso
+      );
+
+    res.status(201).json({
+      success: true,
+      id: Number(info.lastInsertRowid),
+      completed,
+      skipped,
+      listenedSec: clampedSec,
+      playedAt: playedAtIso,
+    });
+  });
+}
+
+export function createPlayEventsLimiter(config: AppConfig) {
+  return rateLimit({
+    windowMs: 60_000,
+    limit: config.nodeEnv === 'test' ? 5000 : 120,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: { code: 'RATE_LIMITED', message: 'Too many play events' } },
+  });
+}
+
+export function createUserRouter(db: SqliteDb, config: AppConfig) {
   const router = Router();
+  const playLimiter = createPlayEventsLimiter(config);
 
   router.get(
     '/likes',
@@ -69,9 +152,10 @@ export function createUserRouter(db: SqliteDb) {
       const rows = db
         .prepare(`
           SELECT p.id, p.name, p.description, p.cover_hash, p.created_at, p.updated_at,
-                 COUNT(pt.track_id) AS track_count
+                 COUNT(t.id) AS track_count
           FROM playlists p
           LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+          LEFT JOIN tracks t ON t.id = pt.track_id AND t.is_available = 1
           WHERE p.user_id = ?
           GROUP BY p.id
           ORDER BY p.updated_at DESC
@@ -146,10 +230,10 @@ export function createUserRouter(db: SqliteDb) {
             SELECT t.id, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
                    t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
                    t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
-                   t.cover_hash, t.is_available, t.updated_at,
+                   t.cover_hash, t.is_available, t.created_at, t.updated_at,
                    CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
             FROM playlist_tracks pt
-            JOIN tracks t ON t.id = pt.track_id
+            JOIN tracks t ON t.id = pt.track_id AND t.is_available = 1
             LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
             WHERE pt.playlist_id = ?
             ORDER BY pt.position ASC
@@ -189,7 +273,12 @@ export function createUserRouter(db: SqliteDb) {
         .run(name, description, now, existing.id, req.user!.id);
 
       const countRow = db
-        .prepare('SELECT COUNT(*) AS cnt FROM playlist_tracks WHERE playlist_id = ?')
+        .prepare(`
+          SELECT COUNT(t.id) AS cnt
+          FROM playlist_tracks pt
+          JOIN tracks t ON t.id = pt.track_id AND t.is_available = 1
+          WHERE pt.playlist_id = ?
+        `)
         .get(existing.id) as { cnt: number };
 
       res.json({
@@ -225,6 +314,7 @@ export function createUserRouter(db: SqliteDb) {
       if (!playlist) throw Errors.notFound('Playlist not found');
 
       const uniqueIds = [...new Set(body.trackIds)];
+      const deduplicatedCount = body.trackIds.length - uniqueIds.length;
       const now = new Date().toISOString();
 
       const replaceTx = db.transaction(() => {
@@ -250,31 +340,11 @@ export function createUserRouter(db: SqliteDb) {
       });
 
       const trackCount = replaceTx();
-      res.json({ id: playlist.id, trackCount, updatedAt: now });
+      res.json({ id: playlist.id, trackCount, deduplicatedCount, updatedAt: now });
     })
   );
 
-  router.post(
-    '/plays',
-    asyncHandler(async (req, res) => {
-      const body = recordPlaySchema.parse(req.body);
-      const track = db
-        .prepare('SELECT id, duration_sec FROM tracks WHERE id = ?')
-        .get(body.trackId) as { id: string; duration_sec: number } | undefined;
-      if (!track) throw Errors.notFound('Track not found');
-
-      const maxAllowed = track.duration_sec > 0 ? track.duration_sec * 1.5 : 86400;
-      const clampedSec = Math.min(body.listenedSec, maxAllowed);
-      const playedAt = body.playedAt ?? new Date().toISOString();
-
-      db.prepare(`
-        INSERT INTO play_events (user_id, track_id, listened_sec, played_at)
-        VALUES (?, ?, ?, ?)
-      `).run(req.user!.id, body.trackId, clampedSec, playedAt);
-
-      res.status(201).json({ success: true });
-    })
-  );
+  router.post('/plays', playLimiter, createRecordPlayHandler(db));
 
   router.get(
     '/stats',
@@ -320,11 +390,11 @@ export function createUserRouter(db: SqliteDb) {
 
       const topArtists = db
         .prepare(`
-          SELECT ar.id, ar.name, COUNT(*) AS play_count,
+          SELECT ar.id, ar.name, COUNT(DISTINCT pe.id) AS play_count,
                  COALESCE(SUM(pe.listened_sec), 0) AS listened_sec
           FROM play_events pe
-          JOIN tracks t ON t.id = pe.track_id
-          JOIN artists ar ON ar.id = t.artist_id
+          JOIN track_artists ta ON ta.track_id = pe.track_id
+          JOIN artists ar ON ar.id = ta.artist_id
           WHERE pe.user_id = ? ${timeFilter}
           GROUP BY ar.id
           ORDER BY play_count DESC, listened_sec DESC

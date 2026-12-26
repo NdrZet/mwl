@@ -230,7 +230,166 @@ const MIGRATIONS: Migration[] = [
     name: 'split_known_ampersand_collabs_and_merge',
     sql: `SELECT 1;`,
   },
+  {
+    version: 6,
+    name: 'phase2_core_tables_and_columns',
+    sql: `
+      CREATE TABLE IF NOT EXISTS server_settings (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS import_jobs (
+        id             TEXT PRIMARY KEY,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider       TEXT NOT NULL,
+        external_id    TEXT NOT NULL,
+        title          TEXT NOT NULL,
+        artist         TEXT NOT NULL,
+        album          TEXT,
+        cover_url      TEXT,
+        status         TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+        progress       REAL NOT NULL DEFAULT 0,
+        mode           TEXT NOT NULL DEFAULT 'none' CHECK (mode IN ('full', 'preview', 'none')),
+        error          TEXT,
+        local_track_id TEXT REFERENCES tracks(id) ON DELETE SET NULL,
+        created_at     TEXT NOT NULL,
+        updated_at     TEXT NOT NULL,
+        finished_at    TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_import_jobs_user_created ON import_jobs(user_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_import_jobs_status ON import_jobs(status);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id            TEXT PRIMARY KEY,
+        actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        actor_username TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        target_type   TEXT,
+        target_id     TEXT,
+        details_json  TEXT,
+        created_at    TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+
+      CREATE TABLE IF NOT EXISTS external_cache (
+        cache_key    TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        expires_at   TEXT NOT NULL,
+        created_at   TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_external_cache_expires ON external_cache(expires_at);
+
+      CREATE TABLE IF NOT EXISTS sync_tombstones (
+        entity_type TEXT NOT NULL CHECK (entity_type IN ('track', 'playlist', 'album', 'artist')),
+        entity_id   TEXT NOT NULL,
+        user_id     TEXT,
+        deleted_at  TEXT NOT NULL,
+        PRIMARY KEY (entity_type, entity_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_sync_tombstones_deleted ON sync_tombstones(deleted_at);
+
+      CREATE TRIGGER IF NOT EXISTS tracks_tombstone_ad AFTER DELETE ON tracks BEGIN
+        INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, user_id, deleted_at)
+        VALUES ('track', old.id, NULL, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS playlists_tombstone_ad AFTER DELETE ON playlists BEGIN
+        INSERT OR REPLACE INTO sync_tombstones (entity_type, entity_id, user_id, deleted_at)
+        VALUES ('playlist', old.id, old.user_id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+      END;
+
+      CREATE INDEX IF NOT EXISTS idx_play_events_user_played ON play_events(user_id, played_at);
+      CREATE INDEX IF NOT EXISTS idx_play_events_track ON play_events(track_id);
+      CREATE INDEX IF NOT EXISTS idx_tracks_artist_avail ON tracks(artist_id, is_available);
+      CREATE INDEX IF NOT EXISTS idx_tracks_genre ON tracks(genre);
+    `,
+  },
+  {
+    version: 7,
+    name: 'fts5_vacuum_safe_and_scan_cancelled',
+    sql: `
+      DROP TRIGGER IF EXISTS tracks_ai;
+      DROP TRIGGER IF EXISTS tracks_ad;
+      DROP TRIGGER IF EXISTS tracks_au;
+      DROP TABLE IF EXISTS tracks_fts;
+
+      CREATE VIRTUAL TABLE tracks_fts USING fts5(
+        track_id UNINDEXED,
+        title,
+        artist_name,
+        album_title,
+        tokenize='unicode61 remove_diacritics 2'
+      );
+
+      INSERT INTO tracks_fts(track_id, title, artist_name, album_title)
+      SELECT id, title, artist_name, album_title FROM tracks;
+
+      CREATE TRIGGER tracks_ai AFTER INSERT ON tracks BEGIN
+        INSERT INTO tracks_fts(track_id, title, artist_name, album_title)
+        VALUES (new.id, new.title, new.artist_name, new.album_title);
+      END;
+
+      CREATE TRIGGER tracks_ad AFTER DELETE ON tracks BEGIN
+        DELETE FROM tracks_fts WHERE track_id = old.id;
+      END;
+
+      CREATE TRIGGER tracks_au AFTER UPDATE OF title, artist_name, album_title ON tracks BEGIN
+        DELETE FROM tracks_fts WHERE track_id = old.id;
+        INSERT INTO tracks_fts(track_id, title, artist_name, album_title)
+        VALUES (new.id, new.title, new.artist_name, new.album_title);
+      END;
+
+      CREATE TABLE scan_jobs_new (
+        id          TEXT PRIMARY KEY,
+        root_id     TEXT REFERENCES library_roots(id) ON DELETE SET NULL,
+        status      TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+        total_files INTEGER NOT NULL DEFAULT 0,
+        processed   INTEGER NOT NULL DEFAULT 0,
+        added       INTEGER NOT NULL DEFAULT 0,
+        updated     INTEGER NOT NULL DEFAULT 0,
+        missing     INTEGER NOT NULL DEFAULT 0,
+        error       TEXT,
+        started_at  TEXT,
+        finished_at TEXT,
+        created_at  TEXT NOT NULL
+      );
+
+      INSERT INTO scan_jobs_new (
+        id, root_id, status, total_files, processed, added, updated, missing, error, started_at, finished_at, created_at
+      )
+      SELECT
+        id, root_id, status, total_files, processed, added, updated, missing, error, started_at, finished_at, created_at
+      FROM scan_jobs;
+
+      DROP TABLE scan_jobs;
+      ALTER TABLE scan_jobs_new RENAME TO scan_jobs;
+    `,
+  },
 ];
+
+function addColumnIfMissing(db: SqliteDb, table: string, column: string, ddl: string): void {
+  const cols = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+  }
+}
+
+export function rebuildTracksFts(db: SqliteDb): number {
+  const tx = db.transaction(() => {
+    db.exec('DELETE FROM tracks_fts');
+    const info = db
+      .prepare(`
+        INSERT INTO tracks_fts(track_id, title, artist_name, album_title)
+        SELECT id, title, artist_name, album_title FROM tracks
+      `)
+      .run();
+    return info.changes;
+  });
+  return tx();
+}
 
 export function runMigrations(db: SqliteDb): void {
   db.exec(`
@@ -250,6 +409,14 @@ export function runMigrations(db: SqliteDb): void {
   for (const migration of MIGRATIONS) {
     if (applied.has(migration.version)) continue;
     const apply = db.transaction(() => {
+      if (migration.version === 6) {
+        addColumnIfMissing(db, 'play_events', 'duration_played_sec', 'REAL');
+        addColumnIfMissing(db, 'play_events', 'completed', 'INTEGER NOT NULL DEFAULT 0');
+        addColumnIfMissing(db, 'play_events', 'skipped', 'INTEGER NOT NULL DEFAULT 0');
+        addColumnIfMissing(db, 'play_events', 'source_context', 'TEXT');
+        addColumnIfMissing(db, 'sessions', 'previous_refresh_token_hash', 'TEXT');
+        db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_prev_refresh ON sessions(previous_refresh_token_hash)');
+      }
       db.exec(migration.sql);
       db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
         .run(migration.version, migration.name, new Date().toISOString());
@@ -257,6 +424,13 @@ export function runMigrations(db: SqliteDb): void {
     apply();
     newlyApplied.add(migration.version);
   }
+
+  // Ensure defensive column alignment even on DBs partially migrated during development.
+  addColumnIfMissing(db, 'play_events', 'duration_played_sec', 'REAL');
+  addColumnIfMissing(db, 'play_events', 'completed', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnIfMissing(db, 'play_events', 'skipped', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnIfMissing(db, 'play_events', 'source_context', 'TEXT');
+  addColumnIfMissing(db, 'sessions', 'previous_refresh_token_hash', 'TEXT');
 
   const runRefresh = newlyApplied.has(3) || newlyApplied.has(4) || newlyApplied.has(5);
   backfillTrackArtists(db, runRefresh);
