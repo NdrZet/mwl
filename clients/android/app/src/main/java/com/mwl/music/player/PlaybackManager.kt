@@ -207,10 +207,49 @@ object PlaybackLogic {
         }
     }
 
+    fun isRepeatAutoDiscontinuity(
+        reason: Int,
+        repeatMode: RepeatMode,
+        oldMediaIndex: Int,
+        newMediaIndex: Int,
+        oldPositionMs: Long,
+        newPositionMs: Long
+    ): Boolean = reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION &&
+        oldMediaIndex >= 0 &&
+        oldMediaIndex == newMediaIndex &&
+        (repeatMode == RepeatMode.ONE || repeatMode == RepeatMode.ALL) &&
+        oldPositionMs >= REPEAT_MIN_OLD_POSITION_MS &&
+        newPositionMs < oldPositionMs
+
+    fun isRepeatWrapByPolling(
+        repeatMode: RepeatMode,
+        previousPositionMs: Long,
+        currentPositionMs: Long,
+        durationMs: Long,
+        isUserSeekPending: Boolean
+    ): Boolean = !isUserSeekPending &&
+        (repeatMode == RepeatMode.ONE || repeatMode == RepeatMode.ALL) &&
+        durationMs >= POLL_MIN_DURATION_MS &&
+        previousPositionMs >= (durationMs - POLL_END_WINDOW_MS).coerceAtLeast(durationMs / 2L) &&
+        currentPositionMs in 0L..POLL_START_WINDOW_MS &&
+        currentPositionMs < previousPositionMs
+
+    fun isDuplicateRepeatBoundary(
+        lastBoundaryElapsedMs: Long?,
+        nowElapsedMs: Long,
+        dedupWindowMs: Long = DEFAULT_REPEAT_DEDUP_WINDOW_MS
+    ): Boolean = lastBoundaryElapsedMs != null &&
+        (nowElapsedMs - lastBoundaryElapsedMs) in 0L until dedupWindowMs
+
     private const val DEFAULT_MIN_REPORT_SEC = 10.0
     private const val SHORT_TRACK_FLOOR_SEC = 3.0
     private const val COMPLETION_RATIO = 0.85
     private const val MAX_SKIP_THRESHOLD_SEC = 30.0
+    private const val REPEAT_MIN_OLD_POSITION_MS = 1_000L
+    private const val POLL_MIN_DURATION_MS = 3_000L
+    private const val POLL_END_WINDOW_MS = 2_000L
+    private const val POLL_START_WINDOW_MS = 1_500L
+    const val DEFAULT_REPEAT_DEDUP_WINDOW_MS = 1_500L
 }
 
 class PlaybackManager(
@@ -239,6 +278,10 @@ class PlaybackManager(
     private var listenedMsAccumulator = 0L
     private var lastPlayingTimestampMs: Long? = null
     private var reportedForCurrentActivation = false
+    private var lastRepeatBoundaryElapsedMs: Long? = null
+    private var lastPolledPositionMs: Long = 0L
+    private var lastPolledMediaIndex: Int = -1
+    private var ignorePollWrapUntilElapsedMs: Long = 0L
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -304,6 +347,30 @@ class PlaybackManager(
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val active = controller ?: return
+            val current = _state.value
+            val newIndex = active.currentMediaItemIndex
+            val newMediaId = mediaItem?.mediaId
+            val previousId = activeTrackedTrack?.resolvedId
+
+            val isSameItemRepeat = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT &&
+                (newIndex == current.currentIndex || newMediaId == previousId)
+            if (isSameItemRepeat) {
+                val pausedBySleepTimer = handleRepeatLoopBoundary(active)
+                _state.update { state ->
+                    val resolvedIndex = if (newIndex in state.queue.indices) newIndex else state.currentIndex
+                    val resolvedTrack = state.queue.getOrNull(resolvedIndex) ?: state.currentTrack
+                    state.copy(
+                        currentIndex = resolvedIndex,
+                        currentTrack = resolvedTrack,
+                        durationMs = resolveDurationMs(active, resolvedTrack),
+                        positionMs = if (pausedBySleepTimer) 0L else active.currentPosition.coerceAtLeast(0L),
+                        bufferedPositionMs = active.bufferedPosition.coerceAtLeast(0L),
+                        errorMessage = null
+                    )
+                }
+                return
+            }
+
             val isNaturalBoundary =
                 reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
                     reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
@@ -317,12 +384,7 @@ class PlaybackManager(
                 active.pause()
             }
 
-            val current = _state.value
-            val newIndex = active.currentMediaItemIndex
             val nextTrack = current.queue.getOrNull(newIndex)
-            val newMediaId = mediaItem?.mediaId
-            val previousId = activeTrackedTrack?.resolvedId
-
             val trackChanged = isNaturalBoundary ||
                 newMediaId != previousId ||
                 newIndex != current.currentIndex
@@ -348,6 +410,24 @@ class PlaybackManager(
                     sleepTimerRemainingMs = timerTick.state.remainingMs,
                     errorMessage = if (trackChanged) null else state.errorMessage
                 )
+            }
+        }
+
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int
+        ) {
+            if (PlaybackLogic.isRepeatAutoDiscontinuity(
+                    reason = reason,
+                    repeatMode = _state.value.repeatMode,
+                    oldMediaIndex = oldPosition.mediaItemIndex,
+                    newMediaIndex = newPosition.mediaItemIndex,
+                    oldPositionMs = oldPosition.positionMs,
+                    newPositionMs = newPosition.positionMs
+                )
+            ) {
+                handleRepeatLoopBoundary(controller)
             }
         }
 
@@ -392,6 +472,10 @@ class PlaybackManager(
 
         flushCurrentPlay(endedNaturally = false)
         resetPlayAccumulator(targetTrack, sourceContext)
+        lastRepeatBoundaryElapsedMs = null
+        lastPolledPositionMs = 0L
+        lastPolledMediaIndex = -1
+        ignorePollWrapUntilElapsedMs = SystemClock.elapsedRealtime() + POLL_WRAP_SUPPRESS_MS
 
         _state.update { current ->
             current.copy(
@@ -476,6 +560,10 @@ class PlaybackManager(
 
         if (removedCurrent) {
             resetPlayAccumulator(nextTrack, current.sourceContext)
+            lastRepeatBoundaryElapsedMs = null
+            lastPolledPositionMs = 0L
+            lastPolledMediaIndex = mutation.currentIndex
+            ignorePollWrapUntilElapsedMs = SystemClock.elapsedRealtime() + POLL_WRAP_SUPPRESS_MS
         }
 
         _state.update { state ->
@@ -532,6 +620,10 @@ class PlaybackManager(
             flushCurrentPlay(endedNaturally = false)
             resetPlayAccumulator(targetTrack, current.sourceContext)
         }
+        lastRepeatBoundaryElapsedMs = null
+        lastPolledPositionMs = 0L
+        lastPolledMediaIndex = -1
+        ignorePollWrapUntilElapsedMs = SystemClock.elapsedRealtime() + POLL_WRAP_SUPPRESS_MS
         _state.update {
             it.copy(
                 currentIndex = index,
@@ -572,6 +664,9 @@ class PlaybackManager(
             if (player.playbackState == Player.STATE_ENDED) {
                 _state.update { it.copy(errorMessage = null) }
                 resetPlayAccumulator(current.currentTrack, current.sourceContext)
+                lastRepeatBoundaryElapsedMs = null
+                lastPolledPositionMs = 0L
+                ignorePollWrapUntilElapsedMs = SystemClock.elapsedRealtime() + POLL_WRAP_SUPPRESS_MS
                 player.seekTo(0L)
                 player.play()
                 return@withController
@@ -590,6 +685,8 @@ class PlaybackManager(
 
     fun seekTo(positionMs: Long) = runOnMain {
         val clamped = positionMs.coerceAtLeast(0L)
+        ignorePollWrapUntilElapsedMs = SystemClock.elapsedRealtime() + POLL_WRAP_SUPPRESS_MS
+        lastPolledPositionMs = clamped
         _state.update { it.copy(positionMs = clamped) }
         withController { player -> player.seekTo(clamped) }
     }
@@ -680,6 +777,61 @@ class PlaybackManager(
         }
     }
 
+    internal fun onServiceRepeatLoop(mediaItemIndex: Int) = runOnMain {
+        val active = controller
+        val matchesCurrent = mediaItemIndex >= 0 && (
+            mediaItemIndex == _state.value.currentIndex ||
+                (active != null && active.currentMediaItemIndex == mediaItemIndex)
+            )
+        if (matchesCurrent) {
+            handleRepeatLoopBoundary(active)
+        }
+    }
+
+    private fun handleRepeatLoopBoundary(active: Player?): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (PlaybackLogic.isDuplicateRepeatBoundary(lastRepeatBoundaryElapsedMs, now)) {
+            return false
+        }
+        lastRepeatBoundaryElapsedMs = now
+
+        val current = _state.value
+        val currentTrack = current.currentTrack ?: activeTrackedTrack
+        flushCurrentPlay(endedNaturally = true)
+
+        val timerTick = PlaybackLogic.onTrackEndedForSleepTimer(
+            current = currentSleepTimerState(),
+            isTrackBoundary = true
+        )
+        return if (timerTick.shouldPause) {
+            cancelSleepTimerJob()
+            active?.let { player ->
+                player.pause()
+                if (player.currentPosition > 0L) {
+                    player.seekTo(0L)
+                }
+            }
+            ignorePollWrapUntilElapsedMs = now + POLL_WRAP_SUPPRESS_MS
+            lastPolledPositionMs = 0L
+            resetPlayAccumulator(currentTrack, current.sourceContext)
+            _state.update { state ->
+                state.copy(
+                    isPlaying = false,
+                    positionMs = 0L,
+                    sleepTimerMode = timerTick.state.mode,
+                    sleepTimerRemainingMs = timerTick.state.remainingMs
+                )
+            }
+            true
+        } else {
+            resetPlayAccumulator(currentTrack, current.sourceContext)
+            if (active?.isPlaying == true) {
+                resumePlayAccumulator()
+            }
+            false
+        }
+    }
+
     private fun stopAndClearInternal() {
         flushCurrentPlay(endedNaturally = false)
         stopPositionPolling()
@@ -691,6 +843,10 @@ class PlaybackManager(
         listenedMsAccumulator = 0L
         lastPlayingTimestampMs = null
         reportedForCurrentActivation = false
+        lastRepeatBoundaryElapsedMs = null
+        lastPolledPositionMs = 0L
+        lastPolledMediaIndex = -1
+        ignorePollWrapUntilElapsedMs = SystemClock.elapsedRealtime() + POLL_WRAP_SUPPRESS_MS
 
         _state.value = PlaybackUiState()
 
@@ -859,10 +1015,37 @@ class PlaybackManager(
     }
 
     private fun syncPosition(player: MediaController) {
-        _state.update { current ->
-            current.copy(
-                positionMs = player.currentPosition.coerceAtLeast(0L),
-                durationMs = resolveDurationMs(player, current.currentTrack),
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val mediaIndex = player.currentMediaItemIndex
+        val current = _state.value
+        val durationMs = resolveDurationMs(player, current.currentTrack)
+        val now = SystemClock.elapsedRealtime()
+
+        if (player.isPlaying &&
+            lastPolledMediaIndex == mediaIndex &&
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = current.repeatMode,
+                previousPositionMs = lastPolledPositionMs,
+                currentPositionMs = pos,
+                durationMs = durationMs,
+                isUserSeekPending = now < ignorePollWrapUntilElapsedMs
+            )
+        ) {
+            val pausedBySleepTimer = handleRepeatLoopBoundary(player)
+            if (pausedBySleepTimer) {
+                lastPolledPositionMs = 0L
+                lastPolledMediaIndex = mediaIndex
+                return
+            }
+        }
+
+        lastPolledPositionMs = pos
+        lastPolledMediaIndex = mediaIndex
+
+        _state.update { state ->
+            state.copy(
+                positionMs = pos,
+                durationMs = resolveDurationMs(player, state.currentTrack),
                 bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L)
             )
         }
@@ -1000,5 +1183,6 @@ class PlaybackManager(
     private companion object {
         const val POSITION_POLL_INTERVAL_MS = 250L
         const val SLEEP_TIMER_TICK_MS = 1_000L
+        const val POLL_WRAP_SUPPRESS_MS = 1_500L
     }
 }

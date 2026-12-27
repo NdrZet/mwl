@@ -307,6 +307,44 @@ interface MwlStrings {
     val yes: String
     val no: String
     val done: String
+
+    // Account Drawer, Home Filters, Create Sheet, Categorized Settings & Bento Stats
+    val navCreate: String
+    val openAccountMenu: String
+    val viewAccountAndSettings: String
+    val settingsAndPrivacy: String
+    val homeFilterAll: String
+    val homeFilterMusic: String
+    val homeFilterMixes: String
+    val homeFilterOnline: String
+    val createSheetTitle: String
+    val createPlaylistSubtitle: String
+    val startRadioSubtitle: String
+    val syncLibrarySubtitle: String
+    val settingsCategoryAccount: String
+    val settingsCategoryAppearance: String
+    val settingsCategoryPlayback: String
+    val settingsCategoryStorage: String
+    val settingsCategoryAbout: String
+    val toggleOn: String
+    val toggleOff: String
+    val syncShort: String
+    val seeAll: String
+    val statsPeriod7dHeading: String
+    val statsPeriod30dHeading: String
+    val statsPeriodAllHeading: String
+    val minutesListened: String
+    val favoriteArtist: String
+    val favoriteTrack: String
+    val emptyRecentTitle: String
+    val emptyRecentSubtitle: String
+
+    fun sessionsCount(count: Int): String = if (isRussian) {
+        "$count ${pluralRu(count, "активная сессия", "активные сессии", "активных сессий")}"
+    } else {
+        if (count == 1) "1 active session" else "$count active sessions"
+    }
+
     fun tracksCount(count: Int): String = if (isRussian) {
         "$count ${pluralRu(count, "трек", "трека", "треков")}"
     } else {
@@ -663,6 +701,37 @@ object EnglishStrings : MwlStrings {
     override val yes = "Yes"
     override val no = "No"
     override val done = "Done"
+
+    // Account Drawer, Home Filters, Create Sheet, Categorized Settings & Bento Stats
+    override val navCreate = "Create"
+    override val openAccountMenu = "Open account menu"
+    override val viewAccountAndSettings = "Account & settings"
+    override val settingsAndPrivacy = "Settings and privacy"
+    override val homeFilterAll = "All"
+    override val homeFilterMusic = "Music"
+    override val homeFilterMixes = "Mixes"
+    override val homeFilterOnline = "Online"
+    override val createSheetTitle = "Create"
+    override val createPlaylistSubtitle = "Build a playlist from your library"
+    override val startRadioSubtitle = "Endless mix tailored to your taste"
+    override val syncLibrarySubtitle = "Refresh tracks, likes and playlists"
+    override val settingsCategoryAccount = "Account & sessions"
+    override val settingsCategoryAppearance = "Appearance & language"
+    override val settingsCategoryPlayback = "Playback & lyrics"
+    override val settingsCategoryStorage = "Storage & offline"
+    override val settingsCategoryAbout = "About"
+    override val toggleOn = "On"
+    override val toggleOff = "Off"
+    override val syncShort = "Sync"
+    override val seeAll = "See all"
+    override val statsPeriod7dHeading = "This week"
+    override val statsPeriod30dHeading = "Last 30 days"
+    override val statsPeriodAllHeading = "All time"
+    override val minutesListened = "Minutes listened"
+    override val favoriteArtist = "Top artist"
+    override val favoriteTrack = "Top track"
+    override val emptyRecentTitle = "Nothing played recently"
+    override val emptyRecentSubtitle = "Tracks you listen to will appear here"
 }
 
 object RussianStrings : MwlStrings {
@@ -966,6 +1035,37 @@ object RussianStrings : MwlStrings {
     override val yes = "Да"
     override val no = "Нет"
     override val done = "Готово"
+
+    // Account Drawer, Home Filters, Create Sheet, Categorized Settings & Bento Stats
+    override val navCreate = "Создать"
+    override val openAccountMenu = "Открыть меню аккаунта"
+    override val viewAccountAndSettings = "Аккаунт и настройки"
+    override val settingsAndPrivacy = "Настройки и конфиденциальность"
+    override val homeFilterAll = "Все"
+    override val homeFilterMusic = "Музыка"
+    override val homeFilterMixes = "Миксы"
+    override val homeFilterOnline = "Онлайн"
+    override val createSheetTitle = "Создать"
+    override val createPlaylistSubtitle = "Соберите плейлист из медиатеки"
+    override val startRadioSubtitle = "Бесконечный микс по вашему вкусу"
+    override val syncLibrarySubtitle = "Обновить треки, лайки и плейлисты"
+    override val settingsCategoryAccount = "Аккаунт и сессии"
+    override val settingsCategoryAppearance = "Внешний вид и язык"
+    override val settingsCategoryPlayback = "Воспроизведение и тексты"
+    override val settingsCategoryStorage = "Трафик и офлайн-режим"
+    override val settingsCategoryAbout = "О приложении"
+    override val toggleOn = "Включено"
+    override val toggleOff = "Выключено"
+    override val syncShort = "Синхрон."
+    override val seeAll = "Все"
+    override val statsPeriod7dHeading = "На этой неделе"
+    override val statsPeriod30dHeading = "За последние 30 дней"
+    override val statsPeriodAllHeading = "За всё время"
+    override val minutesListened = "Сколько минут прослушано"
+    override val favoriteArtist = "Любимый исполнитель"
+    override val favoriteTrack = "Любимый трек"
+    override val emptyRecentTitle = "Недавних прослушиваний нет"
+    override val emptyRecentSubtitle = "Здесь появятся треки, которые вы слушали"
 }
 
 val LocalStrings = staticCompositionLocalOf<MwlStrings> { EnglishStrings }

@@ -60,8 +60,7 @@ import java.io.IOException
 enum class TopLevelTab {
     HOME,
     SEARCH,
-    LIBRARY,
-    SETTINGS
+    LIBRARY
 }
 
 enum class LibrarySubTab {
@@ -84,6 +83,8 @@ sealed interface DetailRoute {
     data class PlaylistDetail(val playlistId: String) : DetailRoute
     data class MixDetail(val mix: MixCardDto) : DetailRoute
     data object Stats : DetailRoute
+    data object Settings : DetailRoute
+    data object RecentlyPlayed : DetailRoute
 }
 
 @Immutable
@@ -451,8 +452,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshImportJobs()
             }
             TopLevelTab.LIBRARY -> ensureLibrarySubTabLoaded(_libraryState.value.activeSubTab)
-            TopLevelTab.SETTINGS -> refreshSettingsData()
         }
+    }
+
+    fun openDownloadsFromDrawer() {
+        _isNowPlayingVisible.value = false
+        _backStack.value = emptyList()
+        _activeTab.value = TopLevelTab.LIBRARY
+        selectLibrarySubTab(LibrarySubTab.DOWNLOADS)
+    }
+
+    fun openLikedFromHome() {
+        _isNowPlayingVisible.value = false
+        _backStack.value = emptyList()
+        _activeTab.value = TopLevelTab.LIBRARY
+        selectLibrarySubTab(LibrarySubTab.LIKED)
     }
 
     fun openRoute(route: DetailRoute) {
@@ -466,6 +480,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             is DetailRoute.PlaylistDetail -> loadPlaylistDetail(route.playlistId)
             is DetailRoute.MixDetail -> loadMixDetail(route.mix)
             DetailRoute.Stats -> loadStats(_statsState.value.range)
+            DetailRoute.Settings -> refreshSettingsData()
+            DetailRoute.RecentlyPlayed -> if (_homeState.value.data == null) loadHome(isRefresh = false)
         }
     }
 
@@ -528,6 +544,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             runCatching { app.apiClient.albumCoverUrl(albumId, size) }.getOrNull()
         } else {
             null
+        }
+
+    fun resolveArtistIdCoverUrl(artistId: String, size: String = "thumb"): String? =
+        artistId.takeIf { it.isNotBlank() }?.let {
+            runCatching { app.apiClient.artistCoverUrl(it, size) }.getOrNull()
         }
 
     fun resolveArtistCoverUrl(artist: ArtistDto, size: String = "thumb"): String? {

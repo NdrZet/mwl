@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -96,6 +99,8 @@ import com.mwl.music.ui.i18n.LocalStrings
 import com.mwl.music.ui.theme.TabularTextStyle
 import com.mwl.music.ui.viewmodel.DetailRoute
 import com.mwl.music.ui.viewmodel.MainViewModel
+import kotlin.math.max
+import kotlin.math.roundToLong
 
 @Composable
 private fun detailListPadding(contentPadding: PaddingValues): PaddingValues {
@@ -1124,6 +1129,11 @@ fun StatsScreen(
         "30d" to strings.statsRange30d,
         "all" to strings.statsRangeAll
     )
+    val periodHeading = when (statsState.range) {
+        "7d" -> strings.statsPeriod7dHeading
+        "all" -> strings.statsPeriodAllHeading
+        else -> strings.statsPeriod30dHeading
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         DetailTopBar(
@@ -1142,7 +1152,7 @@ fun StatsScreen(
                     selected = statsState.range == key,
                     onClick = { viewModel.setStatsRange(key) },
                     shape = SegmentedButtonDefaults.itemShape(index = index, count = ranges.size),
-                    label = { Text(text = label, maxLines = 1) }
+                    label = { Text(text = label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 )
             }
         }
@@ -1187,29 +1197,132 @@ fun StatsScreen(
                 }
             }
             else -> {
+                val minutesCount = if (stats.totalListenedSec > 0.0) {
+                    max(1L, (stats.totalListenedSec / 60.0).roundToLong())
+                } else {
+                    0L
+                }
+                val topTrack = stats.topTracks.firstOrNull()
+                val topArtist = stats.topArtists.firstOrNull()
+
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                     contentPadding = detailListPadding(contentPadding)
                 ) {
-                    item(key = "stats_metrics") {
+                    item(key = "stats_period_heading") {
+                        Text(
+                            text = periodHeading,
+                            style = MaterialTheme.typography.headlineSmall.copy(
+                                fontWeight = FontWeight.Bold
+                            ),
+                            color = colorScheme.onBackground,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                    }
+
+                    // Bento Highlights Row 1
+                    item(key = "stats_bento_row1") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                .height(IntrinsicSize.Max)
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            MetricTile(
-                                label = strings.totalPlays,
-                                value = stats.playCount.toString(),
-                                modifier = Modifier.weight(1f)
+                            BentoStatCard(
+                                label = strings.minutesListened,
+                                headline = minutesCount.toString(),
+                                subtitle = strings.playsCount(stats.playCount),
+                                accentHeadline = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
                             )
-                            MetricTile(
-                                label = strings.totalListeningTime,
-                                value = formatListeningDuration(stats.totalListenedSec, strings.isRussian),
-                                modifier = Modifier.weight(1f)
-                            )
+
+                            if (topTrack != null) {
+                                val topCoverUrl = if (!topTrack.coverHash.isNullOrBlank()) {
+                                    runCatching { viewModel.app.apiClient.coverUrl(topTrack.id, "thumb") }.getOrNull()
+                                } else {
+                                    null
+                                }
+                                BentoMediaCard(
+                                    label = strings.favoriteTrack,
+                                    title = topTrack.title,
+                                    subtitle = strings.playsCount(topTrack.playCount),
+                                    onClick = {
+                                        val dto = TrackDto(
+                                            id = topTrack.id,
+                                            title = topTrack.title,
+                                            artistName = topTrack.artistName,
+                                            coverHash = topTrack.coverHash
+                                        )
+                                        viewModel.playTracks(listOf(dto), 0, "stats")
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                ) {
+                                    TrackArtwork(
+                                        imageUrl = topCoverUrl,
+                                        title = topTrack.title,
+                                        size = 104.dp,
+                                        cornerRadius = 12.dp
+                                    )
+                                }
+                            } else {
+                                BentoStatCard(
+                                    label = strings.totalPlays,
+                                    headline = stats.playCount.toString(),
+                                    subtitle = strings.tracksCount(stats.topTracks.size),
+                                    accentHeadline = false,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+                    }
+
+                    // Bento Highlights Row 2
+                    if (topArtist != null) {
+                        item(key = "stats_bento_row2") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(IntrinsicSize.Max)
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                BentoMediaCard(
+                                    label = strings.favoriteArtist,
+                                    title = topArtist.name,
+                                    subtitle = strings.playsCount(topArtist.playCount),
+                                    onClick = {
+                                        viewModel.openRoute(DetailRoute.ArtistDetail(topArtist.id))
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                ) {
+                                    ArtistAvatar(
+                                        imageUrl = viewModel.resolveArtistIdCoverUrl(topArtist.id, "thumb"),
+                                        name = topArtist.name,
+                                        size = 92.dp
+                                    )
+                                }
+
+                                BentoStatCard(
+                                    label = strings.totalPlays,
+                                    headline = stats.playCount.toString(),
+                                    subtitle = "${strings.tracksCount(stats.topTracks.size)}\n${strings.artistsCount(stats.topArtists.size)}",
+                                    accentHeadline = false,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
                         }
                     }
 
@@ -1253,6 +1366,7 @@ fun StatsScreen(
                             TopArtistStatRow(
                                 rank = index + 1,
                                 stat = item,
+                                imageUrl = viewModel.resolveArtistIdCoverUrl(item.id, "thumb"),
                                 onClick = { viewModel.openRoute(DetailRoute.ArtistDetail(item.id)) }
                             )
                         }
@@ -1264,37 +1378,110 @@ fun StatsScreen(
 }
 
 @Composable
-private fun MetricTile(
+private fun BentoStatCard(
     label: String,
-    value: String,
+    headline: String,
+    subtitle: String,
+    accentHeadline: Boolean,
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
     Surface(
-        modifier = modifier,
+        modifier = modifier.heightIn(min = 180.dp),
         shape = RoundedCornerShape(16.dp),
         color = colorScheme.surfaceContainerHigh
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
+                .fillMaxSize()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
                 text = label,
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.labelLarge,
                 color = colorScheme.onSurfaceVariant,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.displayMedium.merge(TabularTextStyle).copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = if (accentHeadline) colorScheme.primary else colorScheme.onSurface,
+                    maxLines = 1
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BentoMediaCard(
+    label: String,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    media: @Composable () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
+            .heightIn(min = 180.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = colorScheme.surfaceContainerHigh
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
             Text(
-                text = value,
-                style = MaterialTheme.typography.headlineMedium.merge(TabularTextStyle),
-                color = colorScheme.onSurface,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth()
             )
+            Spacer(modifier = Modifier.height(8.dp))
+            media()
+            Spacer(modifier = Modifier.height(8.dp))
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall.merge(TabularTextStyle),
+                    color = colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }
@@ -1361,6 +1548,7 @@ private fun TopTrackStatRow(
 private fun TopArtistStatRow(
     rank: Int,
     stat: TopArtistStatDto,
+    imageUrl: String?,
     onClick: () -> Unit
 ) {
     val strings = LocalStrings.current
@@ -1381,19 +1569,11 @@ private fun TopArtistStatRow(
             modifier = Modifier.width(28.dp)
         )
         Spacer(modifier = Modifier.width(8.dp))
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(CircleShape)
-                .background(colorScheme.primaryContainer),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = stat.name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?",
-                style = MaterialTheme.typography.titleMedium,
-                color = colorScheme.onPrimaryContainer
-            )
-        }
+        ArtistAvatar(
+            imageUrl = imageUrl,
+            name = stat.name,
+            size = 42.dp
+        )
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = stat.name,
@@ -1413,17 +1593,117 @@ private fun TopArtistStatRow(
     }
 }
 
-private fun formatListeningDuration(seconds: Double, isRussian: Boolean): String {
-    if (!seconds.isFinite() || seconds <= 0.0) {
-        return if (isRussian) "0 мин" else "0 min"
+// --- Recently Played Screen ---
+
+@Composable
+fun RecentlyPlayedScreen(
+    viewModel: MainViewModel,
+    contentPadding: PaddingValues
+) {
+    val strings = LocalStrings.current
+    val homeState by viewModel.homeState.collectAsStateWithLifecycle()
+    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val pinnedIds by viewModel.pinnedTrackIds.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        if (homeState.data == null && !homeState.isLoading) {
+            viewModel.loadHome(isRefresh = false)
+        }
     }
-    val totalMinutes = (seconds / 60.0).toLong()
-    val hours = totalMinutes / 60L
-    val mins = totalMinutes % 60L
-    return when {
-        hours > 0L && isRussian -> "${hours} ч ${mins} мин"
-        hours > 0L -> "${hours}h ${mins}m"
-        isRussian -> "${totalMinutes.coerceAtLeast(1L)} мин"
-        else -> "${totalMinutes.coerceAtLeast(1L)} min"
+
+    val tracks = homeState.data?.recentlyPlayed.orEmpty()
+    val currentTrackId = playbackState.currentTrack?.resolvedId
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        DetailTopBar(
+            title = strings.recentlyPlayed,
+            topPadding = contentPadding,
+            onBack = { viewModel.popBackStack() }
+        )
+
+        when {
+            homeState.isLoading && tracks.isEmpty() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    LoadingState(message = strings.loading)
+                }
+            }
+            tracks.isEmpty() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    EmptyState(
+                        icon = Icons.Rounded.History,
+                        title = strings.emptyRecentTitle,
+                        subtitle = strings.emptyRecentSubtitle
+                    )
+                }
+            }
+            else -> {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = detailListPadding(contentPadding)
+                ) {
+                    item(key = "recent_actions_header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    viewModel.playTracks(tracks, 0, "recently_played")
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(text = strings.playAll, maxLines = 1)
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    viewModel.playTracks(tracks.shuffled(), 0, "recently_played")
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                            ) {
+                                Icon(Icons.Rounded.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(text = strings.shuffleAll, maxLines = 1)
+                            }
+                        }
+                    }
+
+                    itemsIndexed(
+                        items = tracks,
+                        key = { index, track -> "rec_scr_${index}_${track.resolvedId}" }
+                    ) { index, track ->
+                        TrackListItem(
+                            track = track,
+                            imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                            isCurrent = track.resolvedId == currentTrackId,
+                            isPlaying = playbackState.isPlaying,
+                            isPinned = pinnedIds.contains(track.resolvedId),
+                            onClick = { viewModel.playTracks(tracks, index, "recently_played") },
+                            onToggleLike = { viewModel.toggleLike(track) },
+                            onMoreClick = { viewModel.openTrackActions(track) }
+                        )
+                    }
+                }
+            }
+        }
     }
 }

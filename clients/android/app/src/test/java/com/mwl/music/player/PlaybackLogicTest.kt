@@ -1,5 +1,6 @@
 package com.mwl.music.player
 
+import androidx.media3.common.Player
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -144,5 +145,169 @@ class PlaybackLogicTest {
         assertTrue(triggered.shouldPause)
         assertEquals(SleepTimerMode.OFF, triggered.state.mode)
         assertNull(triggered.state.remainingMs)
+    }
+
+    @Test
+    fun isRepeatAutoDiscontinuityDetectsOnlyAutoWrapOnSameItem() {
+        assertTrue(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                repeatMode = RepeatMode.ONE,
+                oldMediaIndex = 0,
+                newMediaIndex = 0,
+                oldPositionMs = 18_000L,
+                newPositionMs = 0L
+            )
+        )
+        assertTrue(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                repeatMode = RepeatMode.ALL,
+                oldMediaIndex = 0,
+                newMediaIndex = 0,
+                oldPositionMs = 12_500L,
+                newPositionMs = 50L
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                repeatMode = RepeatMode.OFF,
+                oldMediaIndex = 0,
+                newMediaIndex = 0,
+                oldPositionMs = 18_000L,
+                newPositionMs = 0L
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_SEEK,
+                repeatMode = RepeatMode.ONE,
+                oldMediaIndex = 0,
+                newMediaIndex = 0,
+                oldPositionMs = 18_000L,
+                newPositionMs = 0L
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                repeatMode = RepeatMode.ALL,
+                oldMediaIndex = 0,
+                newMediaIndex = 1,
+                oldPositionMs = 18_000L,
+                newPositionMs = 0L
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                repeatMode = RepeatMode.ONE,
+                oldMediaIndex = 0,
+                newMediaIndex = 0,
+                oldPositionMs = 900L,
+                newPositionMs = 0L
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatAutoDiscontinuity(
+                reason = Player.DISCONTINUITY_REASON_AUTO_TRANSITION,
+                repeatMode = RepeatMode.ONE,
+                oldMediaIndex = -1,
+                newMediaIndex = -1,
+                oldPositionMs = 18_000L,
+                newPositionMs = 0L
+            )
+        )
+    }
+
+    @Test
+    fun isRepeatWrapByPollingDetectsNearEndWrapAndRejectsSeeksOrMidTrack() {
+        assertTrue(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.ONE,
+                previousPositionMs = 17_800L,
+                currentPositionMs = 120L,
+                durationMs = 18_000L,
+                isUserSeekPending = false
+            )
+        )
+        assertTrue(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.ALL,
+                previousPositionMs = 17_000L,
+                currentPositionMs = 0L,
+                durationMs = 18_000L,
+                isUserSeekPending = false
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.ONE,
+                previousPositionMs = 17_800L,
+                currentPositionMs = 120L,
+                durationMs = 18_000L,
+                isUserSeekPending = true
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.OFF,
+                previousPositionMs = 17_800L,
+                currentPositionMs = 120L,
+                durationMs = 18_000L,
+                isUserSeekPending = false
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.ONE,
+                previousPositionMs = 9_000L,
+                currentPositionMs = 0L,
+                durationMs = 18_000L,
+                isUserSeekPending = false
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.ONE,
+                previousPositionMs = 17_800L,
+                currentPositionMs = 2_000L,
+                durationMs = 18_000L,
+                isUserSeekPending = false
+            )
+        )
+        assertFalse(
+            PlaybackLogic.isRepeatWrapByPolling(
+                repeatMode = RepeatMode.ONE,
+                previousPositionMs = 2_400L,
+                currentPositionMs = 0L,
+                durationMs = 2_500L,
+                isUserSeekPending = false
+            )
+        )
+    }
+
+    @Test
+    fun isDuplicateRepeatBoundaryRespectsDedupWindow() {
+        assertFalse(PlaybackLogic.isDuplicateRepeatBoundary(null, 5_000L))
+        assertTrue(PlaybackLogic.isDuplicateRepeatBoundary(5_000L, 5_000L))
+        assertTrue(PlaybackLogic.isDuplicateRepeatBoundary(5_000L, 6_499L))
+        assertFalse(PlaybackLogic.isDuplicateRepeatBoundary(5_000L, 6_500L))
+        assertFalse(PlaybackLogic.isDuplicateRepeatBoundary(5_000L, 10_000L))
+        assertFalse(PlaybackLogic.isDuplicateRepeatBoundary(5_000L, 4_000L))
+    }
+
+    @Test
+    fun endOfTrackSleepTimerTriggersOnRepeatBoundaryAndResetsToOff() {
+        val armed = PlaybackLogic.initialSleepTimer(SleepTimerMode.END_OF_TRACK)
+        val tick = PlaybackLogic.onTrackEndedForSleepTimer(armed, isTrackBoundary = true)
+        assertTrue(tick.shouldPause)
+        assertEquals(SleepTimerMode.OFF, tick.state.mode)
+        assertNull(tick.state.remainingMs)
+
+        val secondTick = PlaybackLogic.onTrackEndedForSleepTimer(tick.state, isTrackBoundary = true)
+        assertFalse(secondTick.shouldPause)
+        assertEquals(SleepTimerMode.OFF, secondTick.state.mode)
     }
 }

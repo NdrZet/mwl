@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSourceBitmapLoader
@@ -24,6 +25,8 @@ import java.util.concurrent.Executors
 class MwlPlaybackService : MediaSessionService() {
     private var mediaSession: MediaSession? = null
     private var bitmapExecutor: ExecutorService? = null
+    private var exoPlayer: ExoPlayer? = null
+    private var repeatLoopListener: Player.Listener? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -41,6 +44,31 @@ class MwlPlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
+
+        val loopListener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                    app.playbackManager.onServiceRepeatLoop(player.currentMediaItemIndex)
+                }
+            }
+
+            override fun onPositionDiscontinuity(
+                oldPosition: Player.PositionInfo,
+                newPosition: Player.PositionInfo,
+                reason: Int
+            ) {
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION &&
+                    oldPosition.mediaItemIndex == newPosition.mediaItemIndex &&
+                    oldPosition.positionMs >= 1_000L &&
+                    newPosition.positionMs < oldPosition.positionMs
+                ) {
+                    app.playbackManager.onServiceRepeatLoop(newPosition.mediaItemIndex)
+                }
+            }
+        }
+        exoPlayer = player
+        repeatLoopListener = loopListener
+        player.addListener(loopListener)
 
         val sessionActivity = PendingIntent.getActivity(
             this,
@@ -83,6 +111,11 @@ class MwlPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        repeatLoopListener?.let { listener ->
+            exoPlayer?.removeListener(listener)
+        }
+        repeatLoopListener = null
+        exoPlayer = null
         mediaSession?.run {
             player.release()
             release()

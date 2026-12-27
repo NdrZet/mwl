@@ -1,5 +1,6 @@
 package com.mwl.music.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,13 +19,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -32,15 +37,24 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mwl.music.data.MixCardDto
 import com.mwl.music.data.TrackDto
+import com.mwl.music.ui.components.BadgeChip
 import com.mwl.music.ui.components.EmptyState
 import com.mwl.music.ui.components.ErrorState
 import com.mwl.music.ui.components.LoadingState
@@ -52,13 +66,33 @@ import com.mwl.music.ui.i18n.LocalStrings
 import com.mwl.music.ui.theme.MwlThemeTokens
 import com.mwl.music.ui.viewmodel.DetailRoute
 import com.mwl.music.ui.viewmodel.MainViewModel
-import java.util.Calendar
+
+private enum class HomeFilter {
+    ALL,
+    MUSIC,
+    MIXES,
+    ONLINE
+}
+
+private sealed interface QuickAccessItem {
+    data object Liked : QuickAccessItem
+    data class Mix(val mix: MixCardDto) : QuickAccessItem
+    data class Track(val track: TrackDto, val playIndex: Int) : QuickAccessItem
+}
+
+private val LikedTileGradientColors = listOf(
+    Color(0xFF450AF5),
+    Color(0xFF8E8EE5),
+    Color(0xFFC4EFD9)
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: MainViewModel,
-    contentPadding: PaddingValues
+    contentPadding: PaddingValues,
+    onOpenAccountDrawer: () -> Unit = {},
+    showAccountAvatar: Boolean = true
 ) {
     val strings = LocalStrings.current
     val colorScheme = MaterialTheme.colorScheme
@@ -70,24 +104,36 @@ fun HomeScreen(
     val pinnedIds by viewModel.pinnedTrackIds.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
+    val searchState by viewModel.searchState.collectAsStateWithLifecycle()
 
-    val greeting = remember(strings) {
-        when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
-            in 5..11 -> strings.homeGreetingMorning
-            in 12..17 -> strings.homeGreetingAfternoon
-            in 18..22 -> strings.homeGreetingEvening
-            else -> strings.homeGreetingNight
+    var selectedFilter by rememberSaveable { mutableStateOf(HomeFilter.ALL) }
+    val currentTrackId = playbackState.currentTrack?.resolvedId
+
+    val data = homeState.data
+    val discoverOnlineTracks = remember(data?.discoverOnline, settings.includeExternalRecs) {
+        if (settings.includeExternalRecs) {
+            data?.discoverOnline?.map { it.toTrackDto() }.orEmpty()
+        } else {
+            emptyList()
         }
     }
+    val showOnlineChip = settings.includeExternalRecs && discoverOnlineTracks.isNotEmpty()
+    val activeFilter = if (selectedFilter == HomeFilter.ONLINE && !showOnlineChip) {
+        HomeFilter.ALL
+    } else {
+        selectedFilter
+    }
 
-    val currentTrackId = playbackState.currentTrack?.resolvedId
+    val username = session?.username.orEmpty()
+    val avatarInitial = remember(username) {
+        username.trim().firstOrNull { it.isLetterOrDigit() }?.uppercaseChar()?.toString() ?: "M"
+    }
 
     PullToRefreshBox(
         isRefreshing = homeState.isRefreshing,
         onRefresh = { viewModel.loadHome(isRefresh = true) },
         modifier = Modifier.fillMaxSize()
     ) {
-        val data = homeState.data
         when {
             homeState.isLoading && data == null -> {
                 Box(
@@ -113,19 +159,12 @@ fun HomeScreen(
                 }
             }
             else -> {
-                val discoverOnlineTracks = remember(data?.discoverOnline, settings.includeExternalRecs) {
-                    if (settings.includeExternalRecs) {
-                        data?.discoverOnline?.map { it.toTrackDto() }.orEmpty()
-                    } else {
-                        emptyList()
-                    }
-                }
                 val isFeedEmpty = data == null || (
                     data.quickPicks.isEmpty() &&
                         data.recentlyPlayed.isEmpty() &&
                         data.madeForYou.isEmpty() &&
                         data.recommendedTracks.isEmpty() &&
-                        (data.becauseYouListenedTo?.tracks.isNullOrEmpty()) &&
+                        data.becauseYouListenedTo?.tracks.isNullOrEmpty() &&
                         data.topArtists.isEmpty() &&
                         discoverOnlineTracks.isEmpty()
                     )
@@ -134,29 +173,83 @@ fun HomeScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = contentPadding
                 ) {
-                    item(key = "home_header") {
-                        Column(
+                    // Spotify-style top bar: optional Avatar button + filter pills
+                    item(key = "home_top_bar") {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 8.dp)
+                                .padding(
+                                    start = if (showAccountAvatar) 8.dp else 0.dp,
+                                    end = 0.dp,
+                                    top = 8.dp,
+                                    bottom = 8.dp
+                                ),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = greeting,
-                                style = MaterialTheme.typography.headlineLarge,
-                                color = colorScheme.onBackground,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val username = session?.username?.takeIf { it.isNotBlank() }
-                            if (username != null) {
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = username,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            if (showAccountAvatar) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .clickable(
+                                            role = Role.Button,
+                                            onClickLabel = strings.openAccountMenu,
+                                            onClick = onOpenAccountDrawer
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(36.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                Brush.linearGradient(
+                                                    colors = listOf(
+                                                        colorScheme.primary,
+                                                        colorScheme.secondary
+                                                    ),
+                                                    start = Offset.Zero,
+                                                    end = Offset(100f, 100f)
+                                                )
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = avatarInitial,
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontWeight = FontWeight.Bold
+                                            ),
+                                            color = colorScheme.onPrimary
+                                        )
+                                    }
+                                }
+                            }
+
+                            val pills = buildList {
+                                add(HomeFilter.ALL to strings.homeFilterAll)
+                                add(HomeFilter.MUSIC to strings.homeFilterMusic)
+                                add(HomeFilter.MIXES to strings.homeFilterMixes)
+                                if (showOnlineChip) {
+                                    add(HomeFilter.ONLINE to strings.homeFilterOnline)
+                                }
+                            }
+
+                            LazyRow(
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(
+                                    start = if (showAccountAvatar) 4.dp else 16.dp,
+                                    end = 16.dp
+                                ),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                items(items = pills, key = { it.first.name }) { (filter, label) ->
+                                    FilterPill(
+                                        label = label,
+                                        selected = activeFilter == filter,
+                                        onClick = { selectedFilter = filter }
+                                    )
+                                }
                             }
                         }
                     }
@@ -166,7 +259,7 @@ fun HomeScreen(
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
                                 shape = RoundedCornerShape(14.dp),
                                 color = extendedColors.warningBg
                             ) {
@@ -224,204 +317,468 @@ fun HomeScreen(
                             )
                         }
                     } else {
-                        // Quick Picks compact 2-column grid
-                        if (data.quickPicks.isNotEmpty()) {
-                            item(key = "header_quick_picks") {
-                                SectionHeader(title = strings.quickPicks)
+                        // 2-Column Quick-Access Grid (ALL, MUSIC, MIXES)
+                        if (activeFilter != HomeFilter.ONLINE) {
+                            val quickItems = buildList<QuickAccessItem> {
+                                if (activeFilter != HomeFilter.MIXES) {
+                                    add(QuickAccessItem.Liked)
+                                }
+                                if (activeFilter == HomeFilter.ALL || activeFilter == HomeFilter.MIXES) {
+                                    data.madeForYou.forEach { mix ->
+                                        add(QuickAccessItem.Mix(mix))
+                                    }
+                                }
+                                if (activeFilter != HomeFilter.MIXES) {
+                                    data.quickPicks.forEachIndexed { idx, track ->
+                                        add(QuickAccessItem.Track(track, idx))
+                                    }
+                                }
+                            }.take(8)
+
+                            if (quickItems.isNotEmpty()) {
+                                val quickRows = quickItems.chunked(2)
+                                itemsIndexed(
+                                    items = quickRows,
+                                    key = { idx, _ -> "quick_row_${activeFilter.name}_$idx" }
+                                ) { _, row ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        row.forEach { item ->
+                                            when (item) {
+                                                QuickAccessItem.Liked -> LikedQuickTile(
+                                                    title = strings.libraryTabLiked,
+                                                    onClick = { viewModel.openLikedFromHome() },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                is QuickAccessItem.Mix -> MixQuickTile(
+                                                    mix = item.mix,
+                                                    imageUrl = viewModel.resolveMixCoverUrl(item.mix),
+                                                    onClick = { viewModel.openRoute(DetailRoute.MixDetail(item.mix)) },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                is QuickAccessItem.Track -> QuickPickTile(
+                                                    track = item.track,
+                                                    imageUrl = viewModel.resolveTrackCoverUrl(item.track, "thumb"),
+                                                    isCurrent = item.track.resolvedId == currentTrackId,
+                                                    onClick = {
+                                                        viewModel.playTracks(data.quickPicks, item.playIndex, "quick_picks")
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                        }
+                                        if (row.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
                             }
-                            val quickRows = data.quickPicks.take(8).chunked(2)
-                            itemsIndexed(
-                                items = quickRows,
-                                key = { idx, row -> "quick_row_${idx}_${row.firstOrNull()?.resolvedId.orEmpty()}" }
-                            ) { rowIndex, row ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    row.forEachIndexed { colIndex, track ->
-                                        val globalIndex = rowIndex * 2 + colIndex
-                                        QuickPickTile(
+                        }
+
+                        when (activeFilter) {
+                            HomeFilter.ALL -> {
+                                if (data.madeForYou.isNotEmpty()) {
+                                    item(key = "header_made_for_you") {
+                                        SectionHeader(title = strings.madeForYou)
+                                    }
+                                    item(key = "row_made_for_you") {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            items(items = data.madeForYou, key = { "mix_${it.id}" }) { mix ->
+                                                MediaCard(
+                                                    title = mix.title,
+                                                    subtitle = mix.subtitle.ifBlank {
+                                                        strings.tracksCount(mix.trackIds.size.coerceAtLeast(mix.tracks.size))
+                                                    },
+                                                    imageUrl = viewModel.resolveMixCoverUrl(mix),
+                                                    onClick = { viewModel.openRoute(DetailRoute.MixDetail(mix)) },
+                                                    modifier = Modifier.width(156.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (data.recentlyPlayed.isNotEmpty()) {
+                                    item(key = "header_recent") {
+                                        SectionHeader(
+                                            title = strings.recentlyPlayed,
+                                            actionLabel = strings.seeAll,
+                                            onAction = { viewModel.openRoute(DetailRoute.RecentlyPlayed) }
+                                        )
+                                    }
+                                    item(key = "row_recent") {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            itemsIndexed(
+                                                items = data.recentlyPlayed,
+                                                key = { index, track -> "recent_${index}_${track.resolvedId}" }
+                                            ) { index, track ->
+                                                MediaCard(
+                                                    title = track.title.ifBlank { strings.untitledTrack },
+                                                    subtitle = track.artistName.ifBlank { strings.unknownArtist },
+                                                    imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                                    badge = if (track.isPreview) strings.previewBadge else null,
+                                                    onClick = {
+                                                        viewModel.playTracks(data.recentlyPlayed, index, "recently_played")
+                                                    },
+                                                    modifier = Modifier.width(156.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val bylt = data.becauseYouListenedTo
+                                if (bylt != null && bylt.tracks.isNotEmpty()) {
+                                    val seedName = bylt.seedArtist?.name?.takeIf { it.isNotBlank() }
+                                        ?: bylt.seedTrack?.title?.takeIf { it.isNotBlank() }
+                                        ?: ""
+                                    if (seedName.isNotEmpty()) {
+                                        item(key = "header_bylt") {
+                                            SectionHeader(
+                                                title = strings.becauseYouListenedTitle(seedName),
+                                                actionLabel = if (bylt.seedArtist != null) strings.goToArtist else null,
+                                                onAction = if (bylt.seedArtist != null) {
+                                                    { viewModel.openRoute(DetailRoute.ArtistDetail(bylt.seedArtist.id)) }
+                                                } else {
+                                                    null
+                                                }
+                                            )
+                                        }
+                                        itemsIndexed(
+                                            items = bylt.tracks.take(8),
+                                            key = { index, track -> "bylt_${index}_${track.resolvedId}" }
+                                        ) { index, track ->
+                                            TrackListItem(
+                                                track = track,
+                                                imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                                isCurrent = track.resolvedId == currentTrackId,
+                                                isPlaying = playbackState.isPlaying,
+                                                isPinned = pinnedIds.contains(track.resolvedId),
+                                                onClick = { viewModel.playTracks(bylt.tracks, index, "because_you_listened") },
+                                                onToggleLike = { viewModel.toggleLike(track) },
+                                                onMoreClick = { viewModel.openTrackActions(track) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (data.topArtists.isNotEmpty()) {
+                                    item(key = "header_top_artists") {
+                                        SectionHeader(title = strings.topArtists)
+                                    }
+                                    item(key = "row_top_artists") {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            items(items = data.topArtists, key = { "artist_${it.id}" }) { artist ->
+                                                MediaCard(
+                                                    title = artist.name,
+                                                    subtitle = if (artist.albumCount > 0) strings.albumsCount(artist.albumCount) else null,
+                                                    imageUrl = viewModel.resolveArtistCoverUrl(artist, "thumb"),
+                                                    isCircular = true,
+                                                    onClick = { viewModel.openRoute(DetailRoute.ArtistDetail(artist.id)) },
+                                                    modifier = Modifier.width(128.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (data.recommendedTracks.isNotEmpty()) {
+                                    item(key = "header_recommended") {
+                                        SectionHeader(title = strings.recommendedTracks)
+                                    }
+                                    itemsIndexed(
+                                        items = data.recommendedTracks.take(15),
+                                        key = { index, track -> "rec_${index}_${track.resolvedId}" }
+                                    ) { index, track ->
+                                        TrackListItem(
                                             track = track,
                                             imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
                                             isCurrent = track.resolvedId == currentTrackId,
-                                            onClick = {
-                                                viewModel.playTracks(data.quickPicks, globalIndex, "quick_picks")
-                                            },
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                    if (row.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
-
-                        // Made For You mixes
-                        if (data.madeForYou.isNotEmpty()) {
-                            item(key = "header_made_for_you") {
-                                SectionHeader(title = strings.madeForYou)
-                            }
-                            item(key = "row_made_for_you") {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    items(items = data.madeForYou, key = { "mix_${it.id}" }) { mix ->
-                                        MediaCard(
-                                            title = mix.title,
-                                            subtitle = mix.subtitle.ifBlank { strings.tracksCount(mix.trackIds.size.coerceAtLeast(mix.tracks.size)) },
-                                            imageUrl = viewModel.resolveMixCoverUrl(mix),
-                                            onClick = { viewModel.openRoute(DetailRoute.MixDetail(mix)) },
-                                            modifier = Modifier.width(156.dp)
+                                            isPlaying = playbackState.isPlaying,
+                                            isPinned = pinnedIds.contains(track.resolvedId),
+                                            onClick = { viewModel.playTracks(data.recommendedTracks, index, "recommended") },
+                                            onToggleLike = { viewModel.toggleLike(track) },
+                                            onMoreClick = { viewModel.openTrackActions(track) }
                                         )
                                     }
                                 }
-                            }
-                        }
 
-                        // Recently Played
-                        if (data.recentlyPlayed.isNotEmpty()) {
-                            item(key = "header_recent") {
-                                SectionHeader(title = strings.recentlyPlayed)
-                            }
-                            item(key = "row_recent") {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    itemsIndexed(
-                                        items = data.recentlyPlayed,
-                                        key = { index, track -> "recent_${index}_${track.resolvedId}" }
-                                    ) { index, track ->
-                                        MediaCard(
-                                            title = track.title.ifBlank { strings.untitledTrack },
-                                            subtitle = track.artistName.ifBlank { strings.unknownArtist },
-                                            imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                            badge = if (track.isPreview) strings.previewBadge else null,
-                                            onClick = {
-                                                viewModel.playTracks(data.recentlyPlayed, index, "recently_played")
-                                            },
-                                            modifier = Modifier.width(148.dp)
+                                if (discoverOnlineTracks.isNotEmpty()) {
+                                    item(key = "header_discover_online") {
+                                        SectionHeader(
+                                            title = strings.discoverOnline,
+                                            actionLabel = strings.seeAll,
+                                            onAction = { selectedFilter = HomeFilter.ONLINE }
                                         )
                                     }
-                                }
-                            }
-                        }
-
-                        // Because You Listened To
-                        val bylt = data.becauseYouListenedTo
-                        if (bylt != null && bylt.tracks.isNotEmpty()) {
-                            val seedName = bylt.seedArtist?.name?.takeIf { it.isNotBlank() }
-                                ?: bylt.seedTrack?.title?.takeIf { it.isNotBlank() }
-                                ?: ""
-                            if (seedName.isNotEmpty()) {
-                                item(key = "header_bylt") {
-                                    SectionHeader(
-                                        title = strings.becauseYouListenedTitle(seedName),
-                                        actionLabel = if (bylt.seedArtist != null) strings.goToArtist else null,
-                                        onAction = if (bylt.seedArtist != null) {
-                                            { viewModel.openRoute(DetailRoute.ArtistDetail(bylt.seedArtist.id)) }
-                                        } else {
-                                            null
+                                    item(key = "row_discover_online") {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            itemsIndexed(
+                                                items = discoverOnlineTracks,
+                                                key = { index, track -> "disc_${index}_${track.resolvedId}" }
+                                            ) { index, track ->
+                                                MediaCard(
+                                                    title = track.title.ifBlank { strings.untitledTrack },
+                                                    subtitle = track.artistName.ifBlank { strings.unknownArtist },
+                                                    imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                                    badge = when {
+                                                        track.inLibrary -> strings.inLibraryBadge
+                                                        track.isPreview -> strings.previewBadge
+                                                        else -> strings.onlineBadge
+                                                    },
+                                                    onClick = {
+                                                        viewModel.playTracks(discoverOnlineTracks, index, "discover_online")
+                                                    },
+                                                    modifier = Modifier.width(156.dp)
+                                                )
+                                            }
                                         }
-                                    )
+                                    }
+                                }
+                            }
+
+                            HomeFilter.MUSIC -> {
+                                if (data.recentlyPlayed.isNotEmpty()) {
+                                    item(key = "m_header_recent") {
+                                        SectionHeader(
+                                            title = strings.recentlyPlayed,
+                                            actionLabel = strings.seeAll,
+                                            onAction = { viewModel.openRoute(DetailRoute.RecentlyPlayed) }
+                                        )
+                                    }
+                                    item(key = "m_row_recent") {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            itemsIndexed(
+                                                items = data.recentlyPlayed,
+                                                key = { index, track -> "m_recent_${index}_${track.resolvedId}" }
+                                            ) { index, track ->
+                                                MediaCard(
+                                                    title = track.title.ifBlank { strings.untitledTrack },
+                                                    subtitle = track.artistName.ifBlank { strings.unknownArtist },
+                                                    imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                                    badge = if (track.isPreview) strings.previewBadge else null,
+                                                    onClick = {
+                                                        viewModel.playTracks(data.recentlyPlayed, index, "recently_played")
+                                                    },
+                                                    modifier = Modifier.width(156.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val bylt = data.becauseYouListenedTo
+                                if (bylt != null && bylt.tracks.isNotEmpty()) {
+                                    val seedName = bylt.seedArtist?.name?.takeIf { it.isNotBlank() }
+                                        ?: bylt.seedTrack?.title?.takeIf { it.isNotBlank() }
+                                        ?: ""
+                                    if (seedName.isNotEmpty()) {
+                                        item(key = "m_header_bylt") {
+                                            SectionHeader(
+                                                title = strings.becauseYouListenedTitle(seedName),
+                                                actionLabel = if (bylt.seedArtist != null) strings.goToArtist else null,
+                                                onAction = if (bylt.seedArtist != null) {
+                                                    { viewModel.openRoute(DetailRoute.ArtistDetail(bylt.seedArtist.id)) }
+                                                } else {
+                                                    null
+                                                }
+                                            )
+                                        }
+                                        itemsIndexed(
+                                            items = bylt.tracks.take(10),
+                                            key = { index, track -> "m_bylt_${index}_${track.resolvedId}" }
+                                        ) { index, track ->
+                                            TrackListItem(
+                                                track = track,
+                                                imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                                isCurrent = track.resolvedId == currentTrackId,
+                                                isPlaying = playbackState.isPlaying,
+                                                isPinned = pinnedIds.contains(track.resolvedId),
+                                                onClick = { viewModel.playTracks(bylt.tracks, index, "because_you_listened") },
+                                                onToggleLike = { viewModel.toggleLike(track) },
+                                                onMoreClick = { viewModel.openTrackActions(track) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (data.topArtists.isNotEmpty()) {
+                                    item(key = "m_header_top_artists") {
+                                        SectionHeader(title = strings.topArtists)
+                                    }
+                                    item(key = "m_row_top_artists") {
+                                        LazyRow(
+                                            contentPadding = PaddingValues(horizontal = 10.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            items(items = data.topArtists, key = { "m_artist_${it.id}" }) { artist ->
+                                                MediaCard(
+                                                    title = artist.name,
+                                                    subtitle = if (artist.albumCount > 0) strings.albumsCount(artist.albumCount) else null,
+                                                    imageUrl = viewModel.resolveArtistCoverUrl(artist, "thumb"),
+                                                    isCircular = true,
+                                                    onClick = { viewModel.openRoute(DetailRoute.ArtistDetail(artist.id)) },
+                                                    modifier = Modifier.width(128.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (data.recommendedTracks.isNotEmpty()) {
+                                    item(key = "m_header_recommended") {
+                                        SectionHeader(title = strings.recommendedTracks)
+                                    }
+                                    itemsIndexed(
+                                        items = data.recommendedTracks,
+                                        key = { index, track -> "m_rec_${index}_${track.resolvedId}" }
+                                    ) { index, track ->
+                                        TrackListItem(
+                                            track = track,
+                                            imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                            isCurrent = track.resolvedId == currentTrackId,
+                                            isPlaying = playbackState.isPlaying,
+                                            isPinned = pinnedIds.contains(track.resolvedId),
+                                            onClick = { viewModel.playTracks(data.recommendedTracks, index, "recommended") },
+                                            onToggleLike = { viewModel.toggleLike(track) },
+                                            onMoreClick = { viewModel.openTrackActions(track) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            HomeFilter.MIXES -> {
+                                if (data.madeForYou.isNotEmpty()) {
+                                    item(key = "mx_header_made_for_you") {
+                                        SectionHeader(title = strings.madeForYou)
+                                    }
+                                    val mixRows = data.madeForYou.chunked(2)
+                                    itemsIndexed(
+                                        items = mixRows,
+                                        key = { idx, _ -> "mx_grid_row_$idx" }
+                                    ) { _, row ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            row.forEach { mix ->
+                                                MediaCard(
+                                                    title = mix.title,
+                                                    subtitle = mix.subtitle.ifBlank {
+                                                        strings.tracksCount(mix.trackIds.size.coerceAtLeast(mix.tracks.size))
+                                                    },
+                                                    imageUrl = viewModel.resolveMixCoverUrl(mix),
+                                                    onClick = { viewModel.openRoute(DetailRoute.MixDetail(mix)) },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            if (row.size == 1) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                val bylt = data.becauseYouListenedTo
+                                if (bylt != null && bylt.tracks.isNotEmpty()) {
+                                    val seedName = bylt.seedArtist?.name?.takeIf { it.isNotBlank() }
+                                        ?: bylt.seedTrack?.title?.takeIf { it.isNotBlank() }
+                                        ?: ""
+                                    if (seedName.isNotEmpty()) {
+                                        item(key = "mx_header_bylt") {
+                                            SectionHeader(title = strings.becauseYouListenedTitle(seedName))
+                                        }
+                                        itemsIndexed(
+                                            items = bylt.tracks.take(12),
+                                            key = { index, track -> "mx_bylt_${index}_${track.resolvedId}" }
+                                        ) { index, track ->
+                                            TrackListItem(
+                                                track = track,
+                                                imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
+                                                isCurrent = track.resolvedId == currentTrackId,
+                                                isPlaying = playbackState.isPlaying,
+                                                isPinned = pinnedIds.contains(track.resolvedId),
+                                                onClick = { viewModel.playTracks(bylt.tracks, index, "because_you_listened") },
+                                                onToggleLike = { viewModel.toggleLike(track) },
+                                                onMoreClick = { viewModel.openTrackActions(track) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                if (data.madeForYou.isEmpty() && data.becauseYouListenedTo?.tracks.isNullOrEmpty()) {
+                                    item(key = "mx_empty") {
+                                        EmptyState(
+                                            icon = Icons.Rounded.MusicNote,
+                                            title = strings.homeEmptyTitle,
+                                            subtitle = strings.homeEmptySubtitle
+                                        )
+                                    }
+                                }
+                            }
+
+                            HomeFilter.ONLINE -> {
+                                item(key = "on_header_discover") {
+                                    SectionHeader(title = strings.discoverOnline)
                                 }
                                 itemsIndexed(
-                                    items = bylt.tracks.take(8),
-                                    key = { index, track -> "bylt_${index}_${track.resolvedId}" }
+                                    items = discoverOnlineTracks,
+                                    key = { index, track -> "on_disc_${index}_${track.resolvedId}" }
                                 ) { index, track ->
+                                    val canImport = searchState.capabilities?.canImport != false && track.canImport
                                     TrackListItem(
                                         track = track,
                                         imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
                                         isCurrent = track.resolvedId == currentTrackId,
                                         isPlaying = playbackState.isPlaying,
-                                        isPinned = pinnedIds.contains(track.resolvedId),
-                                        onClick = { viewModel.playTracks(bylt.tracks, index, "because_you_listened") },
-                                        onToggleLike = { viewModel.toggleLike(track) },
-                                        onMoreClick = { viewModel.openTrackActions(track) }
+                                        onClick = {
+                                            viewModel.playTracks(discoverOnlineTracks, index, "discover_online")
+                                        },
+                                        onMoreClick = { viewModel.openTrackActions(track) },
+                                        trailingContent = {
+                                            when {
+                                                track.inLibrary -> {
+                                                    BadgeChip(
+                                                        text = strings.inLibraryBadge,
+                                                        backgroundColor = extendedColors.offlineBadgeBg,
+                                                        contentColor = extendedColors.offlineBadgeContent,
+                                                        modifier = Modifier.padding(end = 4.dp)
+                                                    )
+                                                }
+                                                canImport -> {
+                                                    IconButton(onClick = { viewModel.importExternalTrack(track) }) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.LibraryAdd,
+                                                            contentDescription = strings.importToLibrary,
+                                                            tint = colorScheme.primary,
+                                                            modifier = Modifier.size(22.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     )
-                                }
-                            }
-                        }
-
-                        // Top Artists
-                        if (data.topArtists.isNotEmpty()) {
-                            item(key = "header_top_artists") {
-                                SectionHeader(title = strings.topArtists)
-                            }
-                            item(key = "row_top_artists") {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    items(items = data.topArtists, key = { "artist_${it.id}" }) { artist ->
-                                        MediaCard(
-                                            title = artist.name,
-                                            subtitle = if (artist.albumCount > 0) strings.albumsCount(artist.albumCount) else null,
-                                            imageUrl = viewModel.resolveArtistCoverUrl(artist, "thumb"),
-                                            isCircular = true,
-                                            onClick = { viewModel.openRoute(DetailRoute.ArtistDetail(artist.id)) },
-                                            modifier = Modifier.width(128.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Recommended Tracks
-                        if (data.recommendedTracks.isNotEmpty()) {
-                            item(key = "header_recommended") {
-                                SectionHeader(title = strings.recommendedTracks)
-                            }
-                            itemsIndexed(
-                                items = data.recommendedTracks.take(15),
-                                key = { index, track -> "rec_${index}_${track.resolvedId}" }
-                            ) { index, track ->
-                                TrackListItem(
-                                    track = track,
-                                    imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                    isCurrent = track.resolvedId == currentTrackId,
-                                    isPlaying = playbackState.isPlaying,
-                                    isPinned = pinnedIds.contains(track.resolvedId),
-                                    onClick = { viewModel.playTracks(data.recommendedTracks, index, "recommended") },
-                                    onToggleLike = { viewModel.toggleLike(track) },
-                                    onMoreClick = { viewModel.openTrackActions(track) }
-                                )
-                            }
-                        }
-
-                        // Discover Online
-                        if (discoverOnlineTracks.isNotEmpty()) {
-                            item(key = "header_discover_online") {
-                                SectionHeader(title = strings.discoverOnline)
-                            }
-                            item(key = "row_discover_online") {
-                                LazyRow(
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    itemsIndexed(
-                                        items = discoverOnlineTracks,
-                                        key = { index, track -> "disc_${index}_${track.resolvedId}" }
-                                    ) { index, track ->
-                                        MediaCard(
-                                            title = track.title.ifBlank { strings.untitledTrack },
-                                            subtitle = track.artistName.ifBlank { strings.unknownArtist },
-                                            imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                            badge = when {
-                                                track.inLibrary -> strings.inLibraryBadge
-                                                track.isPreview -> strings.previewBadge
-                                                else -> strings.onlineBadge
-                                            },
-                                            onClick = {
-                                                viewModel.playTracks(discoverOnlineTracks, index, "discover_online")
-                                            },
-                                            modifier = Modifier.width(148.dp)
-                                        )
-                                    }
                                 }
                             }
                         }
@@ -432,6 +789,131 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier
+            .heightIn(min = 36.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(50),
+        color = if (selected) colorScheme.primary else colorScheme.surfaceContainerHigh
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                ),
+                color = if (selected) colorScheme.onPrimary else colorScheme.onSurface,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun LikedQuickTile(
+    title: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = colorScheme.surfaceContainerHigh
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .background(
+                        Brush.linearGradient(
+                            colors = LikedTileGradientColors,
+                            start = Offset.Zero,
+                            end = Offset(140f, 140f)
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Favorite,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun MixQuickTile(
+    mix: MixCardDto,
+    imageUrl: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier
+            .heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = colorScheme.surfaceContainerHigh
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TrackArtwork(
+                imageUrl = imageUrl,
+                title = mix.title,
+                size = 56.dp,
+                cornerRadius = 0.dp
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = mix.title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }
