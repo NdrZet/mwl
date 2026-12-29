@@ -57,3 +57,7 @@ obj/
 *.aab
 *.jks
 *.keystore
+
+# Local private deployment configs and notes
+/deploy/local/
+/deploy/nginx/*.conf

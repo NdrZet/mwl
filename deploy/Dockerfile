@@ -13,7 +13,7 @@ FROM node:24-slim AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
 
-RUN groupadd -r mwl && useradd -r -g mwl mwl
+RUN groupmod -n mwl node && usermod -l mwl -d /nonexistent -s /usr/sbin/nologin node
 
 COPY server/package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force

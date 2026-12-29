@@ -1,3 +1,9 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   mwl-server:
     build:
@@ -5,6 +11,7 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: mwl-server
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - ../server/.env
     environment:
@@ -12,7 +19,9 @@ services:
       PORT: 3001
       DB_PATH: /app/data/mwl.sqlite
       CACHE_DIR: /app/data/cache
+      BACKUP_DIR: /app/data/cache/backups
       MUSIC_ROOT: /srv/music
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
     volumes:
       - mwl-data:/app/data
       - ${MUSIC_HOST_DIR:-/srv/music}:/srv/music:ro
@@ -29,11 +38,12 @@ services:
       dockerfile: deploy/Dockerfile
     container_name: mwl-backup
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       - mwl-server
     environment:
       DB_PATH: /app/data/mwl.sqlite
-      BACKUP_DIR: /app/data/backups
+      BACKUP_DIR: /app/data/cache/backups
       BACKUP_KEEP: ${BACKUP_KEEP:-14}
       BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
     volumes:
@@ -51,7 +61,7 @@ services:
         INTERVAL_SEC=$$(( $${BACKUP_INTERVAL_HOURS:-24} * 3600 ))
         while true; do
           if [ -f "$$DB_PATH" ]; then
-            node dist-v2/scripts/backup-db.js || true
+            node dist-v2/scripts/backup-db.js || echo "[mwl-backup] backup failed at $$(date -u +%FT%TZ)" >&2
           fi
           sleep "$$INTERVAL_SEC"
         done
@@ -60,6 +70,7 @@ services:
     image: caddy:2-alpine
     container_name: mwl-caddy
     restart: unless-stopped
+    logging: *default-logging
     depends_on:
       - mwl-server
     ports:

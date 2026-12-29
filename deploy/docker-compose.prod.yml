@@ -1,0 +1,70 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mwl-server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: mwl-server:local
+    container_name: mwl-server
+    restart: unless-stopped
+    logging: *default-logging
+    env_file:
+      - ../server/.env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3001
+      DB_PATH: /app/data/mwl.sqlite
+      CACHE_DIR: /app/data/cache
+      BACKUP_DIR: /app/data/cache/backups
+      MUSIC_ROOT: /srv/music
+      TRUST_PROXY: "${TRUST_PROXY:-1}"
+    volumes:
+      - mwl-data:/app/data
+      - ${MUSIC_HOST_DIR:-/mnt/hdd/music}:/srv/music:ro
+    ports:
+      # Restrict access to your reverse proxy host with UFW.
+      - "${MWL_BIND_IP:-0.0.0.0}:3001:3001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  mwl-backup:
+    image: mwl-server:local
+    container_name: mwl-backup
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      - mwl-server
+    environment:
+      DB_PATH: /app/data/mwl.sqlite
+      BACKUP_DIR: /app/data/cache/backups
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+    volumes:
+      - mwl-data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      disable: true
+    command:
+      - sh
+      - -c
+      - |
+        INTERVAL_SEC=$$(( $${BACKUP_INTERVAL_HOURS:-24} * 3600 ))
+        while true; do
+          if [ -f "$$DB_PATH" ]; then
+            node dist-v2/scripts/backup-db.js || echo "[mwl-backup] backup failed at $$(date -u +%FT%TZ)" >&2
+          fi
+          sleep "$$INTERVAL_SEC"
+        done
+
+volumes:
+  mwl-data:
