@@ -133,6 +133,12 @@ export function resolveImportRoot(
       .get(settings.importRootId) as { id: string; label: string; path: string } | undefined;
     if (row) return row;
   }
+  if (config.importRoot) {
+    const configured = db
+      .prepare('SELECT id, label, path FROM library_roots WHERE path = ? AND is_enabled = 1')
+      .get(config.importRoot) as { id: string; label: string; path: string } | undefined;
+    if (configured) return configured;
+  }
   const fallback = db
     .prepare('SELECT id, label, path FROM library_roots WHERE is_enabled = 1 ORDER BY created_at ASC LIMIT 1')
     .get() as { id: string; label: string; path: string } | undefined;

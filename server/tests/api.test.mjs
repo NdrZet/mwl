@@ -6,12 +6,17 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
+import express from 'express';
 import { loadConfig } from '../dist-v2/src/config.js';
 import { openDatabase } from '../dist-v2/src/db/client.js';
 import { runMigrations } from '../dist-v2/src/db/migrations.js';
+import { errorHandler } from '../dist-v2/src/middleware/errorHandler.js';
+import { LibraryScanner } from '../dist-v2/src/modules/admin/scanner.js';
 import { hashPassword } from '../dist-v2/src/modules/auth/router.js';
 import { createApp } from '../dist-v2/src/app.js';
+import { createDiscoverRouter } from '../dist-v2/src/modules/discover/router.js';
 import {
+  DiscoverService,
   isBlockedIp,
   isHostAllowed,
   validateSafeExternalUrl,
@@ -1165,5 +1170,218 @@ describe('MWL v2 API', () => {
     const row = restored.prepare('SELECT val FROM t').get();
     restored.close();
     assert.equal(row.val, 'ok');
+  });
+
+  it('supports full on-demand discover streaming with cache/range, preview fallback, and IMPORT_ROOT full imports', async () => {
+    const isoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mwl-discover-full-'));
+    const isoMusicDir = path.join(isoDir, 'music');
+    const isoImportDir = path.join(isoDir, 'imports');
+    const isoCacheDir = path.join(isoDir, 'cache');
+    fs.mkdirSync(isoMusicDir, { recursive: true });
+    fs.mkdirSync(isoImportDir, { recursive: true });
+    fs.mkdirSync(isoCacheDir, { recursive: true });
+
+    const isoConfig = loadConfig({
+      NODE_ENV: 'test',
+      JWT_SECRET: 'test-secret-that-is-well-over-32-characters-long',
+      DB_PATH: ':memory:',
+      CACHE_DIR: isoCacheDir,
+      MUSIC_ROOT: isoMusicDir,
+      IMPORT_ROOT: isoImportDir,
+      YT_DLP_PATH: 'fake-yt-dlp',
+      FFMPEG_PATH: 'fake-ffmpeg',
+      DISCOVER_ENABLED: '1',
+    });
+
+    const isoDb = openDatabase(':memory:', false);
+    runMigrations(isoDb);
+    const now = new Date().toISOString();
+    const userId = crypto.randomUUID();
+    isoDb.prepare(
+      "INSERT INTO users (id, username, password_hash, role, is_active, created_at, updated_at) VALUES (?, 'tester', 'hash', 'admin', 1, ?, ?)"
+    ).run(userId, now, now);
+    isoDb.prepare(
+      "INSERT INTO library_roots (id, label, path, is_enabled, created_at) VALUES (?, 'Primary', ?, 1, ?)"
+    ).run(crypto.randomUUID(), isoMusicDir, now);
+    isoDb.prepare(
+      "INSERT INTO library_roots (id, label, path, is_enabled, created_at) VALUES (?, 'Imports', ?, 1, ?)"
+    ).run(crypto.randomUUID(), isoImportDir, now);
+
+    const sampleAudio = Buffer.from('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ');
+    let ytDlpDownloads = 0;
+    let failYtDlp = false;
+    let lastFfmpegArgs = null;
+
+    const fakeExec = async (file, args) => {
+      if (file === 'fake-yt-dlp') {
+        if (args.includes('--version')) {
+          return { stdout: '2026.01.01\n', stderr: '' };
+        }
+        if (failYtDlp) {
+          throw new Error('simulated yt-dlp failure');
+        }
+        ytDlpDownloads++;
+        const outIdx = args.indexOf('-o');
+        const outTemplate = outIdx >= 0 ? args[outIdx + 1] : '';
+        const ext = args.includes('--audio-format')
+          ? `.${args[args.indexOf('--audio-format') + 1]}`
+          : '.mp3';
+        const outFile = outTemplate.replace('%(ext)s', ext.slice(1));
+        fs.mkdirSync(path.dirname(outFile), { recursive: true });
+        fs.writeFileSync(outFile, sampleAudio);
+        return { stdout: '', stderr: '' };
+      }
+      if (file === 'fake-ffmpeg') {
+        if (args.includes('-version')) {
+          return { stdout: 'ffmpeg version 7.0\n', stderr: '' };
+        }
+        lastFfmpegArgs = [...args];
+        const inIdx = args.indexOf('-i');
+        const inputPath = args[inIdx + 1];
+        const outputPath = args[args.length - 1];
+        fs.copyFileSync(inputPath, outputPath);
+        return { stdout: '', stderr: '' };
+      }
+      throw new Error(`Unexpected executable: ${file}`);
+    };
+
+    const isoScanner = new LibraryScanner(isoConfig, isoDb);
+    const isoDiscover = new DiscoverService(isoConfig, isoDb, isoScanner, fakeExec);
+
+    const isoApp = express();
+    isoApp.use(express.json());
+    isoApp.use((req, _res, next) => {
+      req.user = { id: userId, username: 'tester', role: 'admin' };
+      next();
+    });
+    isoApp.use('/api/v1/discover', createDiscoverRouter(isoConfig, isoDb, isoDiscover));
+    isoApp.use(errorHandler);
+
+    const isoServer = await new Promise((resolve) => {
+      const s = isoApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const isoPort = isoServer.address().port;
+    const isoBaseUrl = `http://127.0.0.1:${isoPort}`;
+
+    const origFetch = globalThis.fetch;
+    let previewLookupHits = 0;
+    globalThis.fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith(isoBaseUrl)) {
+        return origFetch(input, init);
+      }
+      if (urlStr.includes('api.deezer.com/search?')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 5001,
+                title: 'Full Stream Song',
+                duration: 210,
+                artist: { name: 'Stream Artist' },
+                album: { title: 'Stream Album' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('api.deezer.com/track/5002')) {
+        previewLookupHits++;
+        return new Response(
+          JSON.stringify({
+            id: 5002,
+            title: 'No Preview Song',
+            artist: { name: 'Fallback Artist' },
+            album: { title: 'Fallback Album' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    };
+
+    try {
+      const capsRes = await fetch(`${isoBaseUrl}/api/v1/discover/capabilities`);
+      assert.equal(capsRes.status, 200);
+      const caps = await capsRes.json();
+      assert.equal(caps.canFullStream, true);
+      assert.equal(caps.importerAvailable, true);
+      assert.equal(caps.canImport, true);
+
+      const searchRes = await fetch(`${isoBaseUrl}/api/v1/discover/search?q=full&type=track`);
+      assert.equal(searchRes.status, 200);
+      const searchJson = await searchRes.json();
+      assert.equal(searchJson.tracks.length, 1);
+      assert.equal(searchJson.tracks[0].isPreview, false);
+
+      // First stream request populates discover-streams cache via fake yt-dlp.
+      const stream1 = await fetch(`${isoBaseUrl}/api/v1/discover/stream/deezer/5001`);
+      assert.equal(stream1.status, 200);
+      assert.equal(stream1.headers.get('x-mwl-stream-kind'), 'full');
+      assert.equal(stream1.headers.get('accept-ranges'), 'bytes');
+      const body1 = Buffer.from(await stream1.arrayBuffer());
+      assert.deepEqual(body1, sampleAudio);
+      assert.equal(ytDlpDownloads, 1);
+
+      // Subsequent Range request must be served from cache without re-invoking yt-dlp.
+      const stream2 = await fetch(`${isoBaseUrl}/api/v1/discover/stream/deezer/5001`, {
+        headers: { Range: 'bytes=0-9' },
+      });
+      assert.equal(stream2.status, 206);
+      assert.equal(stream2.headers.get('x-mwl-stream-kind'), 'full');
+      assert.equal(stream2.headers.get('content-range'), `bytes 0-9/${sampleAudio.length}`);
+      assert.equal(await stream2.text(), '0123456789');
+      assert.equal(ytDlpDownloads, 1);
+
+      // When yt-dlp fails and no preview exists, route falls back to preview lookup and returns 404.
+      failYtDlp = true;
+      const fallbackRes = await fetch(`${isoBaseUrl}/api/v1/discover/stream/deezer/5002`);
+      assert.equal(fallbackRes.status, 404);
+      assert.ok(previewLookupHits >= 1);
+
+      // Full import writes into IMPORT_ROOT/Imports (leaving MUSIC_ROOT untouched), re-tags via ffmpeg, and scans track.
+      failYtDlp = false;
+      const impRes = await fetch(`${isoBaseUrl}/api/v1/discover/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'deezer',
+          externalId: '5001',
+          title: 'Full Stream Song',
+          artist: 'Stream Artist',
+          album: 'Stream Album',
+        }),
+      });
+      assert.equal(impRes.status, 202);
+      const { job } = await impRes.json();
+
+      let finalJob = null;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const jobsRes = await fetch(`${isoBaseUrl}/api/v1/discover/jobs`);
+        const { jobs } = await jobsRes.json();
+        const hit = jobs.find((j) => j.id === job.id);
+        if (hit && (hit.status === 'completed' || hit.status === 'failed')) {
+          finalJob = hit;
+          break;
+        }
+      }
+      assert.ok(finalJob);
+      assert.equal(finalJob.status, 'completed', finalJob.error || '');
+      assert.equal(finalJob.mode, 'full');
+      assert.ok(finalJob.localTrackId);
+      const expectedImportPath = path.join(isoImportDir, 'Imports', 'Stream Artist', 'Full Stream Song.mp3');
+      assert.equal(fs.existsSync(expectedImportPath), true);
+      assert.deepEqual(fs.readdirSync(isoMusicDir), []);
+      assert.ok(lastFfmpegArgs && lastFfmpegArgs.includes('title=Full Stream Song'));
+      assert.ok(lastFfmpegArgs && lastFfmpegArgs.includes('artist=Stream Artist'));
+      assert.ok(lastFfmpegArgs && lastFfmpegArgs.includes('album=Stream Album'));
+    } finally {
+      globalThis.fetch = origFetch;
+      await new Promise((resolve) => isoServer.close(resolve));
+      isoDb.close();
+      fs.rmSync(isoDir, { recursive: true, force: true });
+    }
   });
 });

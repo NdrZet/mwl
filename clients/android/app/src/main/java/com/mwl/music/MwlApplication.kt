@@ -69,7 +69,7 @@ class MwlApplication : Application(), ImageLoaderFactory {
             .addInterceptor(AuthHeaderInterceptor(tokenManager))
             .authenticator(TokenRefreshAuthenticator(tokenManager))
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
             .build()
         apiClient = MwlApiClient(httpClient, tokenStore)
         offlineStore = OfflineStore(this)

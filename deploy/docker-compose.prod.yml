@@ -22,10 +22,12 @@ services:
       CACHE_DIR: /app/data/cache
       BACKUP_DIR: /app/data/cache/backups
       MUSIC_ROOT: /srv/music
+      IMPORT_ROOT: /srv/imports
       TRUST_PROXY: "${TRUST_PROXY:-1}"
     volumes:
       - mwl-data:/app/data
       - ${MUSIC_HOST_DIR:-/mnt/hdd/music}:/srv/music:ro
+      - mwl-imports:/srv/imports
     ports:
       # Restrict access to your reverse proxy host with UFW.
       - "${MWL_BIND_IP:-0.0.0.0}:3001:3001"
@@ -68,3 +70,4 @@ services:
 
 volumes:
   mwl-data:
+  mwl-imports:

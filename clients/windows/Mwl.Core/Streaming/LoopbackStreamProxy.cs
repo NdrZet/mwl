@@ -212,22 +212,25 @@ public sealed class LoopbackStreamProxy : IDisposable
                 _tracks.TryGetValue(trackId, out var trackMeta);
                 headers.TryGetValue("range", out var rangeHeader);
 
-                var cached = _cache.GetValidTrack(trackId, trackMeta?.ContentEtag, allowStalePinned: true);
-                if (cached is not null)
+                if (trackMeta?.IsExternal != true)
                 {
-                    if (cached.IsPinned
-                        && trackMeta is not null
-                        && !string.IsNullOrEmpty(trackMeta.ContentEtag)
-                        && !string.Equals(cached.ContentEtag, trackMeta.ContentEtag, StringComparison.Ordinal))
+                    var cached = _cache.GetValidTrack(trackId, trackMeta?.ContentEtag, allowStalePinned: true);
+                    if (cached is not null)
                     {
-                        SignalStalePinnedTrack(trackMeta, cached.ContentEtag, trackMeta.ContentEtag);
-                    }
+                        if (cached.IsPinned
+                            && trackMeta is not null
+                            && !string.IsNullOrEmpty(trackMeta.ContentEtag)
+                            && !string.Equals(cached.ContentEtag, trackMeta.ContentEtag, StringComparison.Ordinal))
+                        {
+                            SignalStalePinnedTrack(trackMeta, cached.ContentEtag, trackMeta.ContentEtag);
+                        }
 
-                    var mime = !string.IsNullOrWhiteSpace(trackMeta?.MimeType)
-                        ? trackMeta.MimeType
-                        : OfflineCacheStore.InferMimeTypeFromPath(cached.LocalFilePath);
-                    var served = await ServeLocalFileAsync(stream, cached.LocalFilePath, mime, cached.ContentEtag, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
-                    if (served) return;
+                        var mime = !string.IsNullOrWhiteSpace(trackMeta?.MimeType)
+                            ? trackMeta.MimeType
+                            : OfflineCacheStore.InferMimeTypeFromPath(cached.LocalFilePath);
+                        var served = await ServeLocalFileAsync(stream, cached.LocalFilePath, mime, cached.ContentEtag, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
+                        if (served) return;
+                    }
                 }
 
                 await ProxyUpstreamAsync(stream, trackId, trackMeta, rangeHeader, isHead, () => headersSent = true, reqCts.Token).ConfigureAwait(false);
@@ -271,7 +274,7 @@ public sealed class LoopbackStreamProxy : IDisposable
         Action markHeadersSent,
         CancellationToken ct)
     {
-        var upstreamUri = _api.GetStreamUri(trackId);
+        var upstreamUri = trackMeta is not null ? _api.ResolveTrackStreamUri(trackMeta) : _api.GetStreamUri(trackId);
         using var req = new HttpRequestMessage(isHead ? HttpMethod.Head : HttpMethod.Get, upstreamUri);
         if (!string.IsNullOrWhiteSpace(rangeHeader) && RangeHeaderValue.TryParse(rangeHeader, out var parsedRange))
         {
@@ -319,7 +322,7 @@ public sealed class LoopbackStreamProxy : IDisposable
         var hasContentEncoding = res.Content.Headers.ContentEncoding.Count > 0;
         var cachePlan = CachePlan.None;
         long expectedLength = -1;
-        if (trackMeta is not null && !hasContentEncoding)
+        if (trackMeta is not null && !trackMeta.IsExternal && !hasContentEncoding)
         {
             cachePlan = EvaluateCachePlan(statusCode, contentLength, contentRange, out expectedLength);
         }

@@ -446,6 +446,79 @@ public class LoopbackStreamProxyPhase2Tests : IDisposable
         Assert.Equal(0, read);
     }
 
+    [Fact]
+    public async Task ExternalTrackRoutesToDiscoverEndpointForwardsRangeAndSkipsCache()
+    {
+        var payload = Enumerable.Range(0, 128).Select(i => (byte)i).ToArray();
+        var seenPaths = new List<string>();
+        var seenRanges = new List<string?>();
+
+        var handler = new StubHandler(req =>
+        {
+            seenPaths.Add(req.RequestUri!.AbsolutePath);
+            seenRanges.Add(req.Headers.Range?.ToString());
+
+            if (req.Headers.Range is { Ranges.Count: 1 } range)
+            {
+                var r = range.Ranges.First();
+                var start = (int)(r.From ?? 0);
+                var end = (int)(r.To ?? (payload.Length - 1));
+                var slice = payload[start..(end + 1)];
+                var res = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(slice),
+                };
+                res.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+                res.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, payload.Length);
+                return res;
+            }
+
+            var full = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(payload),
+            };
+            full.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/mp4");
+            return full;
+        });
+
+        var extTrack = new ExternalTrackDto(
+            ExternalId: "777",
+            Provider: "itunes",
+            Title: "External Song",
+            Artist: "Ext Artist",
+            StreamUrl: "/api/v1/discover/stream/itunes/777").ToTrackDto();
+
+        using var tokens = TestFixtures.CreateAuthenticatedManager();
+        using var api = new MwlApiClient("https://music.local", tokens, handler);
+        using var proxy = new LoopbackStreamProxy(api, _cache, maxAutoCacheBytes: LoopbackStreamProxy.MinAutoCacheBytes);
+        using var client = new HttpClient();
+
+        var uri = proxy.RegisterAndBuildUri(extTrack);
+
+        using (var fullRes = await client.GetAsync(uri))
+        {
+            Assert.Equal(HttpStatusCode.OK, fullRes.StatusCode);
+            Assert.Equal(payload, await fullRes.Content.ReadAsByteArrayAsync());
+        }
+
+        // External tracks must never be persisted into OfflineCacheStore.
+        Assert.Null(_cache.GetValidTrack(extTrack.Id));
+
+        using (var rangeReq = new HttpRequestMessage(HttpMethod.Get, uri))
+        {
+            rangeReq.Headers.Range = new RangeHeaderValue(10, 19);
+            using var rangeRes = await client.SendAsync(rangeReq);
+            Assert.Equal(HttpStatusCode.PartialContent, rangeRes.StatusCode);
+            Assert.Equal(payload[10..20], await rangeRes.Content.ReadAsByteArrayAsync());
+        }
+
+        Assert.Equal(2, seenPaths.Count);
+        Assert.All(seenPaths, p => Assert.Equal("/api/v1/discover/stream/itunes/777", p));
+        Assert.Null(seenRanges[0]);
+        Assert.Equal("bytes=10-19", seenRanges[1]);
+        Assert.Null(_cache.GetValidTrack(extTrack.Id));
+    }
+
     public void Dispose()
     {
         _cache.Dispose();
@@ -919,6 +992,66 @@ public class ApiAndAuthPhase2Tests
 
         api.BaseUrl = "https://other.local";
         Assert.Equal("https://other.local/api/v1/tracks/x/stream", api.GetStreamUri("x").ToString());
+    }
+
+    [Fact]
+    public void ResolveTrackStreamUriRoutesExternalSafelyAndRejectsCrossOriginStreamUrl()
+    {
+        using var tokens = TestFixtures.CreateAuthenticatedManager();
+        using var api = new MwlApiClient("https://music.local", tokens, new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)));
+
+        var localTrack = new TrackDto(
+            Id: "local-1",
+            Title: "Local",
+            ArtistId: "ar1",
+            ArtistName: "Artist",
+            AlbumId: "al1",
+            AlbumTitle: "Album",
+            TrackNumber: 1,
+            DiscNumber: 1,
+            Year: 2025,
+            Genre: null,
+            DurationSec: 120,
+            BitrateKbps: 320,
+            SampleRate: 44100,
+            MimeType: "audio/mpeg",
+            FileSize: 1000,
+            ContentEtag: "e1",
+            CoverHash: null,
+            IsAvailable: true,
+            IsLiked: false,
+            UpdatedAt: "2026-01-01T00:00:00Z");
+
+        Assert.Equal(
+            "https://music.local/api/v1/tracks/local-1/stream",
+            api.ResolveTrackStreamUri(localTrack).ToString());
+
+        var extWithRelativeStream = new ExternalTrackDto(
+            ExternalId: "42",
+            Provider: "deezer",
+            Title: "Ext Relative",
+            Artist: "Bob",
+            StreamUrl: "/api/v1/discover/stream/deezer/42").ToTrackDto();
+
+        Assert.Equal(
+            "https://music.local/api/v1/discover/stream/deezer/42",
+            api.ResolveTrackStreamUri(extWithRelativeStream).ToString());
+
+        var extWithSameOriginAbsolute = extWithRelativeStream with
+        {
+            StreamUrl = "https://music.local/api/v1/discover/stream/deezer/42",
+        };
+        Assert.Equal(
+            "https://music.local/api/v1/discover/stream/deezer/42",
+            api.ResolveTrackStreamUri(extWithSameOriginAbsolute).ToString());
+
+        var extWithCrossOriginStream = extWithRelativeStream with
+        {
+            StreamUrl = "https://evil.example/steal-token.mp3",
+        };
+        Assert.Equal(
+            "https://music.local/api/v1/discover/stream/deezer/42",
+            api.ResolveTrackStreamUri(extWithCrossOriginStream).ToString());
     }
 }
 

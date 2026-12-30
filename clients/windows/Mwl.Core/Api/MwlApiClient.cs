@@ -22,7 +22,7 @@ public sealed class MwlApiClient : IDisposable
         var handler = new AuthDelegatingHandler(tokens, transport);
         _http = new HttpClient(handler)
         {
-            Timeout = TimeSpan.FromSeconds(30),
+            Timeout = TimeSpan.FromSeconds(90),
         };
     }
 
@@ -657,6 +657,36 @@ public sealed class MwlApiClient : IDisposable
     }
 
     public Uri GetStreamUri(string trackId) => BuildUri($"api/v1/tracks/{Uri.EscapeDataString(trackId)}/stream");
+
+    public Uri ResolveTrackStreamUri(TrackDto track)
+    {
+        if (!string.IsNullOrWhiteSpace(track.StreamUrl))
+        {
+            var trimmed = track.StreamUrl.Trim();
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var abs))
+            {
+                var baseUri = new Uri(BaseUrl);
+                var sameOrigin = string.Equals(abs.Scheme, baseUri.Scheme, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(abs.Host, baseUri.Host, StringComparison.OrdinalIgnoreCase)
+                    && abs.Port == baseUri.Port;
+                if (sameOrigin)
+                {
+                    return abs;
+                }
+            }
+            else
+            {
+                return BuildUri(trimmed);
+            }
+        }
+
+        if (track.IsExternal && !string.IsNullOrWhiteSpace(track.Provider) && !string.IsNullOrWhiteSpace(track.ExternalId))
+        {
+            return BuildDiscoverStreamUrl(track.Provider, track.ExternalId);
+        }
+
+        return GetStreamUri(track.Id);
+    }
 
     private static async Task<T> ReadJsonOrThrowAsync<T>(HttpResponseMessage res, CancellationToken ct)
     {

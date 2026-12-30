@@ -15,13 +15,21 @@ ENV NODE_ENV=production
 
 RUN groupmod -n mwl node && usermod -l mwl -d /nonexistent -s /usr/sbin/nologin node
 
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3 ffmpeg ca-certificates curl \
+  && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
+  && chmod 0755 /usr/local/bin/yt-dlp \
+  && yt-dlp --version \
+  && if yt-dlp --help | grep -q -- '--js-runtimes'; then echo '--js-runtimes node' > /etc/yt-dlp.conf; fi \
+  && rm -rf /var/lib/apt/lists/*
+
 COPY server/package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist-v2 ./dist-v2
 COPY server/public ./public
 
-RUN mkdir -p /app/data/cache /srv/music && chown -R mwl:mwl /app/data
+RUN mkdir -p /app/data/cache /srv/music /srv/imports && chown -R mwl:mwl /app/data /srv/imports
 USER mwl
 
 EXPOSE 3001

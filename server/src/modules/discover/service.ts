@@ -8,11 +8,44 @@ import { promisify } from 'util';
 import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { generateId, normalizeKey, sha256Hex } from '../../utils/crypto';
-import { sanitizePathSegment } from '../../utils/paths';
+import { SingleFlight } from '../../utils/http';
+import { AUDIO_MIME_BY_EXT, sanitizePathSegment } from '../../utils/paths';
 import { getServerSettings, resolveImportRoot } from '../../utils/settings';
 import { LibraryScanner } from '../admin/scanner';
 
 const execFileAsync = promisify(execFile);
+
+export type ExecFileRunner = (
+  file: string,
+  args: readonly string[],
+  options: { timeout?: number; windowsHide?: boolean }
+) => Promise<{ stdout: string | Buffer; stderr: string | Buffer }>;
+
+export interface CachedExternalStream {
+  filePath: string;
+  contentType: string;
+  etag: string;
+  sizeBytes: number;
+}
+
+interface CachedTrackMetadata {
+  title: string;
+  artist: string;
+  album: string;
+  coverUrl: string | null;
+  previewUrl: string | null;
+}
+
+interface CachedStreamMetaFile {
+  ext: string;
+  contentType: string;
+  etag: string;
+  createdAt: number;
+}
+
+const TRACK_META_TTL_MS = 24 * 60 * 60 * 1000;
+const STREAM_CACHE_META_SUFFIX = '.meta.json';
+const EXTERNAL_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export type DiscoverProvider = 'deezer' | 'itunes';
 
@@ -229,6 +262,23 @@ function wrapCoverUrl(rawUrl: string | null | undefined): string | null {
   }
 }
 
+function unwrapCoverUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('/api/v1/discover/cover?')) {
+    try {
+      const u = new URL(trimmed, 'http://localhost');
+      const inner = u.searchParams.get('url');
+      if (inner && inner.startsWith('https://')) return inner;
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  return trimmed.startsWith('https://') ? trimmed : null;
+}
+
 function upgradeItunesArtwork(url: string | null | undefined): string | null {
   if (!url) return null;
   return url.replace(/\/\d+x\d+bb(\.\w+)$/i, '/600x600bb$1');
@@ -274,9 +324,12 @@ function extractYear(rawDate: string | undefined | null): number | null {
   return Number.isFinite(y) && y >= 1900 && y <= 2100 ? y : null;
 }
 
-async function checkExecutable(candidate: string): Promise<string | null> {
+async function checkExecutable(
+  candidate: string,
+  runner: ExecFileRunner
+): Promise<string | null> {
   try {
-    await execFileAsync(candidate, ['--version'], { timeout: 5000, windowsHide: true });
+    await runner(candidate, ['--version'], { timeout: 5000, windowsHide: true });
     return candidate;
   } catch {
     return null;
@@ -285,13 +338,17 @@ async function checkExecutable(candidate: string): Promise<string | null> {
 
 export class DiscoverService {
   private readonly cancelledImportIds = new Set<string>();
+  private readonly streamFlight = new SingleFlight<CachedExternalStream | null>();
   private binaryCache: { checkedAt: number; ytDlp: string | null; ffmpeg: string | null; ytDlpKey: string } | null = null;
+  private readonly execFileFn: ExecFileRunner;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: SqliteDb,
-    private readonly scanner: LibraryScanner
+    private readonly scanner: LibraryScanner,
+    execFileFn?: ExecFileRunner
   ) {
+    this.execFileFn = execFileFn ?? ((file, args, options) => execFileAsync(file, args, options));
     // Mark stale queued/running import jobs as failed on startup.
     const nowIso = new Date().toISOString();
     this.db
@@ -352,7 +409,7 @@ export class DiscoverService {
     let ytDlp: string | null = null;
     for (const c of ytCandidates) {
       if (!/[;&|`$<>]/.test(c)) {
-        const found = await checkExecutable(c);
+        const found = await checkExecutable(c, this.execFileFn);
         if (found) {
           ytDlp = found;
           break;
@@ -369,7 +426,7 @@ export class DiscoverService {
     let ffmpeg: string | null = null;
     for (const c of ffmpegCandidates) {
       try {
-        await execFileAsync(c, ['-version'], { timeout: 5000, windowsHide: true });
+        await this.execFileFn(c, ['-version'], { timeout: 5000, windowsHide: true });
         ffmpeg = c;
         break;
       } catch {
@@ -379,6 +436,17 @@ export class DiscoverService {
 
     this.binaryCache = { checkedAt: Date.now(), ytDlp, ffmpeg, ytDlpKey };
     return { ytDlp, ffmpeg };
+  }
+
+  private buildYtDlpBaseArgs(ffmpeg: string | null): string[] {
+    const args = ['--no-playlist', '--no-warnings', '--no-cache-dir'];
+    if (ffmpeg) {
+      args.unshift('--ffmpeg-location', path.dirname(ffmpeg));
+    }
+    if (this.config.ytDlpCookiesFile && fs.existsSync(this.config.ytDlpCookiesFile)) {
+      args.push('--cookies', this.config.ytDlpCookiesFile);
+    }
+    return args;
   }
 
   async getCapabilities() {
@@ -393,12 +461,36 @@ export class DiscoverService {
     return {
       enabled: settings.discoverEnabled,
       providers: ['deezer', 'itunes'],
-      canFullStream: false,
+      canFullStream: settings.discoverEnabled && importerAvailable,
       canPreviewStream: settings.discoverEnabled,
       canImport,
       importerAvailable,
       importRootConfigured,
     };
+  }
+
+  private cacheTrackMetadata(
+    provider: DiscoverProvider,
+    externalId: string,
+    meta: CachedTrackMetadata
+  ): void {
+    if (!meta.title || !meta.artist) return;
+    const key = `discover:track:${provider}:${externalId}`;
+    this.setCache(key, meta, TRACK_META_TTL_MS);
+  }
+
+  private cacheTrackListMetadata(
+    tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>
+  ): void {
+    for (const t of tracks) {
+      this.cacheTrackMetadata(t.provider, t.externalId, {
+        title: t.title,
+        artist: t.artistName || t.artist,
+        album: t.albumTitle || t.album,
+        coverUrl: unwrapCoverUrl(t.coverUrl),
+        previewUrl: null,
+      });
+    }
   }
 
   private async fetchJson<T>(url: string): Promise<T | null> {
@@ -416,7 +508,8 @@ export class DiscoverService {
 
   private decorateTracks(
     rawTracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>,
-    canImport: boolean
+    canImport: boolean,
+    canFullStream = false
   ): ExternalTrackDto[] {
     const localIdx = buildLocalTrackIndex(this.db);
     return rawTracks.map((t) => {
@@ -424,6 +517,7 @@ export class DiscoverService {
       const localTrackId = localIdx.get(key) ?? null;
       return {
         ...t,
+        isPreview: !canFullStream,
         canImport,
         inLibrary: localTrackId !== null,
         localTrackId,
@@ -531,8 +625,9 @@ export class DiscoverService {
     }>(cacheKey);
 
     if (cached) {
+      this.cacheTrackListMetadata(cached.tracks);
       return {
-        tracks: this.decorateTracks(cached.tracks, caps.canImport),
+        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream),
         artists: this.decorateArtists(cached.artists),
         albums: cached.albums,
       };
@@ -696,10 +791,11 @@ export class DiscoverService {
 
     if (rawTracks.length > 0 || rawArtists.length > 0 || rawAlbums.length > 0) {
       this.setCache(cacheKey, { tracks: rawTracks, artists: rawArtists, albums: rawAlbums }, 10 * 60_000);
+      this.cacheTrackListMetadata(rawTracks);
     }
 
     return {
-      tracks: this.decorateTracks(rawTracks, caps.canImport),
+      tracks: this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream),
       artists: this.decorateArtists(rawArtists),
       albums: rawAlbums,
     };
@@ -717,9 +813,10 @@ export class DiscoverService {
       tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>;
     }>(cacheKey);
     if (cached) {
+      this.cacheTrackListMetadata(cached.tracks);
       return {
         provider: cached.provider,
-        tracks: this.decorateTracks(cached.tracks, caps.canImport),
+        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream),
       };
     }
 
@@ -736,7 +833,8 @@ export class DiscoverService {
           .filter((x): x is NonNullable<typeof x> => x !== null);
         if (tracks.length > 0) {
           this.setCache(cacheKey, { provider: 'deezer', tracks }, 30 * 60_000);
-          return { provider: 'deezer', tracks: this.decorateTracks(tracks, caps.canImport) };
+          this.cacheTrackListMetadata(tracks);
+          return { provider: 'deezer', tracks: this.decorateTracks(tracks, caps.canImport, caps.canFullStream) };
         }
       } else {
         const res = await this.fetchJson<{
@@ -777,7 +875,8 @@ export class DiscoverService {
         }
         if (tracks.length > 0) {
           this.setCache(cacheKey, { provider: 'itunes', tracks }, 30 * 60_000);
-          return { provider: 'itunes', tracks: this.decorateTracks(tracks, caps.canImport) };
+          this.cacheTrackListMetadata(tracks);
+          return { provider: 'itunes', tracks: this.decorateTracks(tracks, caps.canImport, caps.canFullStream) };
         }
       }
     }
@@ -801,8 +900,9 @@ export class DiscoverService {
       artists: Array<Omit<ExternalArtistDto, 'inLibrary' | 'localArtistId'>>;
     }>(cacheKey);
     if (cached) {
+      this.cacheTrackListMetadata(cached.tracks);
       return {
-        tracks: this.decorateTracks(cached.tracks, caps.canImport),
+        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream),
         artists: this.decorateArtists(cached.artists),
       };
     }
@@ -882,19 +982,273 @@ export class DiscoverService {
     const trimmedArtists = rawArtists.slice(0, limit);
     if (trimmedTracks.length > 0 || trimmedArtists.length > 0) {
       this.setCache(cacheKey, { tracks: trimmedTracks, artists: trimmedArtists }, 60 * 60_000);
+      this.cacheTrackListMetadata(trimmedTracks);
     }
 
     return {
-      tracks: this.decorateTracks(trimmedTracks, caps.canImport),
+      tracks: this.decorateTracks(trimmedTracks, caps.canImport, caps.canFullStream),
       artists: this.decorateArtists(trimmedArtists),
     };
+  }
+
+  async resolveTrackMetadata(
+    provider: DiscoverProvider,
+    externalId: string
+  ): Promise<CachedTrackMetadata | null> {
+    if (!EXTERNAL_ID_RE.test(externalId)) return null;
+    const cacheKey = `discover:track:${provider}:${externalId}`;
+    const cached = this.getCache<CachedTrackMetadata>(cacheKey);
+    if (cached && cached.title && cached.artist) {
+      return cached;
+    }
+
+    if (provider === 'deezer') {
+      const data = await this.fetchJson<{
+        title?: string;
+        preview?: string;
+        artist?: { name?: string };
+        album?: { title?: string; cover_xl?: string; cover_big?: string };
+        error?: unknown;
+      }>(`https://api.deezer.com/track/${encodeURIComponent(externalId)}`);
+      if (!data || data.error || !data.title || !data.artist?.name) return null;
+      const meta: CachedTrackMetadata = {
+        title: data.title.trim(),
+        artist: data.artist.name.trim(),
+        album: data.album?.title?.trim() ?? '',
+        coverUrl: data.album?.cover_xl ?? data.album?.cover_big ?? null,
+        previewUrl: typeof data.preview === 'string' && data.preview.trim() ? data.preview.trim() : null,
+      };
+      this.cacheTrackMetadata(provider, externalId, meta);
+      return meta;
+    }
+
+    const data = await this.fetchJson<{
+      results?: Array<{
+        trackName?: string;
+        artistName?: string;
+        collectionName?: string;
+        artworkUrl100?: string;
+        previewUrl?: string;
+      }>;
+    }>(`https://itunes.apple.com/lookup?id=${encodeURIComponent(externalId)}`);
+    const hit = data?.results?.[0];
+    if (!hit?.trackName || !hit?.artistName) return null;
+    const meta: CachedTrackMetadata = {
+      title: hit.trackName.trim(),
+      artist: hit.artistName.trim(),
+      album: hit.collectionName?.trim() ?? '',
+      coverUrl: upgradeItunesArtwork(hit.artworkUrl100),
+      previewUrl: typeof hit.previewUrl === 'string' && hit.previewUrl.trim() ? hit.previewUrl.trim() : null,
+    };
+    this.cacheTrackMetadata(provider, externalId, meta);
+    return meta;
+  }
+
+  private async tryReadCachedFullStream(
+    streamCacheDir: string,
+    hash: string,
+    ttlMs: number
+  ): Promise<CachedExternalStream | null> {
+    const metaPath = path.join(streamCacheDir, `${hash}${STREAM_CACHE_META_SUFFIX}`);
+    try {
+      const raw = await fs.promises.readFile(metaPath, 'utf8');
+      const meta = JSON.parse(raw) as Partial<CachedStreamMetaFile>;
+      if (
+        typeof meta.ext !== 'string' ||
+        !/^\.[a-z0-9]{1,8}$/.test(meta.ext) ||
+        typeof meta.contentType !== 'string' ||
+        typeof meta.etag !== 'string' ||
+        typeof meta.createdAt !== 'number'
+      ) {
+        return null;
+      }
+      if (Date.now() - meta.createdAt >= ttlMs) {
+        return null;
+      }
+      const filePath = path.join(streamCacheDir, `${hash}${meta.ext}`);
+      const stat = await fs.promises.stat(filePath);
+      if (!stat.isFile() || stat.size <= 0) {
+        return null;
+      }
+      const now = new Date();
+      fs.promises.utimes(filePath, now, now).catch(() => {});
+      return {
+        filePath,
+        contentType: meta.contentType,
+        etag: meta.etag,
+        sizeBytes: stat.size,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async evictDiscoverStreamCache(): Promise<void> {
+    const streamCacheDir = path.join(this.config.cacheDir, 'discover-streams');
+    const ttlMs = this.config.discoverStreamCacheTtlHours * 60 * 60 * 1000;
+    const maxBytes = this.config.discoverStreamCacheMb * 1024 * 1024;
+    const now = Date.now();
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(streamCacheDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const audioEntries: Array<{ hash: string; filePath: string; metaPath: string; size: number; mtimeMs: number }> = [];
+    let totalBytes = 0;
+
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (entry.name.startsWith('tmp-')) continue;
+      if (entry.name.endsWith(STREAM_CACHE_META_SUFFIX)) continue;
+
+      const dotIdx = entry.name.lastIndexOf('.');
+      const hash = dotIdx > 0 ? entry.name.slice(0, dotIdx) : entry.name;
+      const filePath = path.join(streamCacheDir, entry.name);
+      const metaPath = path.join(streamCacheDir, `${hash}${STREAM_CACHE_META_SUFFIX}`);
+      try {
+        const stat = await fs.promises.stat(filePath);
+        let createdAt = stat.mtimeMs;
+        try {
+          const metaRaw = JSON.parse(await fs.promises.readFile(metaPath, 'utf8')) as Partial<CachedStreamMetaFile>;
+          if (typeof metaRaw.createdAt === 'number') createdAt = metaRaw.createdAt;
+        } catch {
+          // Ignore missing or unreadable metadata sidecar.
+        }
+        if (now - createdAt >= ttlMs) {
+          await fs.promises.rm(filePath, { force: true }).catch(() => {});
+          await fs.promises.rm(metaPath, { force: true }).catch(() => {});
+          continue;
+        }
+        totalBytes += stat.size;
+        audioEntries.push({ hash, filePath, metaPath, size: stat.size, mtimeMs: stat.mtimeMs });
+      } catch {
+        // Ignore files disappearing concurrently.
+      }
+    }
+
+    if (totalBytes <= maxBytes) return;
+    audioEntries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of audioEntries) {
+      if (totalBytes <= maxBytes) break;
+      await fs.promises.rm(item.filePath, { force: true }).catch(() => {});
+      await fs.promises.rm(item.metaPath, { force: true }).catch(() => {});
+      totalBytes -= item.size;
+    }
+  }
+
+  async resolveOrFetchFullStream(
+    provider: DiscoverProvider,
+    externalId: string
+  ): Promise<CachedExternalStream | null> {
+    if (!EXTERNAL_ID_RE.test(externalId)) return null;
+    const settings = getServerSettings(this.db, this.config);
+    if (!settings.discoverEnabled) return null;
+
+    const { ytDlp, ffmpeg } = await this.detectBinaries();
+    if (!ytDlp) return null;
+
+    const key = `${provider}:${externalId}`;
+    const hash = sha256Hex(key);
+    const streamCacheDir = path.join(this.config.cacheDir, 'discover-streams');
+    const ttlMs = this.config.discoverStreamCacheTtlHours * 60 * 60 * 1000;
+
+    const cached = await this.tryReadCachedFullStream(streamCacheDir, hash, ttlMs);
+    if (cached) return cached;
+
+    return this.streamFlight.run(key, async () => {
+      const rechecked = await this.tryReadCachedFullStream(streamCacheDir, hash, ttlMs);
+      if (rechecked) return rechecked;
+
+      const meta = await this.resolveTrackMetadata(provider, externalId);
+      if (!meta || !meta.title || !meta.artist) return null;
+
+      const tmpPrefix = `tmp-${hash}-${generateId()}`;
+      const cleanupTemps = async () => {
+        try {
+          const files = await fs.promises.readdir(streamCacheDir);
+          await Promise.all(
+            files
+              .filter((f) => f.startsWith(`${tmpPrefix}.`))
+              .map((f) => fs.promises.rm(path.join(streamCacheDir, f), { force: true }).catch(() => {}))
+          );
+        } catch {
+          // Ignore cleanup errors.
+        }
+      };
+
+      try {
+        await fs.promises.mkdir(streamCacheDir, { recursive: true });
+        const outTemplate = path.join(streamCacheDir, `${tmpPrefix}.%(ext)s`);
+        const args = [
+          ...this.buildYtDlpBaseArgs(ffmpeg),
+          '-f',
+          'bestaudio[ext=m4a]/bestaudio',
+        ];
+        if (ffmpeg) {
+          args.push('--extract-audio', '--audio-format', 'm4a', '--audio-quality', '0');
+        }
+        args.push('-o', outTemplate, `ytsearch1:${meta.artist} - ${meta.title}`);
+
+        await this.execFileFn(ytDlp, args, { timeout: 60_000, windowsHide: true });
+
+        const files = await fs.promises.readdir(streamCacheDir);
+        const produced = files.find(
+          (f) => f.startsWith(`${tmpPrefix}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl')
+        );
+        if (!produced) {
+          await cleanupTemps();
+          return null;
+        }
+
+        const producedPath = path.join(streamCacheDir, produced);
+        const stat = await fs.promises.stat(producedPath);
+        if (!stat.isFile() || stat.size <= 0) {
+          await cleanupTemps();
+          return null;
+        }
+
+        const ext = path.extname(produced).toLowerCase() || '.m4a';
+        const contentType = AUDIO_MIME_BY_EXT[ext] ?? 'audio/mp4';
+        const finalPath = path.join(streamCacheDir, `${hash}${ext}`);
+        const metaPath = path.join(streamCacheDir, `${hash}${STREAM_CACHE_META_SUFFIX}`);
+        const etag = `"disc-full-${hash}-${stat.size}"`;
+        const metaPayload: CachedStreamMetaFile = {
+          ext,
+          contentType,
+          etag,
+          createdAt: Date.now(),
+        };
+
+        await fs.promises.rename(producedPath, finalPath);
+        const tmpMetaPath = `${metaPath}.${generateId()}.tmp`;
+        await fs.promises.writeFile(tmpMetaPath, JSON.stringify(metaPayload));
+        await fs.promises.rename(tmpMetaPath, metaPath);
+        await cleanupTemps();
+
+        this.evictDiscoverStreamCache().catch(() => {});
+
+        return {
+          filePath: finalPath,
+          contentType,
+          etag,
+          sizeBytes: stat.size,
+        };
+      } catch (err) {
+        await cleanupTemps();
+        console.warn(`Full stream fetch failed for ${key}:`, (err as Error).message);
+        return null;
+      }
+    });
   }
 
   async resolveFreshPreviewUrl(
     provider: DiscoverProvider,
     externalId: string
   ): Promise<{ audioUrl: string; coverUrl: string | null; title: string; artist: string; album: string; kind: 'full' | 'preview' } | null> {
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(externalId)) return null;
+    if (!EXTERNAL_ID_RE.test(externalId)) return null;
 
     if (provider === 'deezer') {
       const data = await this.fetchJson<{
@@ -905,14 +1259,22 @@ export class DiscoverService {
         error?: unknown;
       }>(`https://api.deezer.com/track/${encodeURIComponent(externalId)}`);
       if (!data || data.error || !data.preview) return null;
-      return {
+      const result = {
         audioUrl: data.preview,
         coverUrl: data.album?.cover_xl ?? data.album?.cover_big ?? null,
         title: data.title ?? 'Unknown Title',
         artist: data.artist?.name ?? 'Unknown Artist',
         album: data.album?.title ?? '',
-        kind: 'preview',
+        kind: 'preview' as const,
       };
+      this.cacheTrackMetadata(provider, externalId, {
+        title: result.title,
+        artist: result.artist,
+        album: result.album,
+        coverUrl: result.coverUrl,
+        previewUrl: result.audioUrl,
+      });
+      return result;
     }
 
     const data = await this.fetchJson<{
@@ -926,14 +1288,22 @@ export class DiscoverService {
     }>(`https://itunes.apple.com/lookup?id=${encodeURIComponent(externalId)}`);
     const hit = data?.results?.[0];
     if (!hit?.previewUrl) return null;
-    return {
+    const result = {
       audioUrl: hit.previewUrl,
       coverUrl: upgradeItunesArtwork(hit.artworkUrl100),
       title: hit.trackName ?? 'Unknown Title',
       artist: hit.artistName ?? 'Unknown Artist',
       album: hit.collectionName ?? '',
-      kind: 'preview',
+      kind: 'preview' as const,
     };
+    this.cacheTrackMetadata(provider, externalId, {
+      title: result.title,
+      artist: result.artist,
+      album: result.album,
+      coverUrl: result.coverUrl,
+      previewUrl: result.audioUrl,
+    });
+    return result;
   }
 
   async fetchAndCacheCover(rawUrl: string): Promise<{ filePath: string; contentType: string; etag: string }> {
@@ -1101,6 +1471,7 @@ export class DiscoverService {
       this.cancelledImportIds.delete(jobId);
     };
 
+    let importRootPath: string | null = null;
     try {
       if (!this.updateImportJob(jobId, { status: 'running', progress: 0.1 })) {
         return;
@@ -1116,6 +1487,7 @@ export class DiscoverService {
         });
         return;
       }
+      importRootPath = importRoot.path;
 
       const rootReal = await fs.promises.realpath(importRoot.path);
       const safeArtist = sanitizePathSegment(payload.artist, 'Unknown Artist', 80);
@@ -1135,8 +1507,7 @@ export class DiscoverService {
         const outTemplate = path.join(resolvedDestDir, `${safeTitle}.%(ext)s`);
         this.updateImportJob(jobId, { mode: 'full', progress: 0.25 });
         const args = [
-          '--no-playlist',
-          '--no-warnings',
+          ...this.buildYtDlpBaseArgs(ffmpeg),
           '--extract-audio',
           '--audio-format',
           'mp3',
@@ -1147,10 +1518,7 @@ export class DiscoverService {
           outTemplate,
           `ytsearch1:${payload.artist} - ${payload.title}`,
         ];
-        if (ffmpeg) {
-          args.unshift('--ffmpeg-location', path.dirname(ffmpeg));
-        }
-        await execFileAsync(ytDlp, args, { timeout: 180_000, windowsHide: true });
+        await this.execFileFn(ytDlp, args, { timeout: 180_000, windowsHide: true });
         const expectedMp3 = path.join(resolvedDestDir, `${safeTitle}.mp3`);
         if (fs.existsSync(expectedMp3)) {
           finalPath = expectedMp3;
@@ -1158,6 +1526,56 @@ export class DiscoverService {
           const dirFiles = await fs.promises.readdir(resolvedDestDir);
           const hit = dirFiles.find((f) => f.startsWith(`${safeTitle}.`));
           if (hit) finalPath = path.join(resolvedDestDir, hit);
+        }
+        if (finalPath && ffmpeg) {
+          try {
+            let coverFile: string | null = null;
+            const rawCoverUrl = unwrapCoverUrl(payload.coverUrl);
+            if (rawCoverUrl) {
+              try {
+                const cachedCover = await this.fetchAndCacheCover(rawCoverUrl);
+                coverFile = cachedCover.filePath;
+              } catch {
+                coverFile = null;
+              }
+            }
+            const ext = path.extname(finalPath) || '.mp3';
+            const retaggedTmp = path.join(resolvedDestDir, `${safeTitle}.${generateId()}.retag${ext}`);
+            tempFiles.push(retaggedTmp);
+            const ffArgs = ['-y', '-i', finalPath];
+            if (coverFile) {
+              ffArgs.push(
+                '-i',
+                coverFile,
+                '-map',
+                '0:a',
+                '-map',
+                '1:v',
+                '-c:a',
+                'copy',
+                '-c:v',
+                'mjpeg',
+                '-disposition:v',
+                'attached_pic'
+              );
+            } else {
+              ffArgs.push('-c:a', 'copy');
+            }
+            ffArgs.push('-metadata', `title=${payload.title}`, '-metadata', `artist=${payload.artist}`);
+            if (payload.album) {
+              ffArgs.push('-metadata', `album=${payload.album}`);
+            }
+            ffArgs.push(retaggedTmp);
+            await this.execFileFn(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
+            if (fs.existsSync(retaggedTmp)) {
+              const retagStat = await fs.promises.stat(retaggedTmp);
+              if (retagStat.size > 0) {
+                await fs.promises.rename(retaggedTmp, finalPath);
+              }
+            }
+          } catch {
+            // Keep original yt-dlp output if metadata re-tagging fails.
+          }
         }
         mode = 'full';
       } else if (payload.allowPreviewFallback && settings.allowPreviewImport) {
@@ -1229,7 +1647,7 @@ export class DiscoverService {
               ffArgs.push('-metadata', `album=${payload.album || resolved.album}`);
             }
             ffArgs.push(destPath);
-            await execFileAsync(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
+            await this.execFileFn(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
             taggedWithFfmpeg = true;
           } catch {
             taggedWithFfmpeg = false;
@@ -1288,9 +1706,15 @@ export class DiscoverService {
         finishedAt: new Date().toISOString(),
       });
     } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      let errorMsg = (err as Error).message || 'Import failed';
+      if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+        const targetLabel = importRootPath ?? 'the configured import root';
+        errorMsg = `Import root "${targetLabel}" is read-only or lacks write permissions (${code}). Mount a writable volume and configure IMPORT_ROOT.`;
+      }
       this.updateImportJob(jobId, {
         status: 'failed',
-        error: (err as Error).message || 'Import failed',
+        error: errorMsg,
         finishedAt: new Date().toISOString(),
       });
     } finally {

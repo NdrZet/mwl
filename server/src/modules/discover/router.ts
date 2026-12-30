@@ -7,7 +7,7 @@ import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
-import { parseIfNoneMatch } from '../../utils/http';
+import { matchesIfRange, parseIfNoneMatch } from '../../utils/http';
 import {
   DiscoverProvider,
   DiscoverService,
@@ -114,6 +114,116 @@ export function createDiscoverRouter(
         throw Errors.validation('Invalid externalId');
       }
 
+      const forcePreview = req.query.preview === '1';
+      if (!forcePreview) {
+        const fullStream = await discover.resolveOrFetchFullStream(provider, externalId);
+        if (fullStream) {
+          let stat: fs.Stats;
+          try {
+            stat = await fs.promises.stat(fullStream.filePath);
+          } catch {
+            stat = { size: fullStream.sizeBytes, mtime: new Date(), mtimeMs: Date.now() } as fs.Stats;
+          }
+          const fileSize = stat.size;
+          const etag = fullStream.etag;
+          res.setHeader('ETag', etag);
+          res.setHeader('Last-Modified', stat.mtime.toUTCString());
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('X-Mwl-Stream-Kind', 'full');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'private, max-age=3600');
+
+          if (!req.headers.range && parseIfNoneMatch(req.headers['if-none-match'], etag)) {
+            res.status(304).end();
+            return;
+          }
+
+          const rawRange = req.headers.range;
+          const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined;
+          const rangeAllowed = rawRange && matchesIfRange(ifRange, etag, stat.mtimeMs);
+
+          if (rangeAllowed && rawRange) {
+            if (rawRange.includes(',')) {
+              res.writeHead(200, {
+                'Content-Length': fileSize,
+                'Content-Type': fullStream.contentType,
+              });
+              if (req.method === 'HEAD') {
+                res.end();
+                return;
+              }
+              pipeline(fs.createReadStream(fullStream.filePath), res, (err) => {
+                if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+                  console.error('Discover full stream error:', err.message);
+                }
+              });
+              return;
+            }
+
+            const match = /^bytes=(\d*)-(\d*)$/.exec(rawRange.trim());
+            if (!match || (match[1] === '' && match[2] === '')) {
+              res.setHeader('Content-Range', `bytes */${fileSize}`);
+              res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid Range header' } });
+              return;
+            }
+
+            let start: number;
+            let end: number;
+            if (match[1] === '') {
+              const suffix = Number.parseInt(match[2] ?? '', 10);
+              if (!Number.isFinite(suffix) || suffix <= 0 || fileSize === 0) {
+                res.setHeader('Content-Range', `bytes */${fileSize}`);
+                res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid suffix range' } });
+                return;
+              }
+              start = Math.max(0, fileSize - suffix);
+              end = fileSize - 1;
+            } else {
+              start = Number.parseInt(match[1] ?? '', 10);
+              end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
+            }
+
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || end < start) {
+              res.setHeader('Content-Range', `bytes */${fileSize}`);
+              res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Range out of bounds' } });
+              return;
+            }
+
+            const chunkSize = end - start + 1;
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+              'Content-Length': chunkSize,
+              'Content-Type': fullStream.contentType,
+            });
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            pipeline(fs.createReadStream(fullStream.filePath, { start, end }), res, (err) => {
+              if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+                console.error('Discover full stream range error:', err.message);
+              }
+            });
+            return;
+          }
+
+          res.writeHead(200, {
+            'Content-Length': fileSize,
+            'Content-Type': fullStream.contentType,
+          });
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          pipeline(fs.createReadStream(fullStream.filePath), res, (err) => {
+            if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+              console.error('Discover full stream error:', err.message);
+            }
+          });
+          return;
+        }
+      }
+
       const resolved = await discover.resolveFreshPreviewUrl(provider, externalId);
       if (!resolved) {
         throw Errors.notFound('External preview stream unavailable');
@@ -129,12 +239,14 @@ export function createDiscoverRouter(
         upstreamHeaders['If-Range'] = req.headers['if-range'];
       }
 
+      const headerTimeout = new AbortController();
+      const timeoutHandle = setTimeout(() => headerTimeout.abort(), 15_000);
       let upstream: Response;
       try {
         upstream = await safeAllowlistedFetch(resolved.audioUrl, 'audio', {
           method: req.method === 'HEAD' ? 'HEAD' : 'GET',
           headers: upstreamHeaders,
-          signal: AbortSignal.timeout(15_000),
+          signal: headerTimeout.signal,
         });
       } catch (err) {
         const msg = (err as Error).message;
@@ -148,6 +260,8 @@ export function createDiscoverRouter(
           throw Errors.forbidden(`Upstream audio URL rejected by SSRF policy (${msg})`);
         }
         throw Errors.upstream('Failed to proxy external audio stream');
+      } finally {
+        clearTimeout(timeoutHandle);
       }
 
       if (!upstream.ok && upstream.status !== 206) {

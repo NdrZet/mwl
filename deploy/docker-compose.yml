@@ -21,10 +21,12 @@ services:
       CACHE_DIR: /app/data/cache
       BACKUP_DIR: /app/data/cache/backups
       MUSIC_ROOT: /srv/music
+      IMPORT_ROOT: /srv/imports
       TRUST_PROXY: "${TRUST_PROXY:-1}"
     volumes:
       - mwl-data:/app/data
       - ${MUSIC_HOST_DIR:-/srv/music}:/srv/music:ro
+      - mwl-imports:/srv/imports
     expose:
       - "3001"
     security_opt:
@@ -85,5 +87,6 @@ services:
 
 volumes:
   mwl-data:
+  mwl-imports:
   caddy-data:
   caddy-config:

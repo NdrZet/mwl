@@ -11,6 +11,7 @@ const envSchema = z.object({
   DB_PATH: z.string().min(1).default('./data/mwl.sqlite'),
   CACHE_DIR: z.string().min(1).default('./data/cache'),
   MUSIC_ROOT: z.string().optional(),
+  IMPORT_ROOT: z.string().optional(),
   ALLOWED_ORIGINS: z.string().optional(),
   DEBUG_SQL: z.enum(['0', '1']).default('0'),
   UPSTREAM_TIMEOUT_MS: z.coerce.number().int().min(1000).max(30000).default(7000),
@@ -18,8 +19,11 @@ const envSchema = z.object({
   COOKIE_SECURE: z.enum(['0', '1']).optional(),
   TRUST_PROXY: z.string().optional(),
   YT_DLP_PATH: z.string().optional(),
+  YT_DLP_COOKIES_FILE: z.string().optional(),
   FFMPEG_PATH: z.string().optional(),
   DISCOVER_ENABLED: z.enum(['0', '1']).default('1'),
+  DISCOVER_STREAM_CACHE_MB: z.coerce.number().int().min(50).max(50000).default(1024),
+  DISCOVER_STREAM_CACHE_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
 });
 
 export interface AppConfig {
@@ -33,6 +37,7 @@ export interface AppConfig {
   dbPath: string;
   cacheDir: string;
   musicRoot: string | null;
+  importRoot: string | null;
   allowedOrigins: string[];
   debugSql: boolean;
   upstreamTimeoutMs: number;
@@ -40,8 +45,11 @@ export interface AppConfig {
   cookieSecure: boolean;
   trustProxy: boolean | number | string;
   ytDlpPath: string | null;
+  ytDlpCookiesFile: string | null;
   ffmpegPath: string | null;
   discoverEnabled: boolean;
+  discoverStreamCacheMb: number;
+  discoverStreamCacheTtlHours: number;
 }
 
 function parseTrustProxy(raw: string | undefined): boolean | number | string {
@@ -77,6 +85,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     dbPath: v.DB_PATH === ':memory:' ? ':memory:' : path.resolve(v.DB_PATH),
     cacheDir: path.resolve(v.CACHE_DIR),
     musicRoot: v.MUSIC_ROOT ? path.resolve(v.MUSIC_ROOT) : null,
+    importRoot: v.IMPORT_ROOT ? path.resolve(v.IMPORT_ROOT) : null,
     allowedOrigins,
     debugSql: v.DEBUG_SQL === '1',
     upstreamTimeoutMs: v.UPSTREAM_TIMEOUT_MS,
@@ -84,7 +93,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     cookieSecure: v.COOKIE_SECURE ? v.COOKIE_SECURE === '1' : v.NODE_ENV === 'production',
     trustProxy: parseTrustProxy(v.TRUST_PROXY),
     ytDlpPath: v.YT_DLP_PATH?.trim() || null,
+    ytDlpCookiesFile: v.YT_DLP_COOKIES_FILE?.trim() || null,
     ffmpegPath: v.FFMPEG_PATH?.trim() || null,
     discoverEnabled: v.DISCOVER_ENABLED === '1',
+    discoverStreamCacheMb: v.DISCOVER_STREAM_CACHE_MB,
+    discoverStreamCacheTtlHours: v.DISCOVER_STREAM_CACHE_TTL_HOURS,
   };
 }
