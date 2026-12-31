@@ -30,7 +30,7 @@ MWL v2 is a self-hosted, invite-only music streaming platform built around a Nod
 - `server/` — TypeScript/Express v2 API (`/api/v1/*`), SQLite (`WAL` + FTS5), library scanner, cover processing, CLI scripts, and `/admin/` web UI (`server/public/admin/`).
 - `clients/windows/` — Native WinUI 3 client (`.NET 10`, Windows App SDK 1.7), `Mwl.Core` shared library, and xUnit tests.
 - `clients/android/` — Native Kotlin Jetpack Compose + Media3 client (`compileSdk 35`, `minSdk 26`) with JVM unit tests.
-- `deploy/` — `Dockerfile`, `docker-compose.yml`, `Caddyfile`, and `Caddyfile.internal`.
+- `deploy/` — `Dockerfile`, `docker-compose.yml`, `docker-compose.prod.yml`, `Caddyfile`, `Caddyfile.internal`, and `nginx/mwl.conf.example`.
 - `docs/` — Architecture, development guide, and OpenAPI contract.
 - `web_pc/` — Legacy v1 Electron/web frontend retained for historical reference; not used by MWL v2.
 
