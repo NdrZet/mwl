@@ -215,8 +215,13 @@ fun AlbumDetailScreen(
                                 .padding(horizontal = 24.dp, vertical = 12.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
+                            val albumCoverUrl = if (!album.coverUrl.isNullOrBlank()) {
+                                viewModel.resolveExternalCoverUrl(album.coverUrl)
+                            } else {
+                                viewModel.resolveAlbumCoverUrl(album.id, album.coverHash, "full")
+                            }
                             AlbumArtwork(
-                                imageUrl = viewModel.resolveAlbumCoverUrl(album.id, album.coverHash, "full"),
+                                imageUrl = albumCoverUrl,
                                 title = album.title,
                                 cornerRadius = 16.dp,
                                 modifier = Modifier.width(216.dp)
@@ -544,10 +549,15 @@ fun ArtistDetailScreen(
                                     items = artist.albums,
                                     key = { "art_alb_${it.id}" }
                                 ) { album ->
+                                    val cardCoverUrl = if (!album.coverUrl.isNullOrBlank()) {
+                                        viewModel.resolveExternalCoverUrl(album.coverUrl)
+                                    } else {
+                                        viewModel.resolveAlbumCoverUrl(album.id, album.coverHash, "thumb")
+                                    }
                                     MediaCard(
                                         title = album.title,
                                         subtitle = album.year?.toString() ?: strings.tracksCount(album.trackCount),
-                                        imageUrl = viewModel.resolveAlbumCoverUrl(album.id, album.coverHash, "thumb"),
+                                        imageUrl = cardCoverUrl,
                                         onClick = { viewModel.openRoute(DetailRoute.AlbumDetail(album.id)) },
                                         modifier = Modifier.width(148.dp)
                                     )
@@ -609,14 +619,13 @@ fun ArtistDetailScreen(
                                 ) { extArtist ->
                                     MediaCard(
                                         title = extArtist.name,
-                                        subtitle = strings.onlineBadge,
+                                        subtitle = extArtist.genre?.takeIf { it.isNotBlank() },
                                         imageUrl = viewModel.resolveExternalCoverUrl(extArtist.imageUrl),
                                         isCircular = true,
                                         onClick = {
-                                            val localId = extArtist.localArtistId
-                                            if (!localId.isNullOrBlank()) {
-                                                viewModel.openRoute(DetailRoute.ArtistDetail(localId))
-                                            }
+                                            val targetId = extArtist.localArtistId?.takeIf { it.isNotBlank() }
+                                                ?: "ext:${extArtist.provider.trim().lowercase()}:${extArtist.externalId.trim()}"
+                                            viewModel.openRoute(DetailRoute.ArtistDetail(targetId))
                                         },
                                         modifier = Modifier.width(116.dp)
                                     )

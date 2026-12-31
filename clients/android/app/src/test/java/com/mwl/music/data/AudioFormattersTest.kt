@@ -1,7 +1,9 @@
 package com.mwl.music.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AudioFormattersTest {
@@ -19,16 +21,37 @@ class AudioFormattersTest {
     }
 
     @Test
-    fun formatQualityBadgeCoversFormatsAndPreviews() {
-        assertEquals("PREVIEW", AudioFormatters.formatQualityBadge(TrackDto(isExternal = true, isPreview = true)))
+    fun formatQualityBadgeCoversFormatsAndHidesSourceSplitLabels() {
+        assertNull(AudioFormatters.formatQualityBadge(TrackDto(isExternal = true, isPreview = true)))
+        assertNull(AudioFormatters.formatQualityBadge(TrackDto(isExternal = true, provider = "deezer")))
+        assertNull(
+            AudioFormatters.formatQualityBadge(
+                TrackDto(isExternal = false, qualityLabel = "PREVIEW")
+            )
+        )
         assertEquals("FLAC", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/flac", sampleRate = 44100)))
         assertEquals("FLAC 96kHz", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/flac", sampleRate = 96000)))
+        assertEquals("24-bit / 96kHz FLAC", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/flac", qualityLabel = "24-bit / 96kHz FLAC")))
         assertEquals("WAV", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/wav")))
         assertEquals("ALAC", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/alac")))
+        assertEquals("AIFF", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/aiff")))
+        assertEquals("LOSSLESS", AudioFormatters.formatQualityBadge(TrackDto(isLossless = true)))
         assertEquals("OPUS 160k", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/opus", bitrateKbps = 160)))
         assertEquals("MP3 320k", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/mpeg", bitrateKbps = 320)))
         assertEquals("AAC 256k", AudioFormatters.formatQualityBadge(TrackDto(mimeType = "audio/mp4", bitrateKbps = 256)))
         assertNull(AudioFormatters.formatQualityBadge(TrackDto()))
+    }
+
+    @Test
+    fun isLosslessChecksFlagAndMimeTypes() {
+        assertTrue(AudioFormatters.isLossless(TrackDto(isLossless = true)))
+        assertTrue(AudioFormatters.isLossless(TrackDto(mimeType = "audio/flac")))
+        assertTrue(AudioFormatters.isLossless(TrackDto(mimeType = "audio/alac")))
+        assertTrue(AudioFormatters.isLossless(TrackDto(mimeType = "audio/wav")))
+        assertTrue(AudioFormatters.isLossless(TrackDto(mimeType = "audio/aiff")))
+        assertFalse(AudioFormatters.isLossless(TrackDto(mimeType = "audio/mpeg", bitrateKbps = 320)))
+        assertFalse(AudioFormatters.isLossless(TrackDto(mimeType = "audio/opus", bitrateKbps = 160)))
+        assertFalse(AudioFormatters.isLossless(TrackDto()))
     }
 
     @Test

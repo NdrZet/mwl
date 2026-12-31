@@ -2,7 +2,6 @@ package com.mwl.music.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
@@ -53,6 +52,7 @@ import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lyrics
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radio
@@ -90,9 +90,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
@@ -112,6 +115,7 @@ import com.mwl.music.player.RepeatMode
 import com.mwl.music.player.SleepTimerMode
 import com.mwl.music.ui.components.AlbumArtwork
 import com.mwl.music.ui.components.BadgeChip
+import com.mwl.music.ui.components.TrackArtwork
 import com.mwl.music.ui.i18n.LocalStrings
 import com.mwl.music.ui.i18n.MwlStrings
 import com.mwl.music.ui.theme.TabularTextStyle
@@ -119,6 +123,7 @@ import com.mwl.music.ui.viewmodel.DetailRoute
 import com.mwl.music.ui.viewmodel.LyricsUiState
 import com.mwl.music.ui.viewmodel.MainViewModel
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.abs
 
 private val PlayerTextPrimary = Color(0xFFF5F7FA)
@@ -140,12 +145,10 @@ private fun formatSourceContext(
         ctx == "recently_played" -> strings.recentlyPlayed
         ctx == "recommended" -> strings.recommendedTracks
         ctx == "because_you_listened" -> strings.becauseYouListenedTo
-        ctx == "discover_online" -> strings.discoverOnline
-        ctx == "library_tracks" -> strings.libraryTabTracks
+        ctx == "trending" -> strings.trendingTitle
         ctx == "library_liked" -> strings.libraryTabLiked
         ctx == "downloads" -> strings.libraryTabDownloads
-        ctx == "search_local" || ctx == "search_online" -> strings.navSearch
-        ctx == "trending_online" -> strings.trendingOnline
+        ctx == "search" -> strings.navSearch
         ctx == "radio" -> strings.radio
         ctx == "stats" -> strings.statsTitle
         ctx.startsWith("album:") -> track.albumTitle.ifBlank { strings.albumLabel }
@@ -247,10 +250,17 @@ private fun NowPlayingSheetContent(
         }
     }
 
-    var showLyricsInPortrait by rememberSaveable { mutableStateOf(false) }
+    var showFullScreenLyrics by rememberSaveable { mutableStateOf(false) }
+    val settings by viewModel.settings.collectAsState()
+
+    // Innermost BackHandler exits full-screen lyrics back to Now Playing first.
+    BackHandler(enabled = showFullScreenLyrics) {
+        showFullScreenLyrics = false
+    }
 
     val openAlbumAction: (() -> Unit)? = if (!track.isExternal && track.albumId.isNotBlank()) {
         {
+            showFullScreenLyrics = false
             viewModel.openRoute(DetailRoute.AlbumDetail(track.albumId))
             onDismiss()
         }
@@ -260,6 +270,7 @@ private fun NowPlayingSheetContent(
 
     val openArtistAction: (() -> Unit)? = if (!track.isExternal && track.artistId.isNotBlank()) {
         {
+            showFullScreenLyrics = false
             viewModel.openRoute(DetailRoute.ArtistDetail(track.artistId))
             onDismiss()
         }
@@ -279,7 +290,7 @@ private fun NowPlayingSheetContent(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer { translationY = dragOffsetY.value }
+            .graphicsLayer { translationY = if (showFullScreenLyrics) 0f else dragOffsetY.value }
             .background(
                 brush = Brush.verticalGradient(
                     colors = listOf(animatedPrimary, animatedSecondary, Color(0xFF0A0C10))
@@ -288,9 +299,9 @@ private fun NowPlayingSheetContent(
             .background(
                 brush = Brush.verticalGradient(
                     colors = listOf(
-                        Color(0x52000000),
-                        Color(0x78000000),
-                        Color(0xCC06080C)
+                        Color(if (showFullScreenLyrics) 0x70000000 else 0x52000000),
+                        Color(if (showFullScreenLyrics) 0x94000000 else 0x78000000),
+                        Color(if (showFullScreenLyrics) 0xDC06080C else 0xCC06080C)
                     )
                 )
             )
@@ -309,111 +320,148 @@ private fun NowPlayingSheetContent(
         ) {
             val isWide = maxWidth >= 600.dp
 
-            Column(modifier = Modifier.fillMaxSize()) {
-                NowPlayingHeader(
-                    contextSubtitle = formatSourceContext(playbackState.sourceContext, track, strings),
-                    showLyricsActive = showLyricsInPortrait,
-                    showLyricsToggle = !isWide,
-                    onCollapse = onDismiss,
-                    onToggleLyrics = { showLyricsInPortrait = !showLyricsInPortrait },
-                    onOpenQueue = { viewModel.showQueueSheet(true) },
-                    onOpenMore = { viewModel.openTrackActions(track) },
-                    modifier = Modifier.pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragEnd = {
-                                if (dragOffsetY.value >= dismissThresholdPx) {
-                                    latestOnDismiss()
-                                } else {
+            AnimatedVisibility(
+                visible = !showFullScreenLyrics,
+                enter = fadeIn(animationSpec = tween(durationMillis = 200)),
+                exit = fadeOut(animationSpec = tween(durationMillis = 160)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    NowPlayingHeader(
+                        contextSubtitle = formatSourceContext(playbackState.sourceContext, track, strings),
+                        showLyricsActive = showFullScreenLyrics,
+                        showLyricsToggle = true,
+                        onCollapse = onDismiss,
+                        onToggleLyrics = { showFullScreenLyrics = true },
+                        onOpenQueue = { viewModel.showQueueSheet(true) },
+                        onOpenMore = { viewModel.openTrackActions(track) },
+                        modifier = Modifier.pointerInput(Unit) {
+                            detectVerticalDragGestures(
+                                onDragEnd = {
+                                    if (dragOffsetY.value >= dismissThresholdPx) {
+                                        latestOnDismiss()
+                                    } else {
+                                        scope.launch {
+                                            dragOffsetY.animateTo(
+                                                targetValue = 0f,
+                                                animationSpec = spring(stiffness = Spring.StiffnessMedium)
+                                            )
+                                        }
+                                    }
+                                },
+                                onDragCancel = {
                                     scope.launch {
-                                        dragOffsetY.animateTo(
-                                            targetValue = 0f,
-                                            animationSpec = spring(stiffness = Spring.StiffnessMedium)
-                                        )
+                                        dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
+                                    }
+                                },
+                                onVerticalDrag = { change, dragAmount ->
+                                    val next = (dragOffsetY.value + dragAmount).coerceAtLeast(0f)
+                                    if (next > 0f || dragAmount > 0f) {
+                                        change.consume()
+                                        scope.launch { dragOffsetY.snapTo(next) }
                                     }
                                 }
-                            },
-                            onDragCancel = {
-                                scope.launch {
-                                    dragOffsetY.animateTo(0f, spring(stiffness = Spring.StiffnessMedium))
-                                }
-                            },
-                            onVerticalDrag = { change, dragAmount ->
-                                val next = (dragOffsetY.value + dragAmount).coerceAtLeast(0f)
-                                if (next > 0f || dragAmount > 0f) {
-                                    change.consume()
-                                    scope.launch { dragOffsetY.snapTo(next) }
-                                }
-                            }
+                            )
+                        }
+                    )
+
+                    val errorMsg = playbackState.errorMessage
+                    if (!errorMsg.isNullOrBlank()) {
+                        PlayerErrorBanner(
+                            message = errorMsg,
+                            onDismiss = { viewModel.app.playbackManager.clearError() },
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
                         )
                     }
+
+                    if (isWide) {
+                        WideNowPlayingBody(
+                            track = track,
+                            coverUrl = coverUrl,
+                            playbackState = playbackState,
+                            lyricsState = lyricsState,
+                            isPinned = isPinned,
+                            accentColor = accentColor,
+                            onToggleLike = { viewModel.toggleLike(track) },
+                            onOpenAlbum = openAlbumAction,
+                            onOpenArtist = openArtistAction,
+                            onSeekTo = { viewModel.app.playbackManager.seekTo(it) },
+                            onToggleShuffle = { viewModel.app.playbackManager.toggleShuffle() },
+                            onPrevious = { viewModel.app.playbackManager.seekToPrevious() },
+                            onTogglePlayPause = { viewModel.app.playbackManager.togglePlayPause() },
+                            onNext = { viewModel.app.playbackManager.seekToNext() },
+                            onCycleRepeat = { viewModel.app.playbackManager.cycleRepeatMode() },
+                            onOpenSleepTimer = { viewModel.showSleepTimerSheet(true) },
+                            onOpenQueue = { viewModel.showQueueSheet(true) },
+                            onStartRadio = startRadioAction,
+                            onExpandLyrics = { showFullScreenLyrics = true },
+                            onRetryLyrics = { viewModel.loadLyricsForTrack(track, forceRefresh = true) },
+                            onToggleTranslate = { viewModel.toggleTranslateLyrics() },
+                            onToggleRomanize = { viewModel.toggleRomanizeLyrics() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    } else {
+                        CompactNowPlayingBody(
+                            track = track,
+                            coverUrl = coverUrl,
+                            playbackState = playbackState,
+                            isPinned = isPinned,
+                            accentColor = accentColor,
+                            onToggleLike = { viewModel.toggleLike(track) },
+                            onOpenAlbum = openAlbumAction,
+                            onOpenArtist = openArtistAction,
+                            onSeekTo = { viewModel.app.playbackManager.seekTo(it) },
+                            onToggleShuffle = { viewModel.app.playbackManager.toggleShuffle() },
+                            onPrevious = { viewModel.app.playbackManager.seekToPrevious() },
+                            onTogglePlayPause = { viewModel.app.playbackManager.togglePlayPause() },
+                            onNext = { viewModel.app.playbackManager.seekToNext() },
+                            onCycleRepeat = { viewModel.app.playbackManager.cycleRepeatMode() },
+                            onOpenSleepTimer = { viewModel.showSleepTimerSheet(true) },
+                            onOpenFullScreenLyrics = { showFullScreenLyrics = true },
+                            onOpenQueue = { viewModel.showQueueSheet(true) },
+                            onStartRadio = startRadioAction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = showFullScreenLyrics,
+                enter = fadeIn(animationSpec = tween(durationMillis = 240)) +
+                    slideInVertically(
+                        initialOffsetY = { it / 10 },
+                        animationSpec = tween(durationMillis = 280)
+                    ),
+                exit = fadeOut(animationSpec = tween(durationMillis = 190)) +
+                    slideOutVertically(
+                        targetOffsetY = { it / 10 },
+                        animationSpec = tween(durationMillis = 220)
+                    ),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                FullScreenLyricsOverlay(
+                    track = track,
+                    coverUrl = coverUrl,
+                    playbackState = playbackState,
+                    lyricsState = lyricsState,
+                    translateTargetLang = settings.translateTargetLang,
+                    isWide = isWide,
+                    accentColor = accentColor,
+                    onClose = { showFullScreenLyrics = false },
+                    onSeekTo = { viewModel.app.playbackManager.seekTo(it) },
+                    onPrevious = { viewModel.app.playbackManager.seekToPrevious() },
+                    onTogglePlayPause = { viewModel.app.playbackManager.togglePlayPause() },
+                    onNext = { viewModel.app.playbackManager.seekToNext() },
+                    onRetryLyrics = { viewModel.loadLyricsForTrack(track, forceRefresh = true) },
+                    onToggleTranslate = { viewModel.toggleTranslateLyrics() },
+                    onToggleRomanize = { viewModel.toggleRomanizeLyrics() },
+                    modifier = Modifier.fillMaxSize()
                 )
-
-                val errorMsg = playbackState.errorMessage
-                if (!errorMsg.isNullOrBlank()) {
-                    PlayerErrorBanner(
-                        message = errorMsg,
-                        onDismiss = { viewModel.app.playbackManager.clearError() },
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-                    )
-                }
-
-                if (isWide) {
-                    WideNowPlayingBody(
-                        track = track,
-                        coverUrl = coverUrl,
-                        playbackState = playbackState,
-                        lyricsState = lyricsState,
-                        isPinned = isPinned,
-                        accentColor = accentColor,
-                        onToggleLike = { viewModel.toggleLike(track) },
-                        onOpenAlbum = openAlbumAction,
-                        onOpenArtist = openArtistAction,
-                        onSeekTo = { viewModel.app.playbackManager.seekTo(it) },
-                        onToggleShuffle = { viewModel.app.playbackManager.toggleShuffle() },
-                        onPrevious = { viewModel.app.playbackManager.seekToPrevious() },
-                        onTogglePlayPause = { viewModel.app.playbackManager.togglePlayPause() },
-                        onNext = { viewModel.app.playbackManager.seekToNext() },
-                        onCycleRepeat = { viewModel.app.playbackManager.cycleRepeatMode() },
-                        onOpenSleepTimer = { viewModel.showSleepTimerSheet(true) },
-                        onOpenQueue = { viewModel.showQueueSheet(true) },
-                        onStartRadio = startRadioAction,
-                        onRetryLyrics = { viewModel.loadLyricsForTrack(track, forceRefresh = true) },
-                        onToggleTranslate = { viewModel.toggleTranslateLyrics() },
-                        onToggleRomanize = { viewModel.toggleRomanizeLyrics() },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
-                } else {
-                    CompactNowPlayingBody(
-                        track = track,
-                        coverUrl = coverUrl,
-                        playbackState = playbackState,
-                        lyricsState = lyricsState,
-                        isPinned = isPinned,
-                        showLyrics = showLyricsInPortrait,
-                        accentColor = accentColor,
-                        onToggleLike = { viewModel.toggleLike(track) },
-                        onOpenAlbum = openAlbumAction,
-                        onOpenArtist = openArtistAction,
-                        onSeekTo = { viewModel.app.playbackManager.seekTo(it) },
-                        onToggleShuffle = { viewModel.app.playbackManager.toggleShuffle() },
-                        onPrevious = { viewModel.app.playbackManager.seekToPrevious() },
-                        onTogglePlayPause = { viewModel.app.playbackManager.togglePlayPause() },
-                        onNext = { viewModel.app.playbackManager.seekToNext() },
-                        onCycleRepeat = { viewModel.app.playbackManager.cycleRepeatMode() },
-                        onOpenSleepTimer = { viewModel.showSleepTimerSheet(true) },
-                        onToggleLyrics = { showLyricsInPortrait = !showLyricsInPortrait },
-                        onOpenQueue = { viewModel.showQueueSheet(true) },
-                        onStartRadio = startRadioAction,
-                        onRetryLyrics = { viewModel.loadLyricsForTrack(track, forceRefresh = true) },
-                        onToggleTranslate = { viewModel.toggleTranslateLyrics() },
-                        onToggleRomanize = { viewModel.toggleRomanizeLyrics() },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                    )
-                }
             }
         }
     }
@@ -535,9 +583,7 @@ private fun CompactNowPlayingBody(
     track: TrackDto,
     coverUrl: String?,
     playbackState: PlaybackUiState,
-    lyricsState: LyricsUiState,
     isPinned: Boolean,
-    showLyrics: Boolean,
     accentColor: Color,
     onToggleLike: () -> Unit,
     onOpenAlbum: (() -> Unit)?,
@@ -549,12 +595,9 @@ private fun CompactNowPlayingBody(
     onNext: () -> Unit,
     onCycleRepeat: () -> Unit,
     onOpenSleepTimer: () -> Unit,
-    onToggleLyrics: () -> Unit,
+    onOpenFullScreenLyrics: () -> Unit,
     onOpenQueue: () -> Unit,
     onStartRadio: () -> Unit,
-    onRetryLyrics: () -> Unit,
-    onToggleTranslate: () -> Unit,
-    onToggleRomanize: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -563,48 +606,27 @@ private fun CompactNowPlayingBody(
             .padding(bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Crossfade(
-            targetState = showLyrics,
-            animationSpec = tween(durationMillis = 260),
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
-            label = "playerCenterCrossfade"
-        ) { showingLyrics ->
-            if (showingLyrics) {
-                LyricsView(
-                    lyricsState = lyricsState,
-                    positionMs = playbackState.positionMs,
-                    accentColor = accentColor,
-                    onSeekTo = onSeekTo,
-                    onRetry = onRetryLyrics,
-                    onToggleTranslate = onToggleTranslate,
-                    onToggleRomanize = onToggleRomanize,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val artworkSize = minOf(maxWidth, maxHeight).coerceIn(140.dp, 380.dp)
-                    AlbumArtwork(
-                        imageUrl = coverUrl,
-                        title = track.title,
-                        cornerRadius = 18.dp,
-                        modifier = Modifier
-                            .size(artworkSize)
-                            .shadow(
-                                elevation = 24.dp,
-                                shape = RoundedCornerShape(18.dp),
-                                ambientColor = Color.Black.copy(alpha = 0.6f),
-                                spotColor = Color.Black.copy(alpha = 0.6f)
-                            )
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val artworkSize = minOf(maxWidth, maxHeight).coerceIn(140.dp, 380.dp)
+            AlbumArtwork(
+                imageUrl = coverUrl,
+                title = track.title,
+                cornerRadius = 18.dp,
+                modifier = Modifier
+                    .size(artworkSize)
+                    .shadow(
+                        elevation = 24.dp,
+                        shape = RoundedCornerShape(18.dp),
+                        ambientColor = Color.Black.copy(alpha = 0.6f),
+                        spotColor = Color.Black.copy(alpha = 0.6f)
                     )
-                }
-            }
+            )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -640,11 +662,11 @@ private fun CompactNowPlayingBody(
         BottomUtilityBar(
             sleepTimerMode = playbackState.sleepTimerMode,
             sleepTimerRemainingMs = playbackState.sleepTimerRemainingMs,
-            showLyricsActive = showLyrics,
+            showLyricsActive = false,
             showLyricsButton = true,
             accentColor = accentColor,
             onOpenSleepTimer = onOpenSleepTimer,
-            onToggleLyrics = onToggleLyrics,
+            onToggleLyrics = onOpenFullScreenLyrics,
             onOpenQueue = onOpenQueue,
             onStartRadio = onStartRadio
         )
@@ -671,6 +693,7 @@ private fun WideNowPlayingBody(
     onOpenSleepTimer: () -> Unit,
     onOpenQueue: () -> Unit,
     onStartRadio: () -> Unit,
+    onExpandLyrics: () -> Unit,
     onRetryLyrics: () -> Unit,
     onToggleTranslate: () -> Unit,
     onToggleRomanize: () -> Unit,
@@ -792,16 +815,33 @@ private fun WideNowPlayingBody(
                     .background(Color(0x28000000))
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
-                Text(
-                    text = LocalStrings.current.lyrics,
-                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = PlayerTextSecondary,
-                    modifier = Modifier.padding(bottom = 4.dp)
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = LocalStrings.current.lyrics,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = PlayerTextSecondary
+                    )
+                    IconButton(
+                        onClick = onExpandLyrics,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.OpenInFull,
+                            contentDescription = LocalStrings.current.expandLyrics,
+                            tint = PlayerTextSecondary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
                 LyricsView(
                     lyricsState = lyricsState,
                     positionMs = playbackState.positionMs,
                     accentColor = accentColor,
+                    isFullScreen = false,
                     onSeekTo = onSeekTo,
                     onRetry = onRetryLyrics,
                     onToggleTranslate = onToggleTranslate,
@@ -828,7 +868,8 @@ private fun TrackMetadataSection(
     val title = track.title.ifBlank { strings.untitledTrack }
     val artist = track.artistName.ifBlank { strings.unknownArtist }
     val album = track.albumTitle.takeIf { it.isNotBlank() }
-    val qualityBadge = if (!track.isPreview) AudioFormatters.formatQualityBadge(track) else null
+    val qualityBadge = AudioFormatters.formatQualityBadge(track)
+    val isLossless = AudioFormatters.isLossless(track)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -904,25 +945,12 @@ private fun TrackMetadataSection(
             }
         }
 
-        if (track.isPreview || isPinned || qualityBadge != null || track.isExternal) {
+        if (isPinned || qualityBadge != null) {
             Spacer(modifier = Modifier.height(6.dp))
             Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (track.isPreview) {
-                    BadgeChip(
-                        text = strings.previewBadge,
-                        backgroundColor = Color(0x993A2908),
-                        contentColor = Color(0xFFFBBF24)
-                    )
-                } else if (track.isExternal) {
-                    BadgeChip(
-                        text = if (track.inLibrary) strings.inLibraryBadge else strings.onlineBadge,
-                        backgroundColor = Color(0x990C354A),
-                        contentColor = Color(0xFF7DD3FC)
-                    )
-                }
                 if (isPinned) {
                     BadgeChip(
                         text = strings.offlineBadge,
@@ -933,8 +961,8 @@ private fun TrackMetadataSection(
                 if (qualityBadge != null) {
                     BadgeChip(
                         text = qualityBadge,
-                        backgroundColor = PlayerSurfaceSubtle,
-                        contentColor = PlayerTextSecondary
+                        backgroundColor = if (isLossless) Color(0x990C354A) else PlayerSurfaceSubtle,
+                        contentColor = if (isLossless) Color(0xFF7DD3FC) else PlayerTextSecondary
                     )
                 }
             }
@@ -1273,10 +1301,306 @@ private fun PlayerErrorBanner(
 }
 
 @Composable
+private fun FullScreenLyricsOverlay(
+    track: TrackDto,
+    coverUrl: String?,
+    playbackState: PlaybackUiState,
+    lyricsState: LyricsUiState,
+    translateTargetLang: String,
+    isWide: Boolean,
+    accentColor: Color,
+    onClose: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onPrevious: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onNext: () -> Unit,
+    onRetryLyrics: () -> Unit,
+    onToggleTranslate: () -> Unit,
+    onToggleRomanize: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val strings = LocalStrings.current
+    val hasLines = lyricsState.parsedLyrics?.lines?.isNotEmpty() == true
+    val title = track.title.ifBlank { strings.untitledTrack }
+    val artist = track.artistName.ifBlank { strings.unknownArtist }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(horizontal = if (isWide) 32.dp else 12.dp)
+            .padding(top = 4.dp, bottom = 10.dp)
+    ) {
+        // Minimal top bar: Back, mini artwork + title/artist, Translate & Romanize toggles
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(48.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = strings.closeLyrics,
+                    tint = PlayerTextPrimary,
+                    modifier = Modifier.size(30.dp)
+                )
+            }
+
+            TrackArtwork(
+                imageUrl = coverUrl,
+                title = title,
+                size = 34.dp,
+                cornerRadius = 6.dp
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = PlayerTextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = artist,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PlayerTextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (hasLines) {
+                IconButton(
+                    onClick = onToggleTranslate,
+                    enabled = !lyricsState.isTranslating,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    if (lyricsState.isTranslating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            color = PlayerTextPrimary,
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Translate,
+                            contentDescription = if (lyricsState.showTranslation) {
+                                strings.hideTranslation
+                            } else {
+                                strings.translate
+                            },
+                            tint = if (lyricsState.showTranslation) accentColor else PlayerTextSecondary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                if (lyricsState.needsRomanization) {
+                    Surface(
+                        onClick = onToggleRomanize,
+                        enabled = !lyricsState.isRomanizing,
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (lyricsState.showRomanization) {
+                            accentColor.copy(alpha = 0.25f)
+                        } else {
+                            PlayerSurfaceSubtle
+                        },
+                        modifier = Modifier
+                            .padding(end = 4.dp)
+                            .semantics {
+                                contentDescription = if (lyricsState.showRomanization) {
+                                    strings.hideRomanization
+                                } else {
+                                    strings.romanize
+                                }
+                            }
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (lyricsState.isRomanizing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    color = PlayerTextPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = "Aa",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    color = if (lyricsState.showRomanization) accentColor else PlayerTextPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact status strip when translation / romanization is active or loading
+        val showStatusRow = hasLines && (
+            lyricsState.isTranslating ||
+                lyricsState.showTranslation ||
+                lyricsState.isRomanizing ||
+                lyricsState.showRomanization
+            )
+        if (showStatusRow) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (lyricsState.isTranslating) {
+                    BadgeChip(
+                        text = strings.translating,
+                        backgroundColor = accentColor.copy(alpha = 0.22f),
+                        contentColor = PlayerTextPrimary
+                    )
+                } else if (lyricsState.showTranslation) {
+                    val lang = translateTargetLang.ifBlank { "ru" }.uppercase(Locale.US)
+                    BadgeChip(
+                        text = "${strings.translate} · $lang",
+                        backgroundColor = accentColor.copy(alpha = 0.22f),
+                        contentColor = PlayerTextPrimary
+                    )
+                }
+                if (lyricsState.isRomanizing) {
+                    BadgeChip(
+                        text = strings.romanizing,
+                        backgroundColor = PlayerSurfaceSubtle,
+                        contentColor = PlayerTextPrimary
+                    )
+                } else if (lyricsState.showRomanization) {
+                    BadgeChip(
+                        text = strings.romanize,
+                        backgroundColor = PlayerSurfaceSubtle,
+                        contentColor = PlayerTextPrimary
+                    )
+                }
+                val source = lyricsState.source?.takeIf { it.isNotBlank() && it != "none" }
+                if (source != null) {
+                    BadgeChip(
+                        text = source.uppercase(Locale.US),
+                        backgroundColor = PlayerSurfaceSubtle,
+                        contentColor = PlayerTextSecondary
+                    )
+                }
+            }
+        }
+
+        // Hero edge-to-edge centered lyrics canvas
+        LyricsView(
+            lyricsState = lyricsState,
+            positionMs = playbackState.positionMs,
+            accentColor = accentColor,
+            isFullScreen = true,
+            isWide = isWide,
+            onSeekTo = onSeekTo,
+            onRetry = onRetryLyrics,
+            onToggleTranslate = onToggleTranslate,
+            onToggleRomanize = onToggleRomanize,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        )
+
+        // Minimal compact bottom playback strip
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = if (isWide) 64.dp else 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            SeekBarSection(
+                track = track,
+                playbackState = playbackState,
+                accentColor = accentColor,
+                onSeekTo = onSeekTo
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onPrevious,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipPrevious,
+                        contentDescription = strings.previousTrack,
+                        tint = PlayerTextPrimary,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+                Surface(
+                    onClick = onTogglePlayPause,
+                    shape = CircleShape,
+                    color = PlayerTextPrimary,
+                    contentColor = Color(0xFF0D0F14),
+                    modifier = Modifier.size(52.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (playbackState.isBuffering) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .semantics { contentDescription = strings.buffering },
+                                color = Color(0xFF0D0F14),
+                                strokeWidth = 2.5.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (playbackState.isPlaying) {
+                                    Icons.Rounded.Pause
+                                } else {
+                                    Icons.Rounded.PlayArrow
+                                },
+                                contentDescription = if (playbackState.isPlaying) {
+                                    strings.pause
+                                } else {
+                                    strings.play
+                                },
+                                tint = Color(0xFF0D0F14),
+                                modifier = Modifier.size(30.dp)
+                            )
+                        }
+                    }
+                }
+                IconButton(
+                    onClick = onNext,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipNext,
+                        contentDescription = strings.nextTrack,
+                        tint = PlayerTextPrimary,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LyricsView(
     lyricsState: LyricsUiState,
     positionMs: Long,
     accentColor: Color,
+    isFullScreen: Boolean,
+    isWide: Boolean = false,
     onSeekTo: (Long) -> Unit,
     onRetry: () -> Unit,
     onToggleTranslate: () -> Unit,
@@ -1306,18 +1630,20 @@ private fun LyricsView(
         }
     }
 
-    LaunchedEffect(activeIndex, parsed?.isSynced, lyricsState.trackId) {
+    LaunchedEffect(activeIndex, parsed?.isSynced, lyricsState.trackId, isFullScreen) {
         if (parsed?.isSynced == true && activeIndex >= 0) {
             val elapsedSinceDrag = System.currentTimeMillis() - lastUserDragMs
             if (lastUserDragMs == 0L || elapsedSinceDrag > LYRICS_AUTO_SCROLL_PAUSE_MS) {
-                val offset = -(listState.layoutInfo.viewportSize.height / 3)
+                val viewportHeight = listState.layoutInfo.viewportSize.height
+                val offset = -(viewportHeight / 3)
                 listState.animateScrollToItem(index = activeIndex, scrollOffset = offset)
             }
         }
     }
 
     Column(modifier = modifier) {
-        if (hasLines) {
+        // Inline chips only in wide split pane; full-screen uses its top bar controls.
+        if (hasLines && !isFullScreen) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1410,7 +1736,7 @@ private fun LyricsView(
                 val source = lyricsState.source?.takeIf { it.isNotBlank() && it != "none" }
                 if (source != null) {
                     BadgeChip(
-                        text = source.uppercase(),
+                        text = source.uppercase(Locale.US),
                         backgroundColor = PlayerSurfaceSubtle,
                         contentColor = PlayerTextSecondary
                     )
@@ -1522,13 +1848,32 @@ private fun LyricsView(
             }
 
             else -> {
+                val fadeBrush = remember {
+                    Brush.verticalGradient(
+                        0f to Color.Transparent,
+                        0.08f to Color.Black,
+                        0.90f to Color.Black,
+                        1f to Color.Transparent
+                    )
+                }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
-                    contentPadding = PaddingValues(top = 24.dp, bottom = 72.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                        .fillMaxWidth()
+                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                        .drawWithContent {
+                            drawContent()
+                            drawRect(brush = fadeBrush, blendMode = BlendMode.DstIn)
+                        },
+                    contentPadding = PaddingValues(
+                        start = if (isFullScreen) 20.dp else 4.dp,
+                        end = if (isFullScreen) 20.dp else 4.dp,
+                        top = if (isFullScreen) 64.dp else 24.dp,
+                        bottom = if (isFullScreen) 96.dp else 72.dp
+                    ),
+                    horizontalAlignment = if (isFullScreen) Alignment.CenterHorizontally else Alignment.Start,
+                    verticalArrangement = Arrangement.spacedBy(if (isFullScreen) 18.dp else 12.dp)
                 ) {
                     itemsIndexed(
                         items = parsed.lines,
@@ -1537,7 +1882,7 @@ private fun LyricsView(
                         }
                     ) { index, line ->
                         if (line.text.isBlank()) {
-                            Spacer(modifier = Modifier.height(12.dp))
+                            Spacer(modifier = Modifier.height(if (isFullScreen) 16.dp else 12.dp))
                             return@itemsIndexed
                         }
 
@@ -1548,17 +1893,22 @@ private fun LyricsView(
                         }
                         val isActive = parsed.isSynced && distance == 0
                         val targetAlpha = when {
-                            !parsed.isSynced -> 0.90f
+                            !parsed.isSynced -> 0.92f
                             distance < 0 -> 0.56f
                             distance == 0 -> 1.0f
-                            distance == 1 -> 0.60f
-                            distance == 2 -> 0.42f
-                            else -> 0.28f
+                            distance == 1 -> 0.58f
+                            distance == 2 -> 0.38f
+                            else -> 0.24f
                         }
                         val lineAlpha by animateFloatAsState(
                             targetValue = targetAlpha,
                             animationSpec = tween(durationMillis = 260),
                             label = "lyricLineAlpha"
+                        )
+                        val lineScale by animateFloatAsState(
+                            targetValue = if (isFullScreen && isActive) 1.04f else 1.0f,
+                            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            label = "lyricLineScale"
                         )
 
                         val romanizedLine = if (lyricsState.showRomanization) {
@@ -1574,10 +1924,29 @@ private fun LyricsView(
                             null
                         }
 
+                        val mainFontSize = when {
+                            isFullScreen && isWide && isActive -> 30.sp
+                            isFullScreen && isWide -> 24.sp
+                            isFullScreen && isActive -> 26.sp
+                            isFullScreen -> 21.sp
+                            isActive -> 22.sp
+                            else -> 19.sp
+                        }
+                        val mainLineHeight = when {
+                            isFullScreen && isWide && isActive -> 38.sp
+                            isFullScreen && isWide -> 32.sp
+                            isFullScreen && isActive -> 34.sp
+                            isFullScreen -> 28.sp
+                            isActive -> 28.sp
+                            else -> 25.sp
+                        }
+                        val textAlign = if (isFullScreen) TextAlign.Center else TextAlign.Start
+
                         Column(
+                            horizontalAlignment = if (isFullScreen) Alignment.CenterHorizontally else Alignment.Start,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
                                 .then(
                                     if (parsed.isSynced) {
                                         Modifier.clickable {
@@ -1588,39 +1957,46 @@ private fun LyricsView(
                                         Modifier
                                     }
                                 )
-                                .padding(horizontal = 4.dp, vertical = 4.dp)
-                                .alpha(lineAlpha)
+                                .padding(horizontal = 8.dp, vertical = if (isFullScreen) 6.dp else 4.dp)
+                                .graphicsLayer {
+                                    alpha = lineAlpha
+                                    scaleX = lineScale
+                                    scaleY = lineScale
+                                }
                         ) {
                             Text(
                                 text = line.text,
                                 style = MaterialTheme.typography.titleLarge.copy(
-                                    fontSize = if (isActive) 22.sp else 19.sp,
-                                    lineHeight = if (isActive) 28.sp else 25.sp,
+                                    fontSize = mainFontSize,
+                                    lineHeight = mainLineHeight,
                                     fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
                                 ),
-                                color = PlayerTextPrimary
+                                color = PlayerTextPrimary,
+                                textAlign = textAlign
                             )
                             if (romanizedLine != null) {
-                                Spacer(modifier = Modifier.height(2.dp))
+                                Spacer(modifier = Modifier.height(3.dp))
                                 Text(
                                     text = romanizedLine,
                                     style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontSize = 14.sp,
-                                        lineHeight = 19.sp
+                                        fontSize = if (isFullScreen) 15.sp else 14.sp,
+                                        lineHeight = if (isFullScreen) 20.sp else 19.sp
                                     ),
-                                    color = PlayerTextSecondary
+                                    color = PlayerTextSecondary,
+                                    textAlign = textAlign
                                 )
                             }
                             if (translatedLine != null) {
-                                Spacer(modifier = Modifier.height(3.dp))
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = translatedLine,
                                     style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontSize = 15.sp,
-                                        lineHeight = 20.sp,
+                                        fontSize = if (isFullScreen) 16.sp else 15.sp,
+                                        lineHeight = if (isFullScreen) 22.sp else 20.sp,
                                         fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal
                                     ),
-                                    color = accentColor.copy(alpha = 0.92f)
+                                    color = accentColor.copy(alpha = 0.94f),
+                                    textAlign = textAlign
                                 )
                             }
                         }

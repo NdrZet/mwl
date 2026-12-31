@@ -59,9 +59,27 @@ export function createRecordPlayHandler(db: SqliteDb) {
       playedAtIso = new Date(parsedMs).toISOString();
     }
 
+    let effectiveTrackId = body.trackId;
+    const extMatch = /^ext:(deezer|itunes):([a-zA-Z0-9_-]{1,64})$/.exec(body.trackId);
+    if (extMatch) {
+      const link = db
+        .prepare(`
+          SELECT l.track_id
+          FROM external_track_links l
+          JOIN tracks t ON t.id = l.track_id AND t.is_available = 1
+          WHERE l.provider = ? AND l.external_id = ?
+        `)
+        .get(extMatch[1], extMatch[2]) as { track_id: string } | undefined;
+      if (!link) {
+        res.status(204).end();
+        return;
+      }
+      effectiveTrackId = link.track_id;
+    }
+
     const track = db
       .prepare('SELECT id, duration_sec FROM tracks WHERE id = ?')
-      .get(body.trackId) as { id: string; duration_sec: number } | undefined;
+      .get(effectiveTrackId) as { id: string; duration_sec: number } | undefined;
     if (!track) throw Errors.notFound('Track not found');
 
     const maxAllowed = track.duration_sec > 0 ? Math.max(track.duration_sec * 1.5, 60) : 86400;
@@ -82,7 +100,7 @@ export function createRecordPlayHandler(db: SqliteDb) {
       `)
       .run(
         req.user!.id,
-        body.trackId,
+        effectiveTrackId,
         clampedSec,
         clampedSec,
         completed ? 1 : 0,

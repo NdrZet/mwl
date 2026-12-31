@@ -74,7 +74,9 @@ public sealed record TrackDto(
     [property: JsonPropertyName("releaseYear")] int? ReleaseYear = null,
     [property: JsonPropertyName("explicit")] bool Explicit = false,
     [property: JsonPropertyName("artist")] string? Artist = null,
-    [property: JsonPropertyName("album")] string? Album = null)
+    [property: JsonPropertyName("album")] string? Album = null,
+    [property: JsonPropertyName("isLossless")] bool IsLossless = false,
+    [property: JsonPropertyName("qualityLabel")] string? QualityLabel = null)
 {
     public string ResolvedId =>
         !string.IsNullOrWhiteSpace(Id)
@@ -92,8 +94,11 @@ public sealed record TrackDto(
         var resolvedMime = !string.IsNullOrWhiteSpace(MimeType)
             ? MimeType
             : isExt
-                ? (string.Equals(Provider, "itunes", StringComparison.OrdinalIgnoreCase) ? "audio/mp4" : "audio/mpeg")
+                ? (IsLossless
+                    ? "audio/flac"
+                    : string.Equals(Provider, "itunes", StringComparison.OrdinalIgnoreCase) ? "audio/mp4" : "audio/mpeg")
                 : string.Empty;
+        var resolvedLossless = IsLossless || Mwl.Core.Media.AudioQualityFormatter.IsLosslessMime(resolvedMime);
 
         return this with
         {
@@ -110,6 +115,7 @@ public sealed record TrackDto(
             IsExternal = isExt,
             UpdatedAt = UpdatedAt ?? string.Empty,
             ReleaseYear = ReleaseYear ?? Year,
+            IsLossless = resolvedLossless,
         };
     }
 }
@@ -123,7 +129,11 @@ public sealed record AlbumDto(
     [property: JsonPropertyName("trackCount")] int TrackCount,
     [property: JsonPropertyName("totalDurationSec")] double TotalDurationSec,
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
-    [property: JsonPropertyName("albumArtistId")] string? AlbumArtistId = null);
+    [property: JsonPropertyName("albumArtistId")] string? AlbumArtistId = null,
+    [property: JsonPropertyName("isExternal")] bool IsExternal = false,
+    [property: JsonPropertyName("provider")] string? Provider = null,
+    [property: JsonPropertyName("externalId")] string? ExternalId = null,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null);
 
 public sealed record AlbumDetailDto(
     [property: JsonPropertyName("id")] string Id,
@@ -135,7 +145,9 @@ public sealed record AlbumDetailDto(
     [property: JsonPropertyName("totalDurationSec")] double TotalDurationSec,
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
     [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks,
-    [property: JsonPropertyName("albumArtistId")] string? AlbumArtistId = null);
+    [property: JsonPropertyName("albumArtistId")] string? AlbumArtistId = null,
+    [property: JsonPropertyName("isExternal")] bool IsExternal = false,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null);
 
 public sealed record ArtistDto(
     [property: JsonPropertyName("id")] string Id,
@@ -146,7 +158,10 @@ public sealed record ArtistDto(
     [property: JsonPropertyName("albumCount")] int AlbumCount,
     [property: JsonPropertyName("trackCount")] int TrackCount,
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
-    [property: JsonPropertyName("coverHash")] string? CoverHash = null);
+    [property: JsonPropertyName("coverHash")] string? CoverHash = null,
+    [property: JsonPropertyName("isExternal")] bool IsExternal = false,
+    [property: JsonPropertyName("provider")] string? Provider = null,
+    [property: JsonPropertyName("externalId")] string? ExternalId = null);
 
 public sealed record ArtistDetailDto(
     [property: JsonPropertyName("id")] string Id,
@@ -159,7 +174,8 @@ public sealed record ArtistDetailDto(
     [property: JsonPropertyName("updatedAt")] string UpdatedAt,
     [property: JsonPropertyName("albums")] IReadOnlyList<AlbumDto> Albums,
     [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks,
-    [property: JsonPropertyName("coverHash")] string? CoverHash = null);
+    [property: JsonPropertyName("coverHash")] string? CoverHash = null,
+    [property: JsonPropertyName("isExternal")] bool IsExternal = false);
 
 public sealed record ArtistInfoDto(
     [property: JsonPropertyName("id")] string Id,
@@ -170,10 +186,33 @@ public sealed record ArtistInfoDto(
     [property: JsonPropertyName("bioRu")] string? BioRu,
     [property: JsonPropertyName("genre")] string? Genre);
 
+public sealed record SearchMetaDto(
+    [property: JsonPropertyName("quality")] string Quality = "any",
+    [property: JsonPropertyName("includeExternal")] bool IncludeExternal = true,
+    [property: JsonPropertyName("externalIncluded")] bool ExternalIncluded = false,
+    [property: JsonPropertyName("losslessExternalAvailable")] bool LosslessExternalAvailable = false);
+
 public sealed record SearchResponseDto(
     [property: JsonPropertyName("tracks")] IReadOnlyList<TrackDto> Tracks,
     [property: JsonPropertyName("albums")] IReadOnlyList<AlbumDto> Albums,
-    [property: JsonPropertyName("artists")] IReadOnlyList<ArtistDto> Artists);
+    [property: JsonPropertyName("artists")] IReadOnlyList<ArtistDto> Artists,
+    [property: JsonPropertyName("meta")] SearchMetaDto? Meta = null);
+
+public sealed record ResolveExternalRequestDto(
+    [property: JsonPropertyName("provider")] string Provider,
+    [property: JsonPropertyName("externalId")] string ExternalId,
+    [property: JsonPropertyName("title")] string? Title = null,
+    [property: JsonPropertyName("artist")] string? Artist = null,
+    [property: JsonPropertyName("album")] string? Album = null,
+    [property: JsonPropertyName("coverUrl")] string? CoverUrl = null,
+    [property: JsonPropertyName("like")] bool? Like = null,
+    [property: JsonPropertyName("playlistId")] string? PlaylistId = null);
+
+public sealed record ResolveExternalResponseDto(
+    [property: JsonPropertyName("track")] TrackDto Track,
+    [property: JsonPropertyName("persisted")] bool Persisted = false,
+    [property: JsonPropertyName("existed")] bool Existed = false,
+    [property: JsonPropertyName("quality")] string Quality = "lossy");
 
 public sealed record SyncResponseDto(
     [property: JsonPropertyName("serverTime")] string ServerTime,
@@ -330,7 +369,10 @@ public sealed record ExternalTrackDto(
     [property: JsonPropertyName("genre")] string? Genre = null,
     [property: JsonPropertyName("explicit")] bool Explicit = false,
     [property: JsonPropertyName("isExternal")] bool IsExternal = true,
-    [property: JsonPropertyName("id")] string? Id = null)
+    [property: JsonPropertyName("id")] string? Id = null,
+    [property: JsonPropertyName("isLossless")] bool IsLossless = false,
+    [property: JsonPropertyName("qualityLabel")] string? QualityLabel = null,
+    [property: JsonPropertyName("mimeType")] string? MimeType = null)
 {
     public static string BuildStableId(string provider, string externalId) =>
         $"ext:{provider.Trim().ToLowerInvariant()}:{externalId.Trim()}";
@@ -346,7 +388,12 @@ public sealed record ExternalTrackDto(
                 : string.Empty;
         var resolvedArtist = !string.IsNullOrWhiteSpace(ArtistName) ? ArtistName : (Artist ?? string.Empty);
         var resolvedAlbum = !string.IsNullOrWhiteSpace(AlbumTitle) ? AlbumTitle : (Album ?? string.Empty);
-        var mime = safeProvider == "itunes" ? "audio/mp4" : "audio/mpeg";
+        var mime = !string.IsNullOrWhiteSpace(MimeType)
+            ? MimeType
+            : IsLossless
+                ? "audio/flac"
+                : safeProvider == "itunes" ? "audio/mp4" : "audio/mpeg";
+        var lossless = IsLossless || Mwl.Core.Media.AudioQualityFormatter.IsLosslessMime(mime);
 
         return new TrackDto(
             Id: resolvedId,
@@ -383,7 +430,9 @@ public sealed record ExternalTrackDto(
             ReleaseYear: ReleaseYear,
             Explicit: Explicit,
             Artist: Artist ?? resolvedArtist,
-            Album: Album ?? resolvedAlbum);
+            Album: Album ?? resolvedAlbum,
+            IsLossless: lossless,
+            QualityLabel: QualityLabel);
     }
 }
 
@@ -452,7 +501,11 @@ public sealed record DiscoverCapabilitiesDto(
     [property: JsonPropertyName("canPreviewStream")] bool CanPreviewStream,
     [property: JsonPropertyName("canImport")] bool CanImport,
     [property: JsonPropertyName("importerAvailable")] bool ImporterAvailable,
-    [property: JsonPropertyName("importRootConfigured")] bool ImportRootConfigured);
+    [property: JsonPropertyName("importRootConfigured")] bool ImportRootConfigured,
+    [property: JsonPropertyName("autoPersistStreams")] bool AutoPersistStreams = false,
+    [property: JsonPropertyName("flacOnlySearch")] bool FlacOnlySearch = false,
+    [property: JsonPropertyName("losslessProviders")] IReadOnlyList<string>? LosslessProviders = null,
+    [property: JsonPropertyName("losslessExternalAvailable")] bool LosslessExternalAvailable = false);
 
 public sealed record DiscoverSearchResponseDto(
     [property: JsonPropertyName("tracks")] IReadOnlyList<ExternalTrackDto> Tracks,

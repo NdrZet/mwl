@@ -2354,16 +2354,17 @@ public sealed class OfflineCacheStore : IDisposable
         }
     }
 
-    public SearchResponseDto SearchMirror(string query, int limit = 30)
+    public SearchResponseDto SearchMirror(string query, int limit = 30, bool flacOnly = false)
     {
         var needle = query.Trim();
         if (needle.Length == 0) return new SearchResponseDto([], [], []);
 
         // Perform Unicode-aware substring matching in managed code because SQLite LIKE is ASCII-only for NOCASE.
         var tracks = GetMirrorTracks()
-            .Where(t => t.Title.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || t.ArtistName.Contains(needle, StringComparison.OrdinalIgnoreCase)
-                || t.AlbumTitle.Contains(needle, StringComparison.OrdinalIgnoreCase))
+            .Where(t => (!flacOnly || Mwl.Core.Media.AudioQualityFormatter.IsFlacTrack(t))
+                && (t.Title.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    || t.ArtistName.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                    || t.AlbumTitle.Contains(needle, StringComparison.OrdinalIgnoreCase)))
             .Take(limit)
             .ToList();
 
@@ -2378,7 +2379,15 @@ public sealed class OfflineCacheStore : IDisposable
             .Take(limit)
             .ToList();
 
-        return new SearchResponseDto(tracks, albums, artists);
+        return new SearchResponseDto(
+            tracks,
+            albums,
+            artists,
+            new SearchMetaDto(
+                Quality: flacOnly ? "flac" : "any",
+                IncludeExternal: false,
+                ExternalIncluded: false,
+                LosslessExternalAvailable: false));
     }
 
     public void ClearMirror()

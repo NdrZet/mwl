@@ -31,10 +31,8 @@ import com.mwl.music.ui.i18n.resolveStrings
 
 @Immutable
 data class MwlExtendedColors(
-    val previewBadgeBg: Color,
-    val previewBadgeContent: Color,
-    val onlineBadgeBg: Color,
-    val onlineBadgeContent: Color,
+    val losslessBadgeBg: Color,
+    val losslessBadgeContent: Color,
     val offlineBadgeBg: Color,
     val offlineBadgeContent: Color,
     val warningBg: Color,
@@ -43,10 +41,8 @@ data class MwlExtendedColors(
 )
 
 private val DarkExtendedColors = MwlExtendedColors(
-    previewBadgeBg = Color(0xFF3A2908),
-    previewBadgeContent = Color(0xFFFBBF24),
-    onlineBadgeBg = Color(0xFF0C354A),
-    onlineBadgeContent = Color(0xFF7DD3FC),
+    losslessBadgeBg = Color(0xFF0E3342),
+    losslessBadgeContent = Color(0xFF7DD3FC),
     offlineBadgeBg = Color(0xFF1A3826),
     offlineBadgeContent = Color(0xFF86EFAC),
     warningBg = Color(0xFF3A2908),
@@ -55,10 +51,8 @@ private val DarkExtendedColors = MwlExtendedColors(
 )
 
 private val LightExtendedColors = MwlExtendedColors(
-    previewBadgeBg = Color(0xFFFEF3C7),
-    previewBadgeContent = Color(0xFF92400E),
-    onlineBadgeBg = Color(0xFFE0F2FE),
-    onlineBadgeContent = Color(0xFF075985),
+    losslessBadgeBg = Color(0xFFE0F2FE),
+    losslessBadgeContent = Color(0xFF075985),
     offlineBadgeBg = Color(0xFFDCFCE7),
     offlineBadgeContent = Color(0xFF166534),
     warningBg = Color(0xFFFEF3C7),

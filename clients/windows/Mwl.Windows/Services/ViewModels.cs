@@ -182,10 +182,15 @@ public sealed class PlaylistRowItem : ObservableObject
         RaisePropertyChanged(nameof(TrackCountLabel));
         RaisePropertyChanged(nameof(DeleteLabel));
     }
+
+    public override string ToString() => Name;
 }
 
 public sealed class TrackRowViewModel : ObservableObject
 {
+    private string _qualityBadge;
+    private string _qualityFullTooltip;
+    private bool _isExternal;
     private bool _isLiked;
     private bool _isPinned;
     private bool _isCurrent;
@@ -201,30 +206,22 @@ public sealed class TrackRowViewModel : ObservableObject
     public string AlbumTitle => Track.AlbumTitle;
     public string DurationDisplay { get; }
     public string PlayCountDisplay { get; }
-    public string QualityBadge { get; }
-    public string QualityFullTooltip { get; }
-    public bool IsExternal { get; }
-    public bool IsPreview { get; }
-    public bool InLibrary { get; }
+    public string QualityBadge => _qualityBadge;
+    public string QualityFullTooltip => _qualityFullTooltip;
+    public bool IsExternal => _isExternal;
     public string? ExternalProvider { get; }
     public string? ExternalId { get; }
     public string? ExternalCoverUrl { get; }
 
     public static bool GlobalShowQualityBadges { get; set; } = true;
 
-    public Visibility QualityVisibility => GlobalShowQualityBadges && !IsExternal && !string.IsNullOrEmpty(QualityBadge) ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility PreviewBadgeVisibility => IsExternal && IsPreview ? Visibility.Visible : Visibility.Collapsed;
-    public Visibility OnlineBadgeVisibility => IsExternal && !IsPreview ? Visibility.Visible : Visibility.Collapsed;
-    public string PreviewBadgeText => Loc.Get("Preview30s");
-    public string OnlineBadgeText => Loc.Get("OnlineBadge");
+    public Visibility QualityVisibility => GlobalShowQualityBadges && !string.IsNullOrEmpty(QualityBadge) ? Visibility.Visible : Visibility.Collapsed;
     public Visibility LocalActionsVisibility => IsExternal ? Visibility.Collapsed : Visibility.Visible;
-    public Visibility ImportActionVisibility => IsExternal && !InLibrary ? Visibility.Visible : Visibility.Collapsed;
     public Visibility RemoveFromPlaylistVisibility { get; }
 
     public ICommand? ToggleLikeCommand { get; set; }
     public ICommand? TogglePinCommand { get; set; }
     public ICommand? MoreCommand { get; set; }
-    public ICommand? ImportCommand { get; set; }
 
     public int IndexNumber
     {
@@ -240,8 +237,6 @@ public sealed class TrackRowViewModel : ObservableObject
         bool isPlaying = false,
         bool canRemoveFromPlaylist = false,
         bool isExternal = false,
-        bool isPreview = false,
-        bool inLibrary = true,
         string? externalProvider = null,
         string? externalId = null,
         string? externalCoverUrl = null,
@@ -253,16 +248,14 @@ public sealed class TrackRowViewModel : ObservableObject
         _isPinned = isPinned;
         _isCurrent = isCurrent;
         _isPlaying = isPlaying;
-        IsExternal = isExternal;
-        IsPreview = isPreview;
-        InLibrary = inLibrary;
+        _isExternal = isExternal;
         ExternalProvider = externalProvider;
         ExternalId = externalId;
         ExternalCoverUrl = externalCoverUrl;
         DurationDisplay = FormatTime(TimeSpan.FromSeconds(Math.Max(0, track.DurationSec)));
         PlayCountDisplay = playCount > 0 ? playCount.ToString("N0") : string.Empty;
-        QualityBadge = isExternal ? string.Empty : AudioQualityFormatter.FormatCompactBadge(track);
-        QualityFullTooltip = isExternal ? string.Empty : AudioQualityFormatter.FormatFullBadge(track);
+        _qualityBadge = AudioQualityFormatter.FormatCompactBadge(track);
+        _qualityFullTooltip = AudioQualityFormatter.FormatFullBadge(track);
         RemoveFromPlaylistVisibility = canRemoveFromPlaylist ? Visibility.Visible : Visibility.Collapsed;
     }
 
@@ -270,9 +263,18 @@ public sealed class TrackRowViewModel : ObservableObject
     {
         Track = updated;
         _isLiked = updated.IsLiked;
+        _isExternal = updated.IsExternal;
+        _qualityBadge = AudioQualityFormatter.FormatCompactBadge(updated);
+        _qualityFullTooltip = AudioQualityFormatter.FormatFullBadge(updated);
+        RaisePropertyChanged(nameof(Id));
         RaisePropertyChanged(nameof(Title));
         RaisePropertyChanged(nameof(ArtistName));
         RaisePropertyChanged(nameof(AlbumTitle));
+        RaisePropertyChanged(nameof(IsExternal));
+        RaisePropertyChanged(nameof(LocalActionsVisibility));
+        RaisePropertyChanged(nameof(QualityBadge));
+        RaisePropertyChanged(nameof(QualityFullTooltip));
+        RaisePropertyChanged(nameof(QualityVisibility));
         RaisePropertyChanged(nameof(LikeGlyph));
         RaisePropertyChanged(nameof(LikeBrush));
     }
@@ -376,7 +378,6 @@ public sealed class TrackRowViewModel : ObservableObject
     public Brush IndexBrush => _isCurrent ? ThemeBrushes.Accent : ThemeBrushes.TextSecondary;
 
     public string LikeTooltip => Loc.Get(_isLiked ? "Unlike" : "Like");
-    public string ImportTooltip => Loc.Get("ImportToLibrary");
     public string MoreActionsTooltip => Loc.Get("MoreActions");
 
     public void RefreshThemeBrushes()
@@ -387,14 +388,13 @@ public sealed class TrackRowViewModel : ObservableObject
         RaisePropertyChanged(nameof(IndexBrush));
         RaisePropertyChanged(nameof(OfflineTooltip));
         RaisePropertyChanged(nameof(LikeTooltip));
-        RaisePropertyChanged(nameof(ImportTooltip));
         RaisePropertyChanged(nameof(MoreActionsTooltip));
-        RaisePropertyChanged(nameof(PreviewBadgeText));
-        RaisePropertyChanged(nameof(OnlineBadgeText));
         RaisePropertyChanged(nameof(QualityVisibility));
     }
 
     public void RefreshQualityVisibility() => RaisePropertyChanged(nameof(QualityVisibility));
+
+    public override string ToString() => string.IsNullOrWhiteSpace(ArtistName) ? Title : $"{Title} — {ArtistName}";
 
     public static string FormatTime(TimeSpan time)
     {
@@ -414,10 +414,8 @@ public sealed class QueueItemViewModel : ObservableObject
     public string Title => Track.Title;
     public string ArtistName => Track.ArtistName;
     public string DurationDisplay { get; }
-    public bool IsPreview { get; }
     public ICommand? RemoveCommand { get; set; }
 
-    public Visibility PreviewBadgeVisibility => IsPreview ? Visibility.Visible : Visibility.Collapsed;
     public Visibility RemoveVisibility => RemoveCommand is null ? Visibility.Collapsed : Visibility.Visible;
     public Visibility HasCover => _coverImage is null ? Visibility.Collapsed : Visibility.Visible;
     public Visibility NoCoverVisibility => _coverImage is null ? Visibility.Visible : Visibility.Collapsed;
@@ -460,15 +458,16 @@ public sealed class QueueItemViewModel : ObservableObject
         RaisePropertyChanged(nameof(RemoveTooltip));
     }
 
-    public QueueItemViewModel(TrackDto track, int queueIndex, bool isCurrent, bool isPreview = false, Action<int>? onRemove = null)
+    public QueueItemViewModel(TrackDto track, int queueIndex, bool isCurrent, Action<int>? onRemove = null)
     {
         Track = track;
         _queueIndex = queueIndex;
         _isCurrent = isCurrent;
-        IsPreview = isPreview;
         DurationDisplay = TrackRowViewModel.FormatTime(TimeSpan.FromSeconds(Math.Max(0, track.DurationSec)));
         if (onRemove is not null) RemoveCommand = new RelayCommand(() => onRemove(QueueIndex));
     }
+
+    public override string ToString() => string.IsNullOrWhiteSpace(ArtistName) ? Title : $"{Title} — {ArtistName}";
 }
 
 public sealed class AlbumCardViewModel : ObservableObject
@@ -522,6 +521,8 @@ public sealed class AlbumCardViewModel : ObservableObject
         RaisePropertyChanged(nameof(TrackCountLabel));
         RaisePropertyChanged(nameof(PlayTooltip));
     }
+
+    public override string ToString() => string.IsNullOrWhiteSpace(Subtitle) ? Title : $"{Title} · {Subtitle}";
 }
 
 public sealed class ArtistCardViewModel : ObservableObject
@@ -534,17 +535,19 @@ public sealed class ArtistCardViewModel : ObservableObject
     public string Name => Artist.Name;
     public bool IsExternal { get; }
     public string? ExternalImageUrl { get; }
-    public string Subtitle => IsExternal ? Loc.Get("ArtistEyebrow") : Loc.FormatTracks(Artist.TrackCount);
+    public string Subtitle => IsExternal || Artist.TrackCount <= 0 ? Loc.Get("ArtistEyebrow") : Loc.FormatTracks(Artist.TrackCount);
     public double PlayButtonOpacity => _isHovered ? 1.0 : 0.0;
     public ICommand? PlayCommand { get; set; }
 
     public ArtistCardViewModel(ArtistDto artist, bool isExternal = false, string? externalImageUrl = null, Action<ArtistDto>? onPlay = null)
     {
         Artist = artist;
-        IsExternal = isExternal;
+        IsExternal = isExternal || artist.IsExternal || (!string.IsNullOrEmpty(artist.Id) && artist.Id.StartsWith("ext:", StringComparison.OrdinalIgnoreCase));
         ExternalImageUrl = externalImageUrl;
         if (onPlay is not null) PlayCommand = new RelayCommand(() => onPlay(Artist));
     }
+
+    public override string ToString() => Name;
 
     public bool IsHovered
     {
@@ -627,6 +630,8 @@ public sealed class QuickPickViewModel : ObservableObject
     public Visibility DownloadsGradientVisibility => IsDownloadsTile ? Visibility.Visible : Visibility.Collapsed;
     public Visibility HasCover => !IsLikedTile && !IsDownloadsTile && _coverImage is not null ? Visibility.Visible : Visibility.Collapsed;
     public Visibility NoCoverVisibility => !IsLikedTile && !IsDownloadsTile && _coverImage is null ? Visibility.Visible : Visibility.Collapsed;
+
+    public override string ToString() => Title;
 }
 
 public sealed class MixCardViewModel : ObservableObject
@@ -682,6 +687,8 @@ public sealed class MixCardViewModel : ObservableObject
 
     public Visibility HasCover => _coverImage is null ? Visibility.Collapsed : Visibility.Visible;
     public Visibility NoCoverVisibility => _coverImage is null ? Visibility.Visible : Visibility.Collapsed;
+
+    public override string ToString() => Title;
 
     private static Brush ParseHexBrush(string? hex)
     {
@@ -820,6 +827,8 @@ public sealed class LibraryItemViewModel : ObservableObject
             RaisePropertyChanged(nameof(FallbackIconVisibility));
         }
     }
+
+    public override string ToString() => string.IsNullOrWhiteSpace(Subtitle) ? Title : $"{Title} · {Subtitle}";
 }
 
 public sealed class SearchMixedRowViewModel : ObservableObject
@@ -855,6 +864,8 @@ public sealed class SearchMixedRowViewModel : ObservableObject
         Subtitle = subtitle;
         TypeBadge = typeBadge;
     }
+
+    public override string ToString() => Title;
 }
 
 public sealed class ImportJobViewModel : ObservableObject

@@ -35,8 +35,8 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.DownloadDone
-import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.HighQuality
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -219,11 +219,11 @@ fun SettingsScreen(
                     )
 
                     QuickToggleTile(
-                        icon = Icons.Rounded.Explore,
-                        title = strings.discoverOnline,
-                        value = if (settings.includeExternalRecs) strings.toggleOn else strings.toggleOff,
-                        isActive = settings.includeExternalRecs,
-                        onClick = { viewModel.setIncludeExternalRecs(!settings.includeExternalRecs) },
+                        icon = Icons.Rounded.HighQuality,
+                        title = strings.flacOnlyLabel,
+                        value = if (settings.flacOnlySearch) strings.toggleOn else strings.toggleOff,
+                        isActive = settings.flacOnlySearch,
+                        onClick = { viewModel.setFlacOnlySearch(!settings.flacOnlySearch) },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -549,11 +549,11 @@ fun SettingsScreen(
 
             // 3. Playback & Lyrics
             item(key = "cat_playback") {
-                val onlineStatus = if (settings.includeExternalRecs) strings.toggleOn else strings.toggleOff
+                val qualitySummary = if (settings.flacOnlySearch) strings.flacOnlyBadge else strings.allFormatsShort
                 ExpandableSettingsCategory(
                     icon = Icons.Rounded.GraphicEq,
                     title = strings.settingsCategoryPlayback,
-                    summary = "${strings.translationLanguage}: ${settings.translateTargetLang.uppercase(Locale.US)} · $onlineStatus",
+                    summary = "${strings.translationLanguage}: ${settings.translateTargetLang.uppercase(Locale.US)} · $qualitySummary",
                     expanded = playbackExpanded,
                     onToggle = { playbackExpanded = !playbackExpanded }
                 ) {
@@ -565,12 +565,36 @@ fun SettingsScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = strings.includeOnlineRecs,
+                                    text = strings.flacOnlyLabel,
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = colorScheme.onSurface
                                 )
                                 Text(
-                                    text = strings.includeOnlineRecsSubtitle,
+                                    text = strings.flacOnlySubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Switch(
+                                checked = settings.flacOnlySearch,
+                                onCheckedChange = { viewModel.setFlacOnlySearch(it) }
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = strings.extendedCatalogLabel,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = strings.extendedCatalogSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colorScheme.onSurfaceVariant
                                 )

@@ -11,6 +11,7 @@ public partial class App : Application
 {
     private SingleInstanceGuard? _singleInstance;
     private MainWindow? _window;
+    private readonly string? _profile;
 
     public AppSettingsStore Settings { get; }
     public AuthTokenManager TokenManager { get; }
@@ -22,15 +23,17 @@ public partial class App : Application
 
     public App()
     {
+        _profile = CredentialManagerTokenStore.NormalizeProfile(Environment.GetEnvironmentVariable("MWL_PROFILE"));
+        var folderName = _profile is null ? "MWL" : $"MWL-{_profile}";
         var appDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "MWL");
+            folderName);
         Settings = new AppSettingsStore(appDataDir);
         Loc.Configure(Settings.Data.UiLanguage);
 
         InitializeComponent();
 
-        var tokenStore = new CredentialManagerTokenStore();
+        var tokenStore = new CredentialManagerTokenStore(_profile);
         TokenManager = new AuthTokenManager(tokenStore);
 
         var initialUrl = TokenManager.BaseUrl ?? "http://127.0.0.1:3001";
@@ -50,7 +53,7 @@ public partial class App : Application
         _singleInstance = new SingleInstanceGuard(() =>
         {
             _window?.DispatcherQueue.TryEnqueue(() => _window?.RestoreFromExternalActivation());
-        });
+        }, _profile);
 
         if (!_singleInstance.IsPrimaryInstance)
         {

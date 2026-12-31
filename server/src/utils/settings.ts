@@ -12,6 +12,11 @@ export interface ServerSettings {
   scanConcurrency: number;
   lyricsAutoFetch: boolean;
   maxUploadMb: number;
+  flacOnlySearch: boolean;
+  autoPersistStreams: boolean;
+  losslessProvider: 'none' | 'slskd';
+  slskdUrl: string | null;
+  slskdDownloadDir: string | null;
 }
 
 export const serverSettingsPatchSchema = z.object({
@@ -30,9 +35,39 @@ export const serverSettingsPatchSchema = z.object({
   scanConcurrency: z.coerce.number().int().min(1).max(8).optional(),
   lyricsAutoFetch: z.boolean().optional(),
   maxUploadMb: z.coerce.number().int().min(10).max(2048).optional(),
+  flacOnlySearch: z.boolean().optional(),
+  autoPersistStreams: z.boolean().optional(),
+  losslessProvider: z.enum(['none', 'slskd']).optional(),
+  slskdUrl: z
+    .string()
+    .trim()
+    .max(512)
+    .refine((v) => {
+      if (!v) return true;
+      try {
+        const parsed = new URL(v);
+        return (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          !parsed.username &&
+          !parsed.password
+        );
+      } catch {
+        return false;
+      }
+    }, 'Invalid slskd URL (expected http:// or https:// without credentials)')
+    .nullable()
+    .optional(),
+  slskdDownloadDir: z
+    .string()
+    .trim()
+    .max(512)
+    .refine((v) => !v.includes('\0') && !/[;&|`$<>]/.test(v), 'Invalid slskd download directory')
+    .nullable()
+    .optional(),
 });
 
 export function defaultServerSettings(config: AppConfig): ServerSettings {
+  const slskdConfigured = Boolean(config.slskdUrl && config.slskdApiKey);
   return {
     discoverEnabled: config.discoverEnabled,
     discoverDefaultProvider: 'deezer',
@@ -43,6 +78,11 @@ export function defaultServerSettings(config: AppConfig): ServerSettings {
     scanConcurrency: 2,
     lyricsAutoFetch: true,
     maxUploadMb: 250,
+    flacOnlySearch: config.flacOnlySearch,
+    autoPersistStreams: config.autoPersistStreams,
+    losslessProvider: slskdConfigured ? 'slskd' : 'none',
+    slskdUrl: config.slskdUrl,
+    slskdDownloadDir: config.slskdDownloadDir,
   };
 }
 
@@ -96,6 +136,26 @@ export function getServerSettings(db: SqliteDb, config: AppConfig): ServerSettin
       typeof map.get('maxUploadMb') === 'number' && Number.isFinite(map.get('maxUploadMb'))
         ? (map.get('maxUploadMb') as number)
         : defaults.maxUploadMb,
+    flacOnlySearch:
+      typeof map.get('flacOnlySearch') === 'boolean'
+        ? (map.get('flacOnlySearch') as boolean)
+        : defaults.flacOnlySearch,
+    autoPersistStreams:
+      typeof map.get('autoPersistStreams') === 'boolean'
+        ? (map.get('autoPersistStreams') as boolean)
+        : defaults.autoPersistStreams,
+    losslessProvider:
+      map.get('losslessProvider') === 'slskd' || map.get('losslessProvider') === 'none'
+        ? (map.get('losslessProvider') as 'none' | 'slskd')
+        : defaults.losslessProvider,
+    slskdUrl:
+      map.get('slskdUrl') === null || typeof map.get('slskdUrl') === 'string'
+        ? ((map.get('slskdUrl') as string | null) || defaults.slskdUrl)
+        : defaults.slskdUrl,
+    slskdDownloadDir:
+      map.get('slskdDownloadDir') === null || typeof map.get('slskdDownloadDir') === 'string'
+        ? ((map.get('slskdDownloadDir') as string | null) || defaults.slskdDownloadDir)
+        : defaults.slskdDownloadDir,
   };
 }
 

@@ -111,7 +111,9 @@ data class TrackDto(
     val releaseYear: Int? = null,
     val explicit: Boolean = false,
     val artist: String? = null,
-    val album: String? = null
+    val album: String? = null,
+    val isLossless: Boolean = false,
+    val qualityLabel: String? = null
 ) {
     val resolvedId: String
         get() = when {
@@ -154,9 +156,14 @@ data class AlbumDto(
     val albumArtistId: String? = null,
     val year: Int? = null,
     val coverHash: String? = null,
+    val coverUrl: String? = null,
     val trackCount: Int = 0,
     val totalDurationSec: Double = 0.0,
-    val updatedAt: String = ""
+    val updatedAt: String = "",
+    val isExternal: Boolean = false,
+    val provider: String? = null,
+    val externalId: String? = null,
+    val localAlbumId: String? = null
 )
 
 @Serializable
@@ -167,9 +174,11 @@ data class AlbumDetailDto(
     val albumArtistId: String? = null,
     val year: Int? = null,
     val coverHash: String? = null,
+    val coverUrl: String? = null,
     val trackCount: Int = 0,
     val totalDurationSec: Double = 0.0,
     val updatedAt: String = "",
+    val isExternal: Boolean = false,
     val tracks: List<TrackDto> = emptyList()
 )
 
@@ -183,7 +192,11 @@ data class ArtistDto(
     val albumCount: Int = 0,
     val trackCount: Int = 0,
     val updatedAt: String = "",
-    val coverHash: String? = null
+    val coverHash: String? = null,
+    val isExternal: Boolean = false,
+    val provider: String? = null,
+    val externalId: String? = null,
+    val localArtistId: String? = null
 )
 
 @Serializable
@@ -198,7 +211,8 @@ data class ArtistDetailDto(
     val updatedAt: String = "",
     val albums: List<AlbumDto> = emptyList(),
     val tracks: List<TrackDto> = emptyList(),
-    val coverHash: String? = null
+    val coverHash: String? = null,
+    val isExternal: Boolean = false
 )
 
 @Serializable
@@ -213,10 +227,19 @@ data class ArtistInfoDto(
 )
 
 @Serializable
+data class SearchMetaDto(
+    val quality: String = "any",
+    val includeExternal: Boolean = true,
+    val externalIncluded: Boolean = false,
+    val losslessExternalAvailable: Boolean = false
+)
+
+@Serializable
 data class SearchResponseDto(
     val tracks: List<TrackDto> = emptyList(),
     val albums: List<AlbumDto> = emptyList(),
-    val artists: List<ArtistDto> = emptyList()
+    val artists: List<ArtistDto> = emptyList(),
+    val meta: SearchMetaDto? = null
 )
 
 @Serializable
@@ -345,7 +368,10 @@ data class ExternalTrackDto(
     val genre: String? = null,
     val explicit: Boolean = false,
     val isExternal: Boolean = true,
-    val id: String? = null
+    val id: String? = null,
+    val isLossless: Boolean = false,
+    val qualityLabel: String? = null,
+    val mimeType: String? = null
 ) {
     fun toTrackDto(): TrackDto {
         val safeProvider = provider.trim().lowercase()
@@ -358,7 +384,8 @@ data class ExternalTrackDto(
         }
         val resolvedArtist = artistName?.takeIf { it.isNotBlank() } ?: artist.orEmpty()
         val resolvedAlbum = albumTitle?.takeIf { it.isNotBlank() } ?: album.orEmpty()
-        val mime = if (safeProvider == "itunes") "audio/mp4" else "audio/mpeg"
+        val mime = mimeType?.takeIf { it.isNotBlank() }
+            ?: if (safeProvider == "itunes") "audio/mp4" else "audio/mpeg"
 
         return TrackDto(
             id = resolvedId,
@@ -385,7 +412,9 @@ data class ExternalTrackDto(
             releaseYear = releaseYear,
             explicit = explicit,
             artist = artist ?: resolvedArtist,
-            album = album ?: resolvedAlbum
+            album = album ?: resolvedAlbum,
+            isLossless = isLossless,
+            qualityLabel = qualityLabel
         )
     }
 
@@ -477,7 +506,31 @@ data class DiscoverCapabilitiesDto(
     val canPreviewStream: Boolean = false,
     val canImport: Boolean = false,
     val importerAvailable: Boolean = false,
-    val importRootConfigured: Boolean = false
+    val importRootConfigured: Boolean = false,
+    val autoPersistStreams: Boolean = false,
+    val flacOnlySearch: Boolean = false,
+    val losslessProviders: List<String> = emptyList(),
+    val losslessExternalAvailable: Boolean = false
+)
+
+@Serializable
+data class ResolveExternalRequestDto(
+    val provider: String,
+    val externalId: String,
+    val title: String? = null,
+    val artist: String? = null,
+    val album: String? = null,
+    val coverUrl: String? = null,
+    val like: Boolean? = null,
+    val playlistId: String? = null
+)
+
+@Serializable
+data class ResolveExternalResponseDto(
+    val track: TrackDto,
+    val persisted: Boolean = false,
+    val existed: Boolean = false,
+    val quality: String = ""
 )
 
 @Serializable

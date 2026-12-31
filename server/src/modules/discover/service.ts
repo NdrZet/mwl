@@ -9,9 +9,19 @@ import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { generateId, normalizeKey, sha256Hex } from '../../utils/crypto';
 import { SingleFlight } from '../../utils/http';
-import { AUDIO_MIME_BY_EXT, sanitizePathSegment } from '../../utils/paths';
+import { AUDIO_MIME_BY_EXT, resolveContainedFileAsync, sanitizePathSegment } from '../../utils/paths';
+import {
+  buildTrackDedupeKey,
+  isFlacMimeOrPath,
+} from '../../utils/search';
 import { getServerSettings, resolveImportRoot } from '../../utils/settings';
 import { LibraryScanner } from '../admin/scanner';
+import {
+  AudioQualityTier,
+  LosslessProviderAdapter,
+  SlskdLosslessProvider,
+  verifyAudioFileQuality,
+} from './flac';
 
 const execFileAsync = promisify(execFile);
 
@@ -23,9 +33,26 @@ export type ExecFileRunner = (
 
 export interface CachedExternalStream {
   filePath: string;
+  ext: string;
   contentType: string;
   etag: string;
   sizeBytes: number;
+  qualityTier: AudioQualityTier;
+  isLossless: boolean;
+  bitrateKbps: number | null;
+  sampleRate: number | null;
+  bitDepth: number | null;
+}
+
+export interface LocalTrackMatch {
+  trackId: string;
+  filePath: string;
+  mimeType: string;
+  contentEtag: string;
+  isLossless: boolean;
+  qualityTier: AudioQualityTier;
+  bitrateKbps: number | null;
+  sampleRate: number | null;
 }
 
 interface CachedTrackMetadata {
@@ -34,6 +61,7 @@ interface CachedTrackMetadata {
   album: string;
   coverUrl: string | null;
   previewUrl: string | null;
+  durationSec?: number;
 }
 
 interface CachedStreamMetaFile {
@@ -41,6 +69,11 @@ interface CachedStreamMetaFile {
   contentType: string;
   etag: string;
   createdAt: number;
+  qualityTier?: AudioQualityTier;
+  isLossless?: boolean;
+  bitrateKbps?: number | null;
+  sampleRate?: number | null;
+  bitDepth?: number | null;
 }
 
 const TRACK_META_TTL_MS = 24 * 60 * 60 * 1000;
@@ -68,6 +101,10 @@ export interface ExternalTrackDto {
   releaseYear: number | null;
   genre: string | null;
   explicit: boolean;
+  isLossless: boolean;
+  qualityTier: AudioQualityTier;
+  audioFormat: string | null;
+  losslessAvailable: boolean;
 }
 
 export interface ExternalArtistDto {
@@ -284,22 +321,77 @@ function upgradeItunesArtwork(url: string | null | undefined): string | null {
   return url.replace(/\/\d+x\d+bb(\.\w+)$/i, '/600x600bb$1');
 }
 
-function buildLocalTrackIndex(db: SqliteDb): Map<string, string> {
+interface LocalTrackIndexEntry {
+  id: string;
+  mimeType: string;
+  relPath: string;
+}
+
+function buildLocalTrackIndex(db: SqliteDb): Map<string, LocalTrackIndexEntry> {
   const rows = db
-    .prepare('SELECT id, title, artist_name FROM tracks WHERE is_available = 1')
-    .all() as Array<{ id: string; title: string; artist_name: string }>;
-  const map = new Map<string, string>();
+    .prepare('SELECT id, title, artist_name, mime_type, rel_path FROM tracks WHERE is_available = 1')
+    .all() as Array<{ id: string; title: string; artist_name: string; mime_type: string; rel_path: string }>;
+  const map = new Map<string, LocalTrackIndexEntry>();
+  const setPreferFlac = (key: string, entry: LocalTrackIndexEntry) => {
+    const existing = map.get(key);
+    if (!existing) {
+      map.set(key, entry);
+      return;
+    }
+    if (!isFlacMimeOrPath(existing.mimeType, existing.relPath) && isFlacMimeOrPath(entry.mimeType, entry.relPath)) {
+      map.set(key, entry);
+    }
+  };
   for (const r of rows) {
-    const key = `${normalizeKey(r.title)}::${normalizeKey(r.artist_name)}`;
-    if (!map.has(key)) map.set(key, r.id);
+    const entry: LocalTrackIndexEntry = { id: r.id, mimeType: r.mime_type, relPath: r.rel_path };
+    const exactKey = `${normalizeKey(r.title)}::${normalizeKey(r.artist_name)}`;
+    setPreferFlac(exactKey, entry);
+    const dedupeKey = buildTrackDedupeKey(r.title, r.artist_name);
+    setPreferFlac(dedupeKey, entry);
     // Also index by first artist segment for collab tags.
     const primary = r.artist_name.split(/[,;/]|feat\.?|ft\.?/i)[0]?.trim();
     if (primary) {
       const pKey = `${normalizeKey(r.title)}::${normalizeKey(primary)}`;
-      if (!map.has(pKey)) map.set(pKey, r.id);
+      setPreferFlac(pKey, entry);
     }
   }
   return map;
+}
+
+function buildExternalLinkIndex(db: SqliteDb): Map<string, LocalTrackIndexEntry> {
+  const rows = db
+    .prepare(`
+      SELECT l.provider, l.external_id, t.id, t.mime_type, t.rel_path
+      FROM external_track_links l
+      JOIN tracks t ON t.id = l.track_id AND t.is_available = 1
+    `)
+    .all() as Array<{ provider: string; external_id: string; id: string; mime_type: string; rel_path: string }>;
+  const map = new Map<string, LocalTrackIndexEntry>();
+  for (const r of rows) {
+    map.set(`${r.provider}:${r.external_id}`, {
+      id: r.id,
+      mimeType: r.mime_type,
+      relPath: r.rel_path,
+    });
+  }
+  return map;
+}
+
+type RawExternalTrack = Omit<
+  ExternalTrackDto,
+  'inLibrary' | 'localTrackId' | 'canImport' | 'isLossless' | 'qualityTier' | 'audioFormat' | 'losslessAvailable'
+>;
+
+function audioFormatFromMimeOrPath(mimeType: string, relPath: string): string | null {
+  if (isFlacMimeOrPath(mimeType, relPath)) return 'flac';
+  const ext = path.extname(relPath).toLowerCase().replace(/^\./, '');
+  if (ext) return ext;
+  const mime = mimeType.toLowerCase();
+  if (mime.includes('mpeg')) return 'mp3';
+  if (mime.includes('mp4')) return 'm4a';
+  if (mime.includes('ogg')) return 'ogg';
+  if (mime.includes('wav')) return 'wav';
+  return null;
 }
 
 function buildLocalArtistIndex(db: SqliteDb): Map<string, string> {
@@ -339,16 +431,20 @@ async function checkExecutable(
 export class DiscoverService {
   private readonly cancelledImportIds = new Set<string>();
   private readonly streamFlight = new SingleFlight<CachedExternalStream | null>();
+  private readonly ingestFlight = new SingleFlight<string | null>();
   private binaryCache: { checkedAt: number; ytDlp: string | null; ffmpeg: string | null; ytDlpKey: string } | null = null;
   private readonly execFileFn: ExecFileRunner;
+  private readonly injectedLosslessProvider?: LosslessProviderAdapter | null;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: SqliteDb,
     private readonly scanner: LibraryScanner,
-    execFileFn?: ExecFileRunner
+    execFileFn?: ExecFileRunner,
+    losslessProvider?: LosslessProviderAdapter | null
   ) {
     this.execFileFn = execFileFn ?? ((file, args, options) => execFileAsync(file, args, options));
+    this.injectedLosslessProvider = losslessProvider;
     // Mark stale queued/running import jobs as failed on startup.
     const nowIso = new Date().toISOString();
     this.db
@@ -358,6 +454,27 @@ export class DiscoverService {
         WHERE status IN ('queued', 'running')
       `)
       .run(nowIso, nowIso);
+  }
+
+  getLosslessProvider(): LosslessProviderAdapter | null {
+    if (this.injectedLosslessProvider !== undefined) {
+      return this.injectedLosslessProvider && this.injectedLosslessProvider.isConfigured()
+        ? this.injectedLosslessProvider
+        : null;
+    }
+    const settings = getServerSettings(this.db, this.config);
+    if (settings.losslessProvider !== 'slskd') return null;
+    const provider = new SlskdLosslessProvider({
+      slskdUrl: settings.slskdUrl,
+      slskdApiKey: this.config.slskdApiKey,
+      slskdDownloadDir: settings.slskdDownloadDir,
+      timeoutMs: this.config.upstreamTimeoutMs,
+    });
+    return provider.isConfigured() ? provider : null;
+  }
+
+  isLosslessConfigured(): boolean {
+    return this.getLosslessProvider() !== null;
   }
 
   private getCache<T>(key: string): T | null {
@@ -453,7 +570,9 @@ export class DiscoverService {
     const settings = getServerSettings(this.db, this.config);
     const { ytDlp } = await this.detectBinaries();
     const importRoot = resolveImportRoot(this.db, this.config);
-    const importerAvailable = Boolean(ytDlp);
+    const lossless = this.getLosslessProvider();
+    const losslessExternalAvailable = lossless !== null;
+    const importerAvailable = Boolean(ytDlp) || losslessExternalAvailable;
     const importRootConfigured = Boolean(importRoot);
     const canImport =
       importRootConfigured && (importerAvailable || settings.allowPreviewImport);
@@ -461,11 +580,15 @@ export class DiscoverService {
     return {
       enabled: settings.discoverEnabled,
       providers: ['deezer', 'itunes'],
-      canFullStream: settings.discoverEnabled && importerAvailable,
+      canFullStream: settings.discoverEnabled && (Boolean(ytDlp) || losslessExternalAvailable),
       canPreviewStream: settings.discoverEnabled,
       canImport,
       importerAvailable,
       importRootConfigured,
+      flacOnlySearch: settings.flacOnlySearch,
+      autoPersistStreams: settings.autoPersistStreams && importRootConfigured,
+      losslessProviders: lossless ? [lossless.id] : [],
+      losslessExternalAvailable,
     };
   }
 
@@ -479,9 +602,7 @@ export class DiscoverService {
     this.setCache(key, meta, TRACK_META_TTL_MS);
   }
 
-  private cacheTrackListMetadata(
-    tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>
-  ): void {
+  private cacheTrackListMetadata(tracks: RawExternalTrack[]): void {
     for (const t of tracks) {
       this.cacheTrackMetadata(t.provider, t.externalId, {
         title: t.title,
@@ -489,6 +610,7 @@ export class DiscoverService {
         album: t.albumTitle || t.album,
         coverUrl: unwrapCoverUrl(t.coverUrl),
         previewUrl: null,
+        durationSec: t.durationSec > 0 ? t.durationSec : undefined,
       });
     }
   }
@@ -507,20 +629,38 @@ export class DiscoverService {
   }
 
   private decorateTracks(
-    rawTracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>,
+    rawTracks: RawExternalTrack[],
     canImport: boolean,
-    canFullStream = false
+    canFullStream = false,
+    losslessAvailable = false
   ): ExternalTrackDto[] {
     const localIdx = buildLocalTrackIndex(this.db);
+    const linkIdx = buildExternalLinkIndex(this.db);
     return rawTracks.map((t) => {
-      const key = `${normalizeKey(t.title)}::${normalizeKey(t.artistName)}`;
-      const localTrackId = localIdx.get(key) ?? null;
+      const linkMatch = linkIdx.get(`${t.provider}:${t.externalId}`);
+      const exactKey = `${normalizeKey(t.title)}::${normalizeKey(t.artistName)}`;
+      const dedupeKey = buildTrackDedupeKey(t.title, t.artistName);
+      const localMatch = linkMatch ?? localIdx.get(exactKey) ?? localIdx.get(dedupeKey) ?? null;
+      const isFlac = localMatch ? isFlacMimeOrPath(localMatch.mimeType, localMatch.relPath) : false;
+      const qualityTier: AudioQualityTier = localMatch
+        ? isFlac
+          ? 'lossless'
+          : 'lossy'
+        : losslessAvailable
+          ? 'unknown'
+          : canFullStream
+            ? 'lossy'
+            : 'preview';
       return {
         ...t,
-        isPreview: !canFullStream,
+        isPreview: localMatch ? false : !canFullStream,
         canImport,
-        inLibrary: localTrackId !== null,
-        localTrackId,
+        inLibrary: localMatch !== null,
+        localTrackId: localMatch?.id ?? null,
+        isLossless: isFlac,
+        qualityTier,
+        audioFormat: localMatch ? audioFormatFromMimeOrPath(localMatch.mimeType, localMatch.relPath) : null,
+        losslessAvailable: isFlac || losslessAvailable,
       };
     });
   }
@@ -539,7 +679,7 @@ export class DiscoverService {
     });
   }
 
-  private mapDeezerTrack(item: Record<string, unknown>): Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'> | null {
+  private mapDeezerTrack(item: Record<string, unknown>): RawExternalTrack | null {
     const id = item.id !== undefined ? String(item.id) : '';
     const title = typeof item.title === 'string' ? item.title.trim() : '';
     const artistObj = (item.artist ?? {}) as Record<string, unknown>;
@@ -571,7 +711,7 @@ export class DiscoverService {
     };
   }
 
-  private mapItunesTrack(item: Record<string, unknown>): Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'> | null {
+  private mapItunesTrack(item: Record<string, unknown>): RawExternalTrack | null {
     const id = item.trackId !== undefined ? String(item.trackId) : '';
     const title = typeof item.trackName === 'string' ? item.trackName.trim() : '';
     const artistName = typeof item.artistName === 'string' ? item.artistName.trim() : '';
@@ -619,7 +759,7 @@ export class DiscoverService {
     const caps = await this.getCapabilities();
     const cacheKey = `discover:search:${settings.discoverDefaultProvider}:${type}:${limit}:${normalizeKey(q)}`;
     const cached = this.getCache<{
-      tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>;
+      tracks: RawExternalTrack[];
       artists: Array<Omit<ExternalArtistDto, 'inLibrary' | 'localArtistId'>>;
       albums: ExternalAlbumDto[];
     }>(cacheKey);
@@ -627,13 +767,13 @@ export class DiscoverService {
     if (cached) {
       this.cacheTrackListMetadata(cached.tracks);
       return {
-        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream),
+        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable),
         artists: this.decorateArtists(cached.artists),
         albums: cached.albums,
       };
     }
 
-    const rawTracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>> = [];
+    const rawTracks: RawExternalTrack[] = [];
     const rawArtists: Array<Omit<ExternalArtistDto, 'inLibrary' | 'localArtistId'>> = [];
     const rawAlbums: ExternalAlbumDto[] = [];
 
@@ -795,7 +935,7 @@ export class DiscoverService {
     }
 
     return {
-      tracks: this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream),
+      tracks: this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable),
       artists: this.decorateArtists(rawArtists),
       albums: rawAlbums,
     };
@@ -810,13 +950,13 @@ export class DiscoverService {
     const cacheKey = `discover:trending:${settings.discoverDefaultProvider}:${limit}`;
     const cached = this.getCache<{
       provider: string;
-      tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>;
+      tracks: RawExternalTrack[];
     }>(cacheKey);
     if (cached) {
       this.cacheTrackListMetadata(cached.tracks);
       return {
         provider: cached.provider,
-        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream),
+        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable),
       };
     }
 
@@ -834,14 +974,14 @@ export class DiscoverService {
         if (tracks.length > 0) {
           this.setCache(cacheKey, { provider: 'deezer', tracks }, 30 * 60_000);
           this.cacheTrackListMetadata(tracks);
-          return { provider: 'deezer', tracks: this.decorateTracks(tracks, caps.canImport, caps.canFullStream) };
+          return { provider: 'deezer', tracks: this.decorateTracks(tracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable) };
         }
       } else {
         const res = await this.fetchJson<{
           feed?: { entry?: Array<Record<string, unknown>> };
         }>(`https://itunes.apple.com/us/rss/topsongs/limit=${encodeURIComponent(String(limit))}/json`);
         const entries = res?.feed?.entry ?? [];
-        const tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>> = [];
+        const tracks: RawExternalTrack[] = [];
         for (const entry of entries) {
           const idObj = (entry.id ?? {}) as { attributes?: Record<string, string> };
           const id = idObj.attributes?.['im:id'] ?? '';
@@ -876,7 +1016,7 @@ export class DiscoverService {
         if (tracks.length > 0) {
           this.setCache(cacheKey, { provider: 'itunes', tracks }, 30 * 60_000);
           this.cacheTrackListMetadata(tracks);
-          return { provider: 'itunes', tracks: this.decorateTracks(tracks, caps.canImport, caps.canFullStream) };
+          return { provider: 'itunes', tracks: this.decorateTracks(tracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable) };
         }
       }
     }
@@ -896,18 +1036,18 @@ export class DiscoverService {
     const caps = await this.getCapabilities();
     const cacheKey = `discover:related:${limit}:${normalizeKey(artist)}::${normalizeKey(track)}`;
     const cached = this.getCache<{
-      tracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>>;
+      tracks: RawExternalTrack[];
       artists: Array<Omit<ExternalArtistDto, 'inLibrary' | 'localArtistId'>>;
     }>(cacheKey);
     if (cached) {
       this.cacheTrackListMetadata(cached.tracks);
       return {
-        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream),
+        tracks: this.decorateTracks(cached.tracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable),
         artists: this.decorateArtists(cached.artists),
       };
     }
 
-    const rawTracks: Array<Omit<ExternalTrackDto, 'inLibrary' | 'localTrackId' | 'canImport'>> = [];
+    const rawTracks: RawExternalTrack[] = [];
     const rawArtists: Array<Omit<ExternalArtistDto, 'inLibrary' | 'localArtistId'>> = [];
 
     if (artist.trim()) {
@@ -986,7 +1126,7 @@ export class DiscoverService {
     }
 
     return {
-      tracks: this.decorateTracks(trimmedTracks, caps.canImport, caps.canFullStream),
+      tracks: this.decorateTracks(trimmedTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable),
       artists: this.decorateArtists(trimmedArtists),
     };
   }
@@ -1005,6 +1145,7 @@ export class DiscoverService {
     if (provider === 'deezer') {
       const data = await this.fetchJson<{
         title?: string;
+        duration?: number;
         preview?: string;
         artist?: { name?: string };
         album?: { title?: string; cover_xl?: string; cover_big?: string };
@@ -1017,6 +1158,7 @@ export class DiscoverService {
         album: data.album?.title?.trim() ?? '',
         coverUrl: data.album?.cover_xl ?? data.album?.cover_big ?? null,
         previewUrl: typeof data.preview === 'string' && data.preview.trim() ? data.preview.trim() : null,
+        durationSec: typeof data.duration === 'number' && Number.isFinite(data.duration) ? data.duration : undefined,
       };
       this.cacheTrackMetadata(provider, externalId, meta);
       return meta;
@@ -1042,6 +1184,317 @@ export class DiscoverService {
     };
     this.cacheTrackMetadata(provider, externalId, meta);
     return meta;
+  }
+
+  linkExternalToLocalTrack(
+    provider: DiscoverProvider,
+    externalId: string,
+    trackId: string,
+    qualityTier: AudioQualityTier,
+    isLossless: boolean
+  ): void {
+    const nowIso = new Date().toISOString();
+    this.db
+      .prepare(`
+        INSERT INTO external_track_links (provider, external_id, track_id, quality_tier, is_lossless, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(provider, external_id) DO UPDATE SET
+          track_id = excluded.track_id,
+          quality_tier = excluded.quality_tier,
+          is_lossless = excluded.is_lossless
+      `)
+      .run(provider, externalId, trackId, qualityTier, isLossless ? 1 : 0, nowIso);
+  }
+
+  async findLocalTrackForExternal(
+    provider: DiscoverProvider,
+    externalId: string,
+    metaHint?: { title?: string; artist?: string }
+  ): Promise<LocalTrackMatch | null> {
+    if (!EXTERNAL_ID_RE.test(externalId)) return null;
+
+    const linked = this.db
+      .prepare(`
+        SELECT t.id, t.rel_path, t.mime_type, t.content_etag, t.bitrate_kbps, t.sample_rate, r.path AS root_path
+        FROM external_track_links l
+        JOIN tracks t ON t.id = l.track_id AND t.is_available = 1
+        JOIN library_roots r ON r.id = t.root_id
+        WHERE l.provider = ? AND l.external_id = ?
+      `)
+      .get(provider, externalId) as
+      | {
+          id: string;
+          rel_path: string;
+          mime_type: string;
+          content_etag: string;
+          bitrate_kbps: number | null;
+          sample_rate: number | null;
+          root_path: string;
+        }
+      | undefined;
+
+    if (linked) {
+      const filePath = await resolveContainedFileAsync(linked.root_path, linked.rel_path);
+      if (filePath) {
+        const isFlac = isFlacMimeOrPath(linked.mime_type, linked.rel_path);
+        return {
+          trackId: linked.id,
+          filePath,
+          mimeType: linked.mime_type,
+          contentEtag: linked.content_etag,
+          isLossless: isFlac,
+          qualityTier: isFlac ? 'lossless' : 'lossy',
+          bitrateKbps: linked.bitrate_kbps,
+          sampleRate: linked.sample_rate,
+        };
+      }
+    }
+
+    const title = metaHint?.title?.trim() || '';
+    const artist = metaHint?.artist?.trim() || '';
+    let resolvedMeta: { title: string; artist: string } | null =
+      title && artist ? { title, artist } : null;
+    if (!resolvedMeta) {
+      const cachedMeta = this.getCache<CachedTrackMetadata>(`discover:track:${provider}:${externalId}`);
+      if (cachedMeta?.title && cachedMeta?.artist) {
+        resolvedMeta = { title: cachedMeta.title, artist: cachedMeta.artist };
+      }
+    }
+    if (!resolvedMeta) {
+      const fetched = await this.resolveTrackMetadata(provider, externalId);
+      if (fetched?.title && fetched?.artist) {
+        resolvedMeta = { title: fetched.title, artist: fetched.artist };
+      }
+    }
+    if (!resolvedMeta) return null;
+
+    const targetDedupe = buildTrackDedupeKey(resolvedMeta.title, resolvedMeta.artist);
+    const candidates = this.db
+      .prepare(`
+        SELECT t.id, t.title, t.artist_name, t.rel_path, t.mime_type, t.content_etag,
+               t.bitrate_kbps, t.sample_rate, r.path AS root_path
+        FROM tracks t
+        JOIN library_roots r ON r.id = t.root_id
+        WHERE t.is_available = 1
+      `)
+      .all() as Array<{
+      id: string;
+      title: string;
+      artist_name: string;
+      rel_path: string;
+      mime_type: string;
+      content_etag: string;
+      bitrate_kbps: number | null;
+      sample_rate: number | null;
+      root_path: string;
+    }>;
+
+    const matched = candidates
+      .filter((c) => buildTrackDedupeKey(c.title, c.artist_name) === targetDedupe)
+      .sort((a, b) => {
+        const aFlac = isFlacMimeOrPath(a.mime_type, a.rel_path) ? 1 : 0;
+        const bFlac = isFlacMimeOrPath(b.mime_type, b.rel_path) ? 1 : 0;
+        return bFlac - aFlac;
+      });
+
+    for (const hit of matched) {
+      const filePath = await resolveContainedFileAsync(hit.root_path, hit.rel_path);
+      if (filePath) {
+        const isFlac = isFlacMimeOrPath(hit.mime_type, hit.rel_path);
+        const tier: AudioQualityTier = isFlac ? 'lossless' : 'lossy';
+        this.linkExternalToLocalTrack(provider, externalId, hit.id, tier, isFlac);
+        return {
+          trackId: hit.id,
+          filePath,
+          mimeType: hit.mime_type,
+          contentEtag: hit.content_etag,
+          isLossless: isFlac,
+          qualityTier: tier,
+          bitrateKbps: hit.bitrate_kbps,
+          sampleRate: hit.sample_rate,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  async fetchExternalArtistDetail(provider: DiscoverProvider, externalId: string) {
+    if (!EXTERNAL_ID_RE.test(externalId)) return null;
+    const caps = await this.getCapabilities();
+    if (!caps.enabled) return null;
+
+    if (provider === 'deezer') {
+      const [artist, topRes, albumsRes] = await Promise.all([
+        this.fetchJson<Record<string, unknown>>(
+          `https://api.deezer.com/artist/${encodeURIComponent(externalId)}`
+        ),
+        this.fetchJson<{ data?: Array<Record<string, unknown>> }>(
+          `https://api.deezer.com/artist/${encodeURIComponent(externalId)}/top?limit=25`
+        ),
+        this.fetchJson<{ data?: Array<Record<string, unknown>> }>(
+          `https://api.deezer.com/artist/${encodeURIComponent(externalId)}/albums?limit=25`
+        ),
+      ]);
+      if (!artist || artist.error || typeof artist.name !== 'string') return null;
+      const rawTracks = (topRes?.data ?? [])
+        .map((item) => this.mapDeezerTrack(item))
+        .filter((x): x is RawExternalTrack => x !== null);
+      this.cacheTrackListMetadata(rawTracks);
+      const tracks = this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable);
+      const thumbUrl = wrapCoverUrl(
+        (artist.picture_xl as string | undefined) ??
+          (artist.picture_big as string | undefined) ??
+          (artist.picture_medium as string | undefined)
+      );
+      const albums = (albumsRes?.data ?? []).map((al) => ({
+        id: `ext:deezer:${String(al.id ?? '')}`,
+        isExternal: true as const,
+        provider: 'deezer' as const,
+        externalId: String(al.id ?? ''),
+        title: typeof al.title === 'string' ? al.title : 'Unknown Album',
+        albumArtist: artist.name as string,
+        albumArtistId: `ext:deezer:${externalId}`,
+        year: extractYear(typeof al.release_date === 'string' ? al.release_date : null),
+        coverHash: null,
+        coverUrl: wrapCoverUrl(
+          (al.cover_xl as string | undefined) ??
+            (al.cover_big as string | undefined) ??
+            (al.cover_medium as string | undefined)
+        ),
+        trackCount: typeof al.nb_tracks === 'number' ? al.nb_tracks : 0,
+        totalDurationSec: 0,
+        updatedAt: '',
+      }));
+      return {
+        id: `ext:deezer:${externalId}`,
+        isExternal: true as const,
+        provider: 'deezer' as const,
+        externalId,
+        name: artist.name,
+        bioEn: null,
+        bioRu: null,
+        bannerUrl: thumbUrl,
+        thumbUrl,
+        genre: null,
+        updatedAt: '',
+        coverHash: null,
+        albums,
+        tracks,
+      };
+    }
+
+    const res = await this.fetchJson<{ results?: Array<Record<string, unknown>> }>(
+      `https://itunes.apple.com/lookup?id=${encodeURIComponent(externalId)}&entity=song&limit=25`
+    );
+    const list = res?.results ?? [];
+    const artistRow = list.find((r) => r.wrapperType === 'artist');
+    if (!artistRow || typeof artistRow.artistName !== 'string') return null;
+    const rawTracks = list
+      .filter((r) => r.wrapperType === 'track')
+      .map((item) => this.mapItunesTrack(item))
+      .filter((x): x is RawExternalTrack => x !== null);
+    this.cacheTrackListMetadata(rawTracks);
+    const tracks = this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable);
+    return {
+      id: `ext:itunes:${externalId}`,
+      isExternal: true as const,
+      provider: 'itunes' as const,
+      externalId,
+      name: artistRow.artistName,
+      bioEn: null,
+      bioRu: null,
+      bannerUrl: null,
+      thumbUrl: null,
+      genre: typeof artistRow.primaryGenreName === 'string' ? artistRow.primaryGenreName : null,
+      updatedAt: '',
+      coverHash: null,
+      albums: [],
+      tracks,
+    };
+  }
+
+  async fetchExternalAlbumDetail(provider: DiscoverProvider, externalId: string) {
+    if (!EXTERNAL_ID_RE.test(externalId)) return null;
+    const caps = await this.getCapabilities();
+    if (!caps.enabled) return null;
+
+    if (provider === 'deezer') {
+      const al = await this.fetchJson<Record<string, unknown>>(
+        `https://api.deezer.com/album/${encodeURIComponent(externalId)}`
+      );
+      if (!al || al.error || typeof al.title !== 'string') return null;
+      const artistObj = (al.artist ?? {}) as Record<string, unknown>;
+      const artistName = typeof artistObj.name === 'string' ? artistObj.name : 'Unknown Artist';
+      const coverUrl = wrapCoverUrl(
+        (al.cover_xl as string | undefined) ??
+          (al.cover_big as string | undefined) ??
+          (al.cover_medium as string | undefined)
+      );
+      const tracksWrap = (al.tracks ?? {}) as { data?: Array<Record<string, unknown>> };
+      const rawTracks = (tracksWrap.data ?? [])
+        .map((t) =>
+          this.mapDeezerTrack({
+            ...t,
+            album: {
+              title: al.title,
+              cover_xl: al.cover_xl,
+              cover_big: al.cover_big,
+              cover_medium: al.cover_medium,
+            },
+          })
+        )
+        .filter((x): x is RawExternalTrack => x !== null);
+      this.cacheTrackListMetadata(rawTracks);
+      const tracks = this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable);
+      return {
+        id: `ext:deezer:${externalId}`,
+        isExternal: true as const,
+        provider: 'deezer' as const,
+        externalId,
+        title: al.title,
+        albumArtist: artistName,
+        albumArtistId: artistObj.id !== undefined ? `ext:deezer:${String(artistObj.id)}` : null,
+        year: extractYear(typeof al.release_date === 'string' ? al.release_date : null),
+        coverHash: null,
+        coverUrl,
+        trackCount: tracks.length,
+        totalDurationSec: tracks.reduce((sum, t) => sum + t.durationSec, 0),
+        updatedAt: '',
+        tracks,
+      };
+    }
+
+    const res = await this.fetchJson<{ results?: Array<Record<string, unknown>> }>(
+      `https://itunes.apple.com/lookup?id=${encodeURIComponent(externalId)}&entity=song`
+    );
+    const list = res?.results ?? [];
+    const col = list.find((r) => r.wrapperType === 'collection');
+    if (!col || typeof col.collectionName !== 'string') return null;
+    const rawTracks = list
+      .filter((r) => r.wrapperType === 'track')
+      .map((item) => this.mapItunesTrack(item))
+      .filter((x): x is RawExternalTrack => x !== null);
+    this.cacheTrackListMetadata(rawTracks);
+    const tracks = this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable);
+    return {
+      id: `ext:itunes:${externalId}`,
+      isExternal: true as const,
+      provider: 'itunes' as const,
+      externalId,
+      title: col.collectionName,
+      albumArtist: typeof col.artistName === 'string' ? col.artistName : 'Unknown Artist',
+      albumArtistId: col.artistId !== undefined ? `ext:itunes:${String(col.artistId)}` : null,
+      year: extractYear(typeof col.releaseDate === 'string' ? col.releaseDate : null),
+      coverHash: null,
+      coverUrl: wrapCoverUrl(
+        upgradeItunesArtwork(typeof col.artworkUrl100 === 'string' ? col.artworkUrl100 : null)
+      ),
+      trackCount: tracks.length,
+      totalDurationSec: tracks.reduce((sum, t) => sum + t.durationSec, 0),
+      updatedAt: '',
+      tracks,
+    };
   }
 
   private async tryReadCachedFullStream(
@@ -1072,11 +1525,29 @@ export class DiscoverService {
       }
       const now = new Date();
       fs.promises.utimes(filePath, now, now).catch(() => {});
+      let qualityTier: AudioQualityTier = meta.qualityTier ?? 'lossy';
+      let isLossless = meta.isLossless === true;
+      if (meta.isLossless === undefined) {
+        if (meta.ext.toLowerCase() === '.flac') {
+          const v = await verifyAudioFileQuality(filePath);
+          isLossless = v.isTrueFlac;
+          qualityTier = v.qualityTier;
+        } else {
+          isLossless = false;
+          qualityTier = 'lossy';
+        }
+      }
       return {
         filePath,
+        ext: meta.ext.toLowerCase(),
         contentType: meta.contentType,
         etag: meta.etag,
         sizeBytes: stat.size,
+        qualityTier,
+        isLossless,
+        bitrateKbps: meta.bitrateKbps ?? null,
+        sampleRate: meta.sampleRate ?? null,
+        bitDepth: meta.bitDepth ?? null,
       };
     } catch {
       return null;
@@ -1141,29 +1612,126 @@ export class DiscoverService {
 
   async resolveOrFetchFullStream(
     provider: DiscoverProvider,
-    externalId: string
+    externalId: string,
+    opts?: { requireFlac?: boolean }
   ): Promise<CachedExternalStream | null> {
     if (!EXTERNAL_ID_RE.test(externalId)) return null;
     const settings = getServerSettings(this.db, this.config);
     if (!settings.discoverEnabled) return null;
 
-    const { ytDlp, ffmpeg } = await this.detectBinaries();
-    if (!ytDlp) return null;
-
+    const requireFlac = Boolean(opts?.requireFlac);
     const key = `${provider}:${externalId}`;
     const hash = sha256Hex(key);
     const streamCacheDir = path.join(this.config.cacheDir, 'discover-streams');
     const ttlMs = this.config.discoverStreamCacheTtlHours * 60 * 60 * 1000;
 
     const cached = await this.tryReadCachedFullStream(streamCacheDir, hash, ttlMs);
-    if (cached) return cached;
+    if (cached && (!requireFlac || cached.isLossless)) {
+      return cached;
+    }
 
-    return this.streamFlight.run(key, async () => {
+    const losslessProvider = this.getLosslessProvider();
+    const { ytDlp, ffmpeg } = await this.detectBinaries();
+    if (requireFlac && !losslessProvider) return null;
+    if (!losslessProvider && !ytDlp) return null;
+
+    const flightKey = `${key}:${requireFlac ? 'flac' : 'any'}`;
+    return this.streamFlight.run(flightKey, async () => {
       const rechecked = await this.tryReadCachedFullStream(streamCacheDir, hash, ttlMs);
-      if (rechecked) return rechecked;
+      if (rechecked && (!requireFlac || rechecked.isLossless)) {
+        return rechecked;
+      }
 
       const meta = await this.resolveTrackMetadata(provider, externalId);
       if (!meta || !meta.title || !meta.artist) return null;
+
+      await fs.promises.mkdir(streamCacheDir, { recursive: true });
+
+      const saveStreamFile = async (
+        producedPath: string,
+        ext: string,
+        contentType: string,
+        qualityTier: AudioQualityTier,
+        isLossless: boolean,
+        bitrateKbps: number | null,
+        sampleRate: number | null,
+        bitDepth: number | null
+      ): Promise<CachedExternalStream> => {
+        const stat = await fs.promises.stat(producedPath);
+        const finalPath = path.join(streamCacheDir, `${hash}${ext}`);
+        const metaPath = path.join(streamCacheDir, `${hash}${STREAM_CACHE_META_SUFFIX}`);
+        const etag = `"disc-full-${hash}-${stat.size}"`;
+        const metaPayload: CachedStreamMetaFile = {
+          ext,
+          contentType,
+          etag,
+          createdAt: Date.now(),
+          qualityTier,
+          isLossless,
+          bitrateKbps,
+          sampleRate,
+          bitDepth,
+        };
+        await fs.promises.rename(producedPath, finalPath);
+        const tmpMetaPath = `${metaPath}.${generateId()}.tmp`;
+        await fs.promises.writeFile(tmpMetaPath, JSON.stringify(metaPayload));
+        await fs.promises.rename(tmpMetaPath, metaPath);
+        this.evictDiscoverStreamCache().catch(() => {});
+        return {
+          filePath: finalPath,
+          ext,
+          contentType,
+          etag,
+          sizeBytes: stat.size,
+          qualityTier,
+          isLossless,
+          bitrateKbps,
+          sampleRate,
+          bitDepth,
+        };
+      };
+
+      // Priority 1: configured true-lossless provider (e.g. slskd). Verify fLaC magic header + codec.
+      if (losslessProvider) {
+        const tmpFlac = path.join(streamCacheDir, `tmp-${hash}-${generateId()}.flac`);
+        try {
+          const candidates = await losslessProvider.searchFlac(
+            `${meta.artist} ${meta.title}`,
+            8,
+            meta.durationSec
+          );
+          for (const candidate of candidates.slice(0, 3)) {
+            const fetched = await losslessProvider.fetchFlac(candidate, tmpFlac);
+            if (!fetched) continue;
+            const verification = await verifyAudioFileQuality(fetched.filePath);
+            if (!verification.isTrueFlac) {
+              await fs.promises.rm(fetched.filePath, { force: true }).catch(() => {});
+              continue;
+            }
+            return await saveStreamFile(
+              fetched.filePath,
+              '.flac',
+              'audio/flac',
+              'lossless',
+              true,
+              verification.bitrateKbps,
+              verification.sampleRate,
+              verification.bitDepth
+            );
+          }
+        } catch (err) {
+          console.warn(`Lossless fetch failed for ${key}:`, (err as Error).message);
+        } finally {
+          await fs.promises.rm(tmpFlac, { force: true }).catch(() => {});
+        }
+      }
+
+      // Strict FLAC mode: NEVER fall back to lossy yt-dlp / YouTube audio.
+      if (requireFlac) {
+        return null;
+      }
+
+      if (!ytDlp) return null;
 
       const tmpPrefix = `tmp-${hash}-${generateId()}`;
       const cleanupTemps = async () => {
@@ -1180,7 +1748,6 @@ export class DiscoverService {
       };
 
       try {
-        await fs.promises.mkdir(streamCacheDir, { recursive: true });
         const outTemplate = path.join(streamCacheDir, `${tmpPrefix}.%(ext)s`);
         const args = [
           ...this.buildYtDlpBaseArgs(ffmpeg),
@@ -1212,30 +1779,20 @@ export class DiscoverService {
 
         const ext = path.extname(produced).toLowerCase() || '.m4a';
         const contentType = AUDIO_MIME_BY_EXT[ext] ?? 'audio/mp4';
-        const finalPath = path.join(streamCacheDir, `${hash}${ext}`);
-        const metaPath = path.join(streamCacheDir, `${hash}${STREAM_CACHE_META_SUFFIX}`);
-        const etag = `"disc-full-${hash}-${stat.size}"`;
-        const metaPayload: CachedStreamMetaFile = {
+        const verification = await verifyAudioFileQuality(producedPath);
+        const isTrueLossless = verification.isTrueFlac && ext === '.flac';
+        const stream = await saveStreamFile(
+          producedPath,
           ext,
           contentType,
-          etag,
-          createdAt: Date.now(),
-        };
-
-        await fs.promises.rename(producedPath, finalPath);
-        const tmpMetaPath = `${metaPath}.${generateId()}.tmp`;
-        await fs.promises.writeFile(tmpMetaPath, JSON.stringify(metaPayload));
-        await fs.promises.rename(tmpMetaPath, metaPath);
+          isTrueLossless ? 'lossless' : 'lossy',
+          isTrueLossless,
+          verification.bitrateKbps,
+          verification.sampleRate,
+          verification.bitDepth
+        );
         await cleanupTemps();
-
-        this.evictDiscoverStreamCache().catch(() => {});
-
-        return {
-          filePath: finalPath,
-          contentType,
-          etag,
-          sizeBytes: stat.size,
-        };
+        return stream;
       } catch (err) {
         await cleanupTemps();
         console.warn(`Full stream fetch failed for ${key}:`, (err as Error).message);
@@ -1355,6 +1912,310 @@ export class DiscoverService {
     return { filePath: imgPath, contentType: rawCt, etag: `"disc-${hash}"` };
   }
 
+  private async writeRetaggedCopy(
+    sourcePath: string,
+    destPath: string,
+    meta: { title: string; artist: string; album?: string; coverUrl?: string | null },
+    ffmpeg: string | null
+  ): Promise<void> {
+    const ext = path.extname(destPath) || '.m4a';
+    const tmpOut = `${destPath}.${generateId()}.tmp${ext}`;
+    try {
+      await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
+      if (ffmpeg) {
+        let coverFile: string | null = null;
+        const rawCoverUrl = unwrapCoverUrl(meta.coverUrl);
+        if (rawCoverUrl) {
+          try {
+            const cachedCover = await this.fetchAndCacheCover(rawCoverUrl);
+            coverFile = cachedCover.filePath;
+          } catch {
+            coverFile = null;
+          }
+        }
+
+        const runRetag = async (withCover: boolean) => {
+          const ffArgs = ['-y', '-i', sourcePath];
+          if (withCover && coverFile) {
+            ffArgs.push(
+              '-i',
+              coverFile,
+              '-map',
+              '0:a',
+              '-map',
+              '1:v',
+              '-c:a',
+              'copy',
+              '-c:v',
+              'mjpeg',
+              '-disposition:v',
+              'attached_pic'
+            );
+          } else {
+            ffArgs.push('-c:a', 'copy');
+          }
+          ffArgs.push('-metadata', `title=${meta.title}`, '-metadata', `artist=${meta.artist}`);
+          if (meta.album) ffArgs.push('-metadata', `album=${meta.album}`);
+          ffArgs.push(tmpOut);
+          await this.execFileFn(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
+          const stat = await fs.promises.stat(tmpOut);
+          return stat.isFile() && stat.size > 0;
+        };
+
+        let ok = false;
+        try {
+          if (coverFile) {
+            ok = await runRetag(true);
+          }
+        } catch {
+          ok = false;
+        }
+        if (!ok) {
+          await fs.promises.rm(tmpOut, { force: true }).catch(() => {});
+          try {
+            ok = await runRetag(false);
+          } catch {
+            ok = false;
+          }
+        }
+        if (ok) {
+          await fs.promises.rename(tmpOut, destPath);
+          return;
+        }
+      }
+
+      await fs.promises.copyFile(sourcePath, tmpOut);
+      await fs.promises.rename(tmpOut, destPath);
+    } finally {
+      await fs.promises.rm(tmpOut, { force: true }).catch(() => {});
+    }
+  }
+
+  private async persistCachedStreamToLibrary(
+    userId: string,
+    provider: DiscoverProvider,
+    externalId: string,
+    stream: CachedExternalStream,
+    metaHint?: { title?: string; artist?: string; album?: string; coverUrl?: string },
+    existingJobId?: string
+  ): Promise<string | null> {
+    const flightKey = `${provider}:${externalId}`;
+    return this.ingestFlight.run(flightKey, async () => {
+      const existingLocal = await this.findLocalTrackForExternal(provider, externalId, metaHint);
+      if (existingLocal && (!stream.isLossless || existingLocal.isLossless)) {
+        if (existingJobId) {
+          this.updateImportJob(existingJobId, {
+            status: 'completed',
+            progress: 1,
+            mode: 'full',
+            localTrackId: existingLocal.trackId,
+            finishedAt: new Date().toISOString(),
+          });
+        }
+        return existingLocal.trackId;
+      }
+
+      const importRoot = resolveImportRoot(this.db, this.config);
+      if (!importRoot) {
+        if (existingJobId) {
+          this.updateImportJob(existingJobId, {
+            status: 'failed',
+            error: 'No enabled library root configured for imports.',
+            finishedAt: new Date().toISOString(),
+          });
+        }
+        return null;
+      }
+
+      let meta = await this.resolveTrackMetadata(provider, externalId);
+      const title = metaHint?.title?.trim() || meta?.title || externalId;
+      const artist = metaHint?.artist?.trim() || meta?.artist || 'Unknown Artist';
+      const album = metaHint?.album?.trim() || meta?.album || '';
+      const coverUrl = metaHint?.coverUrl || meta?.coverUrl || null;
+
+      let jobId = existingJobId;
+      if (!jobId) {
+        jobId = generateId();
+        const nowIso = new Date().toISOString();
+        this.db
+          .prepare(`
+            INSERT INTO import_jobs (
+              id, user_id, provider, external_id, title, artist, album, cover_url,
+              status, progress, mode, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 0.5, 'full', ?, ?)
+          `)
+          .run(jobId, userId, provider, externalId, title, artist, album || null, coverUrl, nowIso, nowIso);
+      } else {
+        this.updateImportJob(jobId, { status: 'running', progress: 0.5, mode: 'full' });
+      }
+
+      try {
+        const rootReal = await fs.promises.realpath(importRoot.path);
+        const safeArtist = sanitizePathSegment(artist, 'Unknown Artist', 80);
+        const safeTitle = sanitizePathSegment(title, 'Track', 100);
+        const destDir = path.join(rootReal, 'Imports', safeArtist);
+        const resolvedDestDir = path.resolve(destDir);
+        if (!resolvedDestDir.startsWith(rootReal + path.sep)) {
+          throw new Error('Import destination escaped library root');
+        }
+
+        const ext = stream.ext || path.extname(stream.filePath).toLowerCase() || '.m4a';
+        let finalPath = path.join(resolvedDestDir, `${safeTitle}${ext}`);
+        if (fs.existsSync(finalPath)) {
+          const relExisting = path.relative(rootReal, finalPath).split(path.sep).join('/');
+          const existingRow = this.db
+            .prepare('SELECT id FROM tracks WHERE root_id = ? AND rel_path = ? AND is_available = 1')
+            .get(importRoot.id, relExisting) as { id: string } | undefined;
+          if (existingRow) {
+            this.linkExternalToLocalTrack(provider, externalId, existingRow.id, stream.qualityTier, stream.isLossless);
+            this.updateImportJob(jobId, {
+              status: 'completed',
+              progress: 1,
+              mode: 'full',
+              localTrackId: existingRow.id,
+              finishedAt: new Date().toISOString(),
+            });
+            return existingRow.id;
+          }
+          finalPath = path.join(resolvedDestDir, `${safeTitle} [${externalId.slice(0, 12)}]${ext}`);
+        }
+
+        const { ffmpeg } = await this.detectBinaries();
+        await this.writeRetaggedCopy(stream.filePath, finalPath, { title, artist, album, coverUrl }, ffmpeg);
+
+        this.updateImportJob(jobId, { progress: 0.85 });
+        const trackId = await this.scanner.indexSingleFile(importRoot.id, finalPath, {
+          title,
+          artist,
+          album: album || undefined,
+        });
+        if (!trackId) {
+          throw new Error('Failed to index persisted audio file');
+        }
+
+        this.linkExternalToLocalTrack(provider, externalId, trackId, stream.qualityTier, stream.isLossless);
+        this.updateImportJob(jobId, {
+          status: 'completed',
+          progress: 1,
+          mode: 'full',
+          localTrackId: trackId,
+          finishedAt: new Date().toISOString(),
+        });
+        return trackId;
+      } catch (err) {
+        this.updateImportJob(jobId, {
+          status: 'failed',
+          error: (err as Error).message || 'Auto-persist failed',
+          finishedAt: new Date().toISOString(),
+        });
+        throw err;
+      }
+    });
+  }
+
+  enqueueAutoPersist(
+    userId: string,
+    provider: DiscoverProvider,
+    externalId: string,
+    stream: CachedExternalStream,
+    metaHint?: { title?: string; artist?: string; album?: string; coverUrl?: string }
+  ): 'queued' | 'skipped' {
+    const settings = getServerSettings(this.db, this.config);
+    if (!settings.autoPersistStreams) return 'skipped';
+    if (!resolveImportRoot(this.db, this.config)) return 'skipped';
+    this.persistCachedStreamToLibrary(userId, provider, externalId, stream, metaHint).catch((err) => {
+      console.warn(`Background auto-persist failed for ${provider}:${externalId}:`, (err as Error).message);
+    });
+    return 'queued';
+  }
+
+  async resolveExternalToLocalTrack(
+    userId: string,
+    payload: {
+      provider: DiscoverProvider;
+      externalId: string;
+      title?: string;
+      artist?: string;
+      album?: string;
+      coverUrl?: string;
+      requireFlac?: boolean;
+    }
+  ): Promise<
+    | { ok: true; localTrackId: string; existed: boolean; quality: 'flac' | 'lossy' | 'preview' }
+    | { ok: false; code: 'NOT_FOUND' | 'LOSSLESS_SOURCE_UNAVAILABLE' | 'IMPORTER_UNAVAILABLE' | 'IMPORT_ROOT_UNCONFIGURED'; message: string }
+  > {
+    const existing = await this.findLocalTrackForExternal(payload.provider, payload.externalId, payload);
+    if (existing && (!payload.requireFlac || existing.isLossless)) {
+      return {
+        ok: true,
+        localTrackId: existing.trackId,
+        existed: true,
+        quality: existing.isLossless ? 'flac' : 'lossy',
+      };
+    }
+
+    const importRoot = resolveImportRoot(this.db, this.config);
+    if (!importRoot) {
+      return {
+        ok: false,
+        code: 'IMPORT_ROOT_UNCONFIGURED',
+        message: 'No enabled library root is configured for persisting tracks.',
+      };
+    }
+
+    const lossless = this.getLosslessProvider();
+    const { ytDlp } = await this.detectBinaries();
+    if (payload.requireFlac && !lossless) {
+      return {
+        ok: false,
+        code: 'LOSSLESS_SOURCE_UNAVAILABLE',
+        message: 'Strict FLAC mode is active, but no lossless external source is configured.',
+      };
+    }
+    if (!lossless && !ytDlp) {
+      return {
+        ok: false,
+        code: 'IMPORTER_UNAVAILABLE',
+        message: 'Full-length stream fetcher is not available on this server.',
+      };
+    }
+
+    const cachedStream = await this.resolveOrFetchFullStream(payload.provider, payload.externalId, {
+      requireFlac: payload.requireFlac,
+    });
+    if (!cachedStream) {
+      return {
+        ok: false,
+        code: payload.requireFlac ? 'LOSSLESS_SOURCE_UNAVAILABLE' : 'NOT_FOUND',
+        message: payload.requireFlac
+          ? 'No verified lossless FLAC source found for this track.'
+          : 'Could not resolve a full-length audio stream for this track.',
+      };
+    }
+
+    const localTrackId = await this.persistCachedStreamToLibrary(
+      userId,
+      payload.provider,
+      payload.externalId,
+      cachedStream,
+      payload
+    );
+    if (!localTrackId) {
+      return {
+        ok: false,
+        code: 'NOT_FOUND',
+        message: 'Track could not be persisted into the library.',
+      };
+    }
+
+    return {
+      ok: true,
+      localTrackId,
+      existed: false,
+      quality: cachedStream.isLossless ? 'flac' : 'lossy',
+    };
+  }
+
   enqueueImport(
     userId: string,
     payload: {
@@ -1389,7 +2250,7 @@ export class DiscoverService {
         nowIso
       );
 
-    void this.runImportJob(id, payload);
+    void this.runImportJob(id, userId, payload);
     return this.db.prepare('SELECT * FROM import_jobs WHERE id = ?').get(id) as ImportJobRow;
   }
 
@@ -1453,6 +2314,7 @@ export class DiscoverService {
 
   private async runImportJob(
     jobId: string,
+    userId: string,
     payload: {
       provider: DiscoverProvider;
       externalId: string;
@@ -1488,6 +2350,23 @@ export class DiscoverService {
         return;
       }
       importRootPath = importRoot.path;
+
+      // Reuse already-cached full stream file (e.g. from playback) to avoid double downloading.
+      const keyHash = sha256Hex(`${payload.provider}:${payload.externalId}`);
+      const streamCacheDir = path.join(this.config.cacheDir, 'discover-streams');
+      const ttlMs = this.config.discoverStreamCacheTtlHours * 60 * 60 * 1000;
+      const cachedFull = await this.tryReadCachedFullStream(streamCacheDir, keyHash, ttlMs);
+      if (cachedFull) {
+        await this.persistCachedStreamToLibrary(
+          userId,
+          payload.provider,
+          payload.externalId,
+          cachedFull,
+          payload,
+          jobId
+        );
+        return;
+      }
 
       const rootReal = await fs.promises.realpath(importRoot.path);
       const safeArtist = sanitizePathSegment(payload.artist, 'Unknown Artist', 80);
@@ -1684,25 +2563,28 @@ export class DiscoverService {
 
       this.updateImportJob(jobId, { progress: 0.85, mode });
 
-      // Trigger incremental scan on import root and link the newly scanned track.
-      if (this.scanner.active) {
-        await this.scanner.waitForIdle(20_000);
-      }
-      if (!this.scanner.active) {
-        this.scanner.enqueue(importRoot.id, false);
-        await this.scanner.waitForIdle(20_000);
-      }
+      const trackId = await this.scanner.indexSingleFile(importRoot.id, finalPath, {
+        title: mode === 'preview' ? `${payload.title} (Preview)` : payload.title,
+        artist: payload.artist,
+        album: payload.album,
+      });
 
-      const relPath = path.relative(rootReal, finalPath).split(path.sep).join('/');
-      const linked = this.db
-        .prepare('SELECT id FROM tracks WHERE root_id = ? AND rel_path = ?')
-        .get(importRoot.id, relPath) as { id: string } | undefined;
+      if (trackId && mode === 'full') {
+        const quality = await verifyAudioFileQuality(finalPath);
+        this.linkExternalToLocalTrack(
+          payload.provider,
+          payload.externalId,
+          trackId,
+          quality.isTrueFlac ? 'lossless' : 'lossy',
+          quality.isTrueFlac
+        );
+      }
 
       this.updateImportJob(jobId, {
         status: 'completed',
         progress: 1,
         mode,
-        localTrackId: linked?.id ?? null,
+        localTrackId: trackId,
         finishedAt: new Date().toISOString(),
       });
     } catch (err) {

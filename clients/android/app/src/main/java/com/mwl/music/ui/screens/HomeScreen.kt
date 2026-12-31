@@ -24,12 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,7 +52,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mwl.music.data.MixCardDto
 import com.mwl.music.data.TrackDto
-import com.mwl.music.ui.components.BadgeChip
 import com.mwl.music.ui.components.EmptyState
 import com.mwl.music.ui.components.ErrorState
 import com.mwl.music.ui.components.LoadingState
@@ -70,8 +67,7 @@ import com.mwl.music.ui.viewmodel.MainViewModel
 private enum class HomeFilter {
     ALL,
     MUSIC,
-    MIXES,
-    ONLINE
+    MIXES
 }
 
 private sealed interface QuickAccessItem {
@@ -104,25 +100,39 @@ fun HomeScreen(
     val pinnedIds by viewModel.pinnedTrackIds.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val session by viewModel.session.collectAsStateWithLifecycle()
-    val searchState by viewModel.searchState.collectAsStateWithLifecycle()
 
     var selectedFilter by rememberSaveable { mutableStateOf(HomeFilter.ALL) }
     val currentTrackId = playbackState.currentTrack?.resolvedId
 
     val data = homeState.data
-    val discoverOnlineTracks = remember(data?.discoverOnline, settings.includeExternalRecs) {
+    val unifiedRecommendedTracks = remember(data?.recommendedTracks, data?.discoverOnline, settings.includeExternalRecs) {
+        val base = data?.recommendedTracks.orEmpty()
+        val extra = if (settings.includeExternalRecs) {
+            data?.discoverOnline?.map { it.toTrackDto() }.orEmpty()
+        } else {
+            emptyList()
+        }
+        val seenKeys = LinkedHashSet<String>()
+        buildList {
+            for (track in base + extra) {
+                val idKey = track.resolvedId.takeIf { it.isNotBlank() }?.let { "id:$it" }
+                val metaKey = "meta:${track.title.trim().lowercase()}|${track.artistName.trim().lowercase()}"
+                if (idKey != null && seenKeys.contains(idKey)) continue
+                if (metaKey != "meta:|" && seenKeys.contains(metaKey)) continue
+                if (idKey != null) seenKeys.add(idKey)
+                if (metaKey != "meta:|") seenKeys.add(metaKey)
+                add(track)
+            }
+        }
+    }
+    val trendingCatalogTracks = remember(data?.discoverOnline, settings.includeExternalRecs) {
         if (settings.includeExternalRecs) {
             data?.discoverOnline?.map { it.toTrackDto() }.orEmpty()
         } else {
             emptyList()
         }
     }
-    val showOnlineChip = settings.includeExternalRecs && discoverOnlineTracks.isNotEmpty()
-    val activeFilter = if (selectedFilter == HomeFilter.ONLINE && !showOnlineChip) {
-        HomeFilter.ALL
-    } else {
-        selectedFilter
-    }
+    val activeFilter = selectedFilter
 
     val username = session?.username.orEmpty()
     val avatarInitial = remember(username) {
@@ -163,10 +173,9 @@ fun HomeScreen(
                     data.quickPicks.isEmpty() &&
                         data.recentlyPlayed.isEmpty() &&
                         data.madeForYou.isEmpty() &&
-                        data.recommendedTracks.isEmpty() &&
+                        unifiedRecommendedTracks.isEmpty() &&
                         data.becauseYouListenedTo?.tracks.isNullOrEmpty() &&
-                        data.topArtists.isEmpty() &&
-                        discoverOnlineTracks.isEmpty()
+                        data.topArtists.isEmpty()
                     )
 
                 LazyColumn(
@@ -225,14 +234,11 @@ fun HomeScreen(
                                 }
                             }
 
-                            val pills = buildList {
-                                add(HomeFilter.ALL to strings.homeFilterAll)
-                                add(HomeFilter.MUSIC to strings.homeFilterMusic)
-                                add(HomeFilter.MIXES to strings.homeFilterMixes)
-                                if (showOnlineChip) {
-                                    add(HomeFilter.ONLINE to strings.homeFilterOnline)
-                                }
-                            }
+                            val pills = listOf(
+                                HomeFilter.ALL to strings.homeFilterAll,
+                                HomeFilter.MUSIC to strings.homeFilterMusic,
+                                HomeFilter.MIXES to strings.homeFilterMixes
+                            )
 
                             LazyRow(
                                 modifier = Modifier.weight(1f),
@@ -317,8 +323,8 @@ fun HomeScreen(
                             )
                         }
                     } else {
-                        // 2-Column Quick-Access Grid (ALL, MUSIC, MIXES)
-                        if (activeFilter != HomeFilter.ONLINE) {
+                        // 2-Column Quick-Access Grid
+                        run {
                             val quickItems = buildList<QuickAccessItem> {
                                 if (activeFilter != HomeFilter.MIXES) {
                                     add(QuickAccessItem.Liked)
@@ -426,7 +432,6 @@ fun HomeScreen(
                                                     title = track.title.ifBlank { strings.untitledTrack },
                                                     subtitle = track.artistName.ifBlank { strings.unknownArtist },
                                                     imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                                    badge = if (track.isPreview) strings.previewBadge else null,
                                                     onClick = {
                                                         viewModel.playTracks(data.recentlyPlayed, index, "recently_played")
                                                     },
@@ -495,12 +500,12 @@ fun HomeScreen(
                                     }
                                 }
 
-                                if (data.recommendedTracks.isNotEmpty()) {
+                                if (unifiedRecommendedTracks.isNotEmpty()) {
                                     item(key = "header_recommended") {
                                         SectionHeader(title = strings.recommendedTracks)
                                     }
                                     itemsIndexed(
-                                        items = data.recommendedTracks.take(15),
+                                        items = unifiedRecommendedTracks.take(15),
                                         key = { index, track -> "rec_${index}_${track.resolvedId}" }
                                     ) { index, track ->
                                         TrackListItem(
@@ -509,41 +514,32 @@ fun HomeScreen(
                                             isCurrent = track.resolvedId == currentTrackId,
                                             isPlaying = playbackState.isPlaying,
                                             isPinned = pinnedIds.contains(track.resolvedId),
-                                            onClick = { viewModel.playTracks(data.recommendedTracks, index, "recommended") },
+                                            onClick = { viewModel.playTracks(unifiedRecommendedTracks, index, "recommended") },
                                             onToggleLike = { viewModel.toggleLike(track) },
                                             onMoreClick = { viewModel.openTrackActions(track) }
                                         )
                                     }
                                 }
 
-                                if (discoverOnlineTracks.isNotEmpty()) {
-                                    item(key = "header_discover_online") {
-                                        SectionHeader(
-                                            title = strings.discoverOnline,
-                                            actionLabel = strings.seeAll,
-                                            onAction = { selectedFilter = HomeFilter.ONLINE }
-                                        )
+                                if (trendingCatalogTracks.isNotEmpty()) {
+                                    item(key = "header_trending_catalog") {
+                                        SectionHeader(title = strings.trendingTitle)
                                     }
-                                    item(key = "row_discover_online") {
+                                    item(key = "row_trending_catalog") {
                                         LazyRow(
                                             contentPadding = PaddingValues(horizontal = 10.dp),
                                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             itemsIndexed(
-                                                items = discoverOnlineTracks,
+                                                items = trendingCatalogTracks,
                                                 key = { index, track -> "disc_${index}_${track.resolvedId}" }
                                             ) { index, track ->
                                                 MediaCard(
                                                     title = track.title.ifBlank { strings.untitledTrack },
                                                     subtitle = track.artistName.ifBlank { strings.unknownArtist },
                                                     imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                                    badge = when {
-                                                        track.inLibrary -> strings.inLibraryBadge
-                                                        track.isPreview -> strings.previewBadge
-                                                        else -> strings.onlineBadge
-                                                    },
                                                     onClick = {
-                                                        viewModel.playTracks(discoverOnlineTracks, index, "discover_online")
+                                                        viewModel.playTracks(trendingCatalogTracks, index, "trending")
                                                     },
                                                     modifier = Modifier.width(156.dp)
                                                 )
@@ -575,7 +571,6 @@ fun HomeScreen(
                                                     title = track.title.ifBlank { strings.untitledTrack },
                                                     subtitle = track.artistName.ifBlank { strings.unknownArtist },
                                                     imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                                    badge = if (track.isPreview) strings.previewBadge else null,
                                                     onClick = {
                                                         viewModel.playTracks(data.recentlyPlayed, index, "recently_played")
                                                     },
@@ -644,12 +639,12 @@ fun HomeScreen(
                                     }
                                 }
 
-                                if (data.recommendedTracks.isNotEmpty()) {
+                                if (unifiedRecommendedTracks.isNotEmpty()) {
                                     item(key = "m_header_recommended") {
                                         SectionHeader(title = strings.recommendedTracks)
                                     }
                                     itemsIndexed(
-                                        items = data.recommendedTracks,
+                                        items = unifiedRecommendedTracks,
                                         key = { index, track -> "m_rec_${index}_${track.resolvedId}" }
                                     ) { index, track ->
                                         TrackListItem(
@@ -658,7 +653,7 @@ fun HomeScreen(
                                             isCurrent = track.resolvedId == currentTrackId,
                                             isPlaying = playbackState.isPlaying,
                                             isPinned = pinnedIds.contains(track.resolvedId),
-                                            onClick = { viewModel.playTracks(data.recommendedTracks, index, "recommended") },
+                                            onClick = { viewModel.playTracks(unifiedRecommendedTracks, index, "recommended") },
                                             onToggleLike = { viewModel.toggleLike(track) },
                                             onMoreClick = { viewModel.openTrackActions(track) }
                                         )
@@ -735,50 +730,6 @@ fun HomeScreen(
                                             subtitle = strings.homeEmptySubtitle
                                         )
                                     }
-                                }
-                            }
-
-                            HomeFilter.ONLINE -> {
-                                item(key = "on_header_discover") {
-                                    SectionHeader(title = strings.discoverOnline)
-                                }
-                                itemsIndexed(
-                                    items = discoverOnlineTracks,
-                                    key = { index, track -> "on_disc_${index}_${track.resolvedId}" }
-                                ) { index, track ->
-                                    val canImport = searchState.capabilities?.canImport != false && track.canImport
-                                    TrackListItem(
-                                        track = track,
-                                        imageUrl = viewModel.resolveTrackCoverUrl(track, "thumb"),
-                                        isCurrent = track.resolvedId == currentTrackId,
-                                        isPlaying = playbackState.isPlaying,
-                                        onClick = {
-                                            viewModel.playTracks(discoverOnlineTracks, index, "discover_online")
-                                        },
-                                        onMoreClick = { viewModel.openTrackActions(track) },
-                                        trailingContent = {
-                                            when {
-                                                track.inLibrary -> {
-                                                    BadgeChip(
-                                                        text = strings.inLibraryBadge,
-                                                        backgroundColor = extendedColors.offlineBadgeBg,
-                                                        contentColor = extendedColors.offlineBadgeContent,
-                                                        modifier = Modifier.padding(end = 4.dp)
-                                                    )
-                                                }
-                                                canImport -> {
-                                                    IconButton(onClick = { viewModel.importExternalTrack(track) }) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.LibraryAdd,
-                                                            contentDescription = strings.importToLibrary,
-                                                            tint = colorScheme.primary,
-                                                            modifier = Modifier.size(22.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    )
                                 }
                             }
                         }

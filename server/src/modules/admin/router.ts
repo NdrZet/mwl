@@ -1222,7 +1222,10 @@ export function createAdminRouter(
   router.get(
     '/settings',
     asyncHandler(async (_req, res) => {
-      res.json(getServerSettings(db, config));
+      res.json({
+        ...getServerSettings(db, config),
+        slskdApiKeyConfigured: Boolean(config.slskdApiKey),
+      });
     })
   );
 
@@ -1238,7 +1241,10 @@ export function createAdminRouter(
       }
       const updated = updateServerSettings(db, config, patch);
       recordAuditLog(db, req.user!, 'settings.update', 'server_settings', null, patch as Record<string, unknown>);
-      res.json(updated);
+      res.json({
+        ...updated,
+        slskdApiKeyConfigured: Boolean(config.slskdApiKey),
+      });
     })
   );
 

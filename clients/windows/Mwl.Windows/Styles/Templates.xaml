@@ -67,22 +67,6 @@
                         TextTrimming="CharacterEllipsis" />
                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
                         <Border
-                            Background="{ThemeResource FluentPreviewBadgeBrush}"
-                            CornerRadius="3"
-                            Padding="4,1"
-                            VerticalAlignment="Center"
-                            Visibility="{Binding PreviewBadgeVisibility}">
-                            <TextBlock Text="{Binding PreviewBadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="{ThemeResource FluentPreviewBadgeTextBrush}" />
-                        </Border>
-                        <Border
-                            Background="{ThemeResource FluentOnlineBadgeBrush}"
-                            CornerRadius="3"
-                            Padding="4,1"
-                            VerticalAlignment="Center"
-                            Visibility="{Binding OnlineBadgeVisibility}">
-                            <TextBlock Text="{Binding OnlineBadgeText}" FontSize="9.5" FontWeight="Bold" Foreground="{ThemeResource FluentOnlineBadgeTextBrush}" />
-                        </Border>
-                        <Border
                             Background="{ThemeResource FluentNeutralBadgeBrush}"
                             CornerRadius="3"
                             Padding="4,1"
@@ -121,27 +105,18 @@
                 Margin="0,0,10,0"
                 TextTrimming="CharacterEllipsis" />
 
-            <!-- Like / Import -->
-            <Grid Grid.Column="5" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <Button
-                    Style="{StaticResource FluentGhostIconButtonStyle}"
-                    Width="28"
-                    Height="28"
-                    Command="{Binding ToggleLikeCommand}"
-                    Visibility="{Binding LocalActionsVisibility}"
-                    ToolTipService.ToolTip="{Binding LikeTooltip}">
-                    <FontIcon Glyph="{Binding LikeGlyph}" FontSize="13.5" Foreground="{Binding LikeBrush}" />
-                </Button>
-                <Button
-                    Style="{StaticResource FluentGhostIconButtonStyle}"
-                    Width="28"
-                    Height="28"
-                    Command="{Binding ImportCommand}"
-                    Visibility="{Binding ImportActionVisibility}"
-                    ToolTipService.ToolTip="{Binding ImportTooltip}">
-                    <FontIcon Glyph="&#xE896;" FontSize="13.5" Foreground="{ThemeResource FluentOnlineBadgeTextBrush}" />
-                </Button>
-            </Grid>
+            <!-- Like -->
+            <Button
+                Grid.Column="5"
+                Style="{StaticResource FluentGhostIconButtonStyle}"
+                Width="28"
+                Height="28"
+                HorizontalAlignment="Center"
+                VerticalAlignment="Center"
+                Command="{Binding ToggleLikeCommand}"
+                ToolTipService.ToolTip="{Binding LikeTooltip}">
+                <FontIcon Glyph="{Binding LikeGlyph}" FontSize="13.5" Foreground="{Binding LikeBrush}" />
+            </Button>
 
             <!-- Offline Pin -->
             <Button
@@ -405,12 +380,7 @@
                 </Grid>
             </Border>
             <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-                <StackPanel Orientation="Horizontal" Spacing="5">
-                    <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold" Foreground="{Binding TitleBrush}" TextTrimming="CharacterEllipsis" MaxWidth="200" />
-                    <Border Background="{ThemeResource FluentPreviewBadgeBrush}" CornerRadius="3" Padding="3,0" Visibility="{Binding PreviewBadgeVisibility}" VerticalAlignment="Center">
-                        <TextBlock Text="30s" FontSize="9" FontWeight="Bold" Foreground="{ThemeResource FluentPreviewBadgeTextBrush}" />
-                    </Border>
-                </StackPanel>
+                <TextBlock Text="{Binding Title}" FontSize="13.5" FontWeight="SemiBold" Foreground="{Binding TitleBrush}" TextTrimming="CharacterEllipsis" MaxWidth="210" />
                 <TextBlock Text="{Binding ArtistName}" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis" />
             </StackPanel>
             <TextBlock Grid.Column="2" Text="{Binding DurationDisplay}" FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center" Margin="0,0,2,0" />

@@ -89,8 +89,6 @@
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" MinWidth="40" />
                             <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition x:Name="SearchDividerCol" Width="Auto" />
-                            <ColumnDefinition x:Name="SearchDiscoverCol" Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <FontIcon Grid.Column="0" Glyph="&#xE721;" FontSize="15" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
                         <TextBox
@@ -110,17 +108,6 @@
                             Visibility="Collapsed"
                             Click="OnSearchClearClick">
                             <FontIcon Glyph="&#xE711;" FontSize="11" />
-                        </Button>
-                        <Rectangle x:Name="SearchDiscoverDivider" Grid.Column="3" Width="1" Height="20" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" VerticalAlignment="Center" Margin="2,0" />
-                        <Button
-                            x:Name="TopDiscoverBtn"
-                            Grid.Column="4"
-                            Style="{StaticResource FluentGhostIconButtonStyle}"
-                            Width="32"
-                            Height="32"
-                            Click="OnTopDiscoverClick"
-                            ToolTipService.ToolTip="Discover &amp; Radio">
-                            <FontIcon Glyph="&#xE774;" FontSize="15" />
                         </Button>
                     </Grid>
                 </Border>
@@ -143,7 +130,7 @@
                     <TextBlock x:Name="OfflinePillText" Text="Offline" FontSize="11.5" FontWeight="SemiBold" Foreground="{ThemeResource FluentPreviewBadgeTextBrush}" />
                 </Border>
 
-                <Button x:Name="ImportJobsBtn" Style="{StaticResource FluentGhostIconButtonStyle}" Width="34" Height="34" Click="OnImportJobsButtonClick" ToolTipService.ToolTip="Import Jobs">
+                <Button x:Name="ImportJobsBtn" Style="{StaticResource FluentGhostIconButtonStyle}" Width="34" Height="34" Visibility="Collapsed" Click="OnImportJobsButtonClick" ToolTipService.ToolTip="Import Jobs">
                     <Grid>
                         <FontIcon Glyph="&#xEA8F;" FontSize="15" />
                         <Border
@@ -258,47 +245,41 @@
                         <Button Style="{StaticResource FluentCircleSurfaceButtonStyle}" Width="36" Height="36" CornerRadius="18" Click="OnCreatePlaylistClick" ToolTipService.ToolTip="Create Playlist">
                             <FontIcon Glyph="&#xE710;" FontSize="14" />
                         </Button>
-                        <Button x:Name="LibraryBrowseAllCollapsedBtn" Style="{StaticResource FluentGhostIconButtonStyle}" Width="36" Height="36" Click="OnLibraryOpenFullViewClick" ToolTipService.ToolTip="Library">
-                            <FontIcon Glyph="&#xE8A9;" FontSize="14" />
-                        </Button>
                     </StackPanel>
 
-                    <!-- Library Filter Pills with Scroll Chevrons -->
-                    <Grid x:Name="LibraryFilterContainer" Grid.Row="1">
-                        <ScrollViewer x:Name="LibraryFilterRow" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled" Padding="4,0">
-                            <StackPanel Orientation="Horizontal" Spacing="5">
-                                <Button x:Name="LibFilterAllBtn" Style="{StaticResource FluentPillActiveButtonStyle}" Content="All" Tag="all" Padding="9,4" MinHeight="28" FontSize="12" Click="OnLibraryFilterClick" />
-                                <Button x:Name="LibFilterPlaylistsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Playlists" Tag="playlists" Padding="9,4" MinHeight="28" FontSize="12" Click="OnLibraryFilterClick" />
-                                <Button x:Name="LibFilterArtistsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Artists" Tag="artists" Padding="9,4" MinHeight="28" FontSize="12" Click="OnLibraryFilterClick" />
-                                <Button x:Name="LibFilterAlbumsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Albums" Tag="albums" Padding="9,4" MinHeight="28" FontSize="12" Click="OnLibraryFilterClick" />
-                                <Button x:Name="LibFilterDownloadsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Downloads" Tag="downloads" Padding="9,4" MinHeight="28" FontSize="12" Click="OnLibraryFilterClick" />
-                            </StackPanel>
-                        </ScrollViewer>
-                        <Button x:Name="LibFilterLeftBtn" Style="{StaticResource FluentCarouselChevronButtonStyle}" Width="24" Height="24" CornerRadius="12" HorizontalAlignment="Left" VerticalAlignment="Center" Visibility="Collapsed">
+                    <!-- Library Filter Pills with Non-Overlapping Scroll Chevrons -->
+                    <Grid x:Name="LibraryFilterContainer" Grid.Row="1" ColumnSpacing="2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="LibFilterLeftBtn" Grid.Column="0" Style="{StaticResource FluentCarouselChevronButtonStyle}" Width="24" Height="24" CornerRadius="12" VerticalAlignment="Center" Visibility="Collapsed">
                             <FontIcon Glyph="&#xE76B;" FontSize="10" />
                         </Button>
-                        <Button x:Name="LibFilterRightBtn" Style="{StaticResource FluentCarouselChevronButtonStyle}" Width="24" Height="24" CornerRadius="12" HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed">
+                        <ScrollViewer x:Name="LibraryFilterRow" Grid.Column="1" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled" Padding="4,0">
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <Button x:Name="LibFilterAllBtn" Style="{StaticResource FluentPillActiveButtonStyle}" Content="All" Tag="all" Padding="8,4" MinHeight="28" FontSize="11.5" Click="OnLibraryFilterClick" />
+                                <Button x:Name="LibFilterPlaylistsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Playlists" Tag="playlists" Padding="8,4" MinHeight="28" FontSize="11.5" Click="OnLibraryFilterClick" />
+                                <Button x:Name="LibFilterArtistsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Artists" Tag="artists" Padding="8,4" MinHeight="28" FontSize="11.5" Click="OnLibraryFilterClick" />
+                                <Button x:Name="LibFilterAlbumsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Albums" Tag="albums" Padding="8,4" MinHeight="28" FontSize="11.5" Click="OnLibraryFilterClick" />
+                                <Button x:Name="LibFilterDownloadsBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Downloads" Tag="downloads" Padding="8,4" MinHeight="28" FontSize="11.5" Click="OnLibraryFilterClick" />
+                            </StackPanel>
+                        </ScrollViewer>
+                        <Button x:Name="LibFilterRightBtn" Grid.Column="2" Style="{StaticResource FluentCarouselChevronButtonStyle}" Width="24" Height="24" CornerRadius="12" VerticalAlignment="Center" Visibility="Collapsed">
                             <FontIcon Glyph="&#xE76C;" FontSize="10" />
                         </Button>
                     </Grid>
 
                     <!-- Inline Library Filter Search -->
-                    <Grid x:Name="LibrarySearchRow" Grid.Row="2" Padding="4,0" ColumnSpacing="6">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
+                    <Grid x:Name="LibrarySearchRow" Grid.Row="2" Padding="4,0">
                         <TextBox
                             x:Name="LibraryFilterBox"
-                            Grid.Column="0"
                             PlaceholderText="Filter in Your Library"
                             CornerRadius="6"
                             FontSize="12.5"
                             Padding="10,6"
                             TextChanged="OnLibraryFilterTextChanged" />
-                        <Button x:Name="LibraryBrowseAllBtn" Grid.Column="1" Style="{StaticResource FluentGhostIconButtonStyle}" Width="30" Height="30" Click="OnLibraryOpenFullViewClick" ToolTipService.ToolTip="Library">
-                            <FontIcon Glyph="&#xE8A9;" FontSize="13.5" />
-                        </Button>
                     </Grid>
 
                     <!-- Library Items List -->
@@ -350,7 +331,7 @@
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="HomeFilterAllBtn" Style="{StaticResource FluentPillActiveButtonStyle}" Content="All" Tag="all" Click="OnHomeFilterClick" />
                                     <Button x:Name="HomeFilterMusicBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Music" Tag="music" Click="OnHomeFilterClick" />
-                                    <Button x:Name="HomeFilterDiscoverBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Discover Online" Tag="discover" Click="OnHomeFilterClick" />
+                                    <Button x:Name="HomeFilterMixesBtn" Style="{StaticResource FluentPillButtonStyle}" Content="Mixes" Tag="mixes" Click="OnHomeFilterClick" />
                                 </StackPanel>
 
                                 <!-- 2x4 Quick Picks Grid -->
@@ -466,16 +447,9 @@
                                         ContainerContentChanging="OnTrackRowContainerChanging" />
                                 </StackPanel>
 
-                                <!-- Recommended for today / Library tracks -->
+                                <!-- Recommended for today -->
                                 <StackPanel x:Name="HomeRecommendedSection" Spacing="8">
-                                    <Grid ColumnSpacing="12">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock x:Name="HomeTracksTitle" Grid.Column="0" Text="Recommended for today" FontSize="24" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                        <Button x:Name="HomeSeeAllTracksBtn" Grid.Column="1" Content="Show all" Style="{StaticResource FluentTabButtonStyle}" VerticalAlignment="Bottom" Click="OnQuickNavClick" Tag="library" />
-                                    </Grid>
+                                    <TextBlock x:Name="HomeTracksTitle" Text="Recommended for today" FontSize="24" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" />
                                     <Grid x:Name="HomeTracksTableHeader" Height="30" Padding="12,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="36" />
@@ -496,31 +470,6 @@
                                     </Grid>
                                     <ListView
                                         x:Name="HomeTracksList"
-                                        SelectionMode="None"
-                                        IsItemClickEnabled="True"
-                                        ScrollViewer.VerticalScrollMode="Disabled"
-                                        ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                        ScrollViewer.HorizontalScrollMode="Disabled"
-                                        ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                        ItemClick="OnTrackItemClick"
-                                        RightTapped="OnTrackRowRightTapped"
-                                        ItemTemplate="{StaticResource FluentTrackRowTemplate}"
-                                        ItemContainerStyle="{StaticResource FluentTrackItemStyle}"
-                                        ContainerContentChanging="OnTrackRowContainerChanging" />
-                                </StackPanel>
-
-                                <!-- Discover new tracks online -->
-                                <StackPanel x:Name="HomeDiscoverSection" Spacing="12" Visibility="Collapsed">
-                                    <Grid ColumnSpacing="12">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock x:Name="HomeDiscoverTitle" Grid.Column="0" Text="Discover new tracks online" FontSize="24" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextTrimming="CharacterEllipsis" />
-                                        <Button x:Name="HomeSeeAllDiscoverBtn" Grid.Column="1" Content="Show all" Style="{StaticResource FluentTabButtonStyle}" VerticalAlignment="Bottom" Click="OnTopDiscoverClick" />
-                                    </Grid>
-                                    <ListView
-                                        x:Name="HomeDiscoverTracksList"
                                         SelectionMode="None"
                                         IsItemClickEnabled="True"
                                         ScrollViewer.VerticalScrollMode="Disabled"
@@ -574,54 +523,7 @@
                             </StackPanel>
                         </ScrollViewer>
 
-                        <!-- ==================== 2. DISCOVER / RADIO HUB ==================== -->
-                        <ScrollViewer x:Name="DiscoverView" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Hidden" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" Padding="24,20,24,28">
-                            <StackPanel Spacing="14">
-                                <StackPanel Spacing="4">
-                                    <TextBlock x:Name="DiscoverTitleText" Text="Discover &amp; Radio" FontSize="32" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                                    <TextBlock x:Name="DiscoverSubtitleText" Text="Stream online recommendations, preview tracks, and import to your library" FontSize="13.5" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                                </StackPanel>
-                                <Border x:Name="DiscoverCapBanner" Background="{ThemeResource SystemFillColorAttentionBackgroundBrush}" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8" Padding="14,10" Visibility="Collapsed">
-                                    <TextBlock x:Name="DiscoverCapText" FontSize="12.5" Foreground="{ThemeResource TextFillColorPrimaryBrush}" TextWrapping="Wrap" />
-                                </Border>
-                                <TextBlock x:Name="DiscoverTrendingHeader" Text="Trending Online" FontSize="22" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                                <ProgressRing x:Name="DiscoverLoadingRing" IsActive="False" Visibility="Collapsed" HorizontalAlignment="Left" Width="28" Height="28" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                <TextBlock x:Name="DiscoverEmptyText" Text="External discovery is unavailable or offline." Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" TextWrapping="Wrap" />
-                                <Grid x:Name="DiscoverTracksTableHeader" Height="30" Padding="12,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="36" />
-                                        <ColumnDefinition Width="50" />
-                                        <ColumnDefinition Width="2.2*" MinWidth="120" />
-                                        <ColumnDefinition Width="1.2*" MinWidth="0" />
-                                        <ColumnDefinition Width="108" />
-                                        <ColumnDefinition Width="34" />
-                                        <ColumnDefinition Width="34" />
-                                        <ColumnDefinition Width="68" />
-                                        <ColumnDefinition Width="32" />
-                                    </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="#" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                    <TextBlock x:Name="DiscoverColTitle" Grid.Column="2" Text="Title" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                    <TextBlock x:Name="DiscoverColAlbum" Grid.Column="3" Text="Album" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" TextTrimming="CharacterEllipsis" />
-                                    <TextBlock x:Name="DiscoverColPlays" Grid.Column="4" Text="Plays" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0" TextTrimming="CharacterEllipsis" />
-                                    <FontIcon Grid.Column="7" Glyph="&#xE823;" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                </Grid>
-                                <ListView
-                                    x:Name="DiscoverTracksList"
-                                    SelectionMode="None"
-                                    IsItemClickEnabled="True"
-                                    ScrollViewer.VerticalScrollMode="Disabled"
-                                    ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                    ScrollViewer.HorizontalScrollMode="Disabled"
-                                    ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                    ItemClick="OnTrackItemClick"
-                                    RightTapped="OnTrackRowRightTapped"
-                                    ItemTemplate="{StaticResource FluentTrackRowTemplate}"
-                                    ItemContainerStyle="{StaticResource FluentTrackItemStyle}"
-                                    ContainerContentChanging="OnTrackRowContainerChanging" />
-                            </StackPanel>
-                        </ScrollViewer>
-
-                        <!-- ==================== 3. TRACKS VIEW (LIBRARY / LIKED / DOWNLOADS) ==================== -->
+                        <!-- ==================== 2. COLLECTION TRACKS VIEW (LIKED / DOWNLOADS) ==================== -->
                         <Grid x:Name="TracksView" Grid.Row="1" Visibility="Collapsed" Padding="20,16,20,0" RowSpacing="12">
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
@@ -658,18 +560,17 @@
                                     </StackPanel>
                                 </StackPanel>
 
-                                <!-- Standard Header (Library / Downloads) -->
+                                <!-- Standard Header (Downloads) -->
                                 <Grid x:Name="StandardTracksHeader" ColumnSpacing="12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Spacing="2">
-                                        <TextBlock x:Name="TracksPageTitle" Text="Library" FontSize="30" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                                        <TextBlock x:Name="TracksPageSubtitle" Text="All your music in one place" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock x:Name="TracksPageTitle" Text="Downloads" FontSize="30" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                        <TextBlock x:Name="TracksPageSubtitle" Text="Tracks saved offline on this device" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <ComboBox x:Name="TrackSortBox" MinWidth="170" SelectionChanged="OnTrackSortChanged" />
                                         <Button x:Name="DownloadsPlayAllBtn" Style="{StaticResource FluentAccentPillButtonStyle}" Content="Play All" Visibility="Collapsed" Click="OnDownloadsPlayAllClick" />
                                         <Button x:Name="DownloadsUnpinAllBtn" Style="{StaticResource FluentOutlinedPillButtonStyle}" Content="Unpin All" Visibility="Collapsed" Click="OnDownloadsUnpinAllClick" />
                                     </StackPanel>
@@ -718,23 +619,30 @@
                             <Button x:Name="TracksLoadMoreBtn" Grid.Row="3" Style="{StaticResource FluentOutlinedPillButtonStyle}" Content="Load more" HorizontalAlignment="Center" Margin="0,8,0,16" Visibility="Collapsed" Click="OnLoadMoreTracksClick" />
                         </Grid>
 
-                        <!-- ==================== 4. UNIFIED SEARCH & DISCOVER ==================== -->
+                        <!-- ==================== 3. UNIFIED SEARCH ==================== -->
                         <ScrollViewer x:Name="SearchView" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Hidden" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" Padding="24,18,24,28">
                             <StackPanel HorizontalAlignment="Stretch" Spacing="22">
                                 <StackPanel Spacing="10">
                                     <StackPanel Spacing="2">
-                                        <TextBlock x:Name="SearchPageTitle" Text="Search" FontSize="28" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                                        <TextBlock x:Name="SearchSubtitle" Text="Find tracks, albums, artists, and online music" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                                            <TextBlock x:Name="SearchPageTitle" Text="Search" FontSize="28" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                            <ProgressRing x:Name="SearchLoadingRing" Width="20" Height="20" IsActive="False" Visibility="Collapsed" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                        </StackPanel>
+                                        <TextBlock x:Name="SearchSubtitle" Text="Find tracks, albums, artists, and playlists" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                     </StackPanel>
                                     <!-- Search Filter Chips -->
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <Button x:Name="SearchChipAll" Style="{StaticResource FluentPillActiveButtonStyle}" Content="All" Tag="all" Click="OnSearchChipClick" />
-                                        <Button x:Name="SearchChipSongs" Style="{StaticResource FluentPillButtonStyle}" Content="Songs" Tag="songs" Click="OnSearchChipClick" />
-                                        <Button x:Name="SearchChipArtists" Style="{StaticResource FluentPillButtonStyle}" Content="Artists" Tag="artists" Click="OnSearchChipClick" />
-                                        <Button x:Name="SearchChipAlbums" Style="{StaticResource FluentPillButtonStyle}" Content="Albums" Tag="albums" Click="OnSearchChipClick" />
-                                        <Button x:Name="SearchChipPlaylists" Style="{StaticResource FluentPillButtonStyle}" Content="Playlists" Tag="playlists" Click="OnSearchChipClick" />
-                                        <Button x:Name="SearchChipOnline" Style="{StaticResource FluentPillButtonStyle}" Content="Online" Tag="online" Click="OnSearchChipClick" />
-                                    </StackPanel>
+                                    <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
+                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                            <Button x:Name="SearchChipAll" Style="{StaticResource FluentPillActiveButtonStyle}" Content="All" Tag="all" Click="OnSearchChipClick" />
+                                            <Button x:Name="SearchChipSongs" Style="{StaticResource FluentPillButtonStyle}" Content="Songs" Tag="songs" Click="OnSearchChipClick" />
+                                            <Button x:Name="SearchChipArtists" Style="{StaticResource FluentPillButtonStyle}" Content="Artists" Tag="artists" Click="OnSearchChipClick" />
+                                            <Button x:Name="SearchChipAlbums" Style="{StaticResource FluentPillButtonStyle}" Content="Albums" Tag="albums" Click="OnSearchChipClick" />
+                                            <Button x:Name="SearchChipPlaylists" Style="{StaticResource FluentPillButtonStyle}" Content="Playlists" Tag="playlists" Click="OnSearchChipClick" />
+                                            <Rectangle Width="1" Height="18" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" VerticalAlignment="Center" Margin="2,0" />
+                                            <Button x:Name="SearchFlacToggleBtn" Style="{StaticResource FluentPillButtonStyle}" Content="FLAC" Click="OnSearchFlacToggleClick" ToolTipService.ToolTip="Filter search to lossless FLAC tracks" />
+                                        </StackPanel>
+                                    </ScrollViewer>
+                                    <TextBlock x:Name="SearchLosslessNoteText" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" Visibility="Collapsed" />
                                 </StackPanel>
 
                                 <!-- Top Result Horizontal Banner Card (modern Fluent layout) -->
@@ -846,7 +754,7 @@
                                         ItemContainerStyle="{StaticResource FluentTrackItemStyle}" />
                                 </StackPanel>
 
-                                <!-- Search Local Songs -->
+                                <!-- Search Songs (Unified) -->
                                 <StackPanel x:Name="SearchTracksSection" Spacing="8" Visibility="Collapsed">
                                     <TextBlock x:Name="SearchTracksHeader" Text="Songs" FontSize="22" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
                                     <Grid x:Name="SearchTracksTableHeader" Height="30" Padding="12,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
@@ -882,46 +790,7 @@
                                         ContainerContentChanging="OnTrackRowContainerChanging" />
                                 </StackPanel>
 
-                                <!-- Dedicated Discover Online (Not in Library) -->
-                                <StackPanel x:Name="SearchOnlineSection" Spacing="8" Visibility="Collapsed">
-                                    <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                                        <TextBlock x:Name="SearchOnlineHeader" Text="Discover Online (Not in Library)" FontSize="22" FontWeight="Bold" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
-                                        <ProgressRing x:Name="SearchOnlineSpinner" Width="18" Height="18" IsActive="False" Visibility="Collapsed" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
-                                    </StackPanel>
-                                    <Grid x:Name="SearchOnlineTableHeader" Height="30" Padding="12,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="36" />
-                                            <ColumnDefinition Width="50" />
-                                            <ColumnDefinition Width="2.2*" MinWidth="120" />
-                                            <ColumnDefinition Width="1.2*" MinWidth="0" />
-                                            <ColumnDefinition Width="108" />
-                                            <ColumnDefinition Width="34" />
-                                            <ColumnDefinition Width="34" />
-                                            <ColumnDefinition Width="68" />
-                                            <ColumnDefinition Width="32" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="#" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                        <TextBlock x:Name="SearchOnlineColTitle" Grid.Column="2" Text="Title" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
-                                        <TextBlock x:Name="SearchOnlineColAlbum" Grid.Column="3" Text="Album" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,10,0" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock x:Name="SearchOnlineColPlays" Grid.Column="4" Text="Plays" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0" TextTrimming="CharacterEllipsis" />
-                                        <FontIcon Grid.Column="7" Glyph="&#xE823;" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                    </Grid>
-                                    <ListView
-                                        x:Name="SearchOnlineTracksList"
-                                        SelectionMode="None"
-                                        IsItemClickEnabled="True"
-                                        ScrollViewer.VerticalScrollMode="Disabled"
-                                        ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                        ScrollViewer.HorizontalScrollMode="Disabled"
-                                        ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                        ItemClick="OnTrackItemClick"
-                                        RightTapped="OnTrackRowRightTapped"
-                                        ItemTemplate="{StaticResource FluentTrackRowTemplate}"
-                                        ItemContainerStyle="{StaticResource FluentTrackItemStyle}"
-                                        ContainerContentChanging="OnTrackRowContainerChanging" />
-                                </StackPanel>
-
-                                <TextBlock x:Name="SearchEmptyText" Text="Search your library and discover new music online." FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                <TextBlock x:Name="SearchEmptyText" Text="Search for songs, albums, artists, and playlists." FontSize="14" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
                             </StackPanel>
                         </ScrollViewer>
 

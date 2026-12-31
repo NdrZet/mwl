@@ -13,11 +13,7 @@ import com.mwl.music.data.AppThemeMode
 import com.mwl.music.data.ArtistDetailDto
 import com.mwl.music.data.ArtistDto
 import com.mwl.music.data.DiscoverCapabilitiesDto
-import com.mwl.music.data.ExternalAlbumDto
-import com.mwl.music.data.ExternalArtistDto
 import com.mwl.music.data.HomeRecommendationsDto
-import com.mwl.music.data.ImportJobDto
-import com.mwl.music.data.ImportTrackRequestDto
 import com.mwl.music.data.LrcParser
 import com.mwl.music.data.MixCardDto
 import com.mwl.music.data.MwlApiClient
@@ -26,7 +22,9 @@ import com.mwl.music.data.ParsedLyrics
 import com.mwl.music.data.PinnedTrackEntry
 import com.mwl.music.data.PlaylistDetailDto
 import com.mwl.music.data.PlaylistDto
+import com.mwl.music.data.ResolveExternalRequestDto
 import com.mwl.music.data.Romanizer
+import com.mwl.music.data.SearchMetaDto
 import com.mwl.music.data.SessionDto
 import com.mwl.music.data.SimilarArtistsResponseDto
 import com.mwl.music.data.StatsResponseDto
@@ -41,7 +39,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -64,17 +61,11 @@ enum class TopLevelTab {
 }
 
 enum class LibrarySubTab {
-    TRACKS,
+    PLAYLISTS,
     LIKED,
     ALBUMS,
     ARTISTS,
-    PLAYLISTS,
     DOWNLOADS
-}
-
-enum class SearchMode {
-    LOCAL,
-    ONLINE
 }
 
 sealed interface DetailRoute {
@@ -114,32 +105,23 @@ data class HomeUiState(
 @Immutable
 data class SearchUiState(
     val query: String = "",
-    val mode: SearchMode = SearchMode.LOCAL,
+    val flacOnly: Boolean = false,
     val isSearching: Boolean = false,
     val error: String? = null,
-    val localTracks: List<TrackDto> = emptyList(),
-    val localAlbums: List<AlbumDto> = emptyList(),
-    val localArtists: List<ArtistDto> = emptyList(),
-    val onlineTracks: List<TrackDto> = emptyList(),
-    val onlineAlbums: List<ExternalAlbumDto> = emptyList(),
-    val onlineArtists: List<ExternalArtistDto> = emptyList(),
+    val tracks: List<TrackDto> = emptyList(),
+    val albums: List<AlbumDto> = emptyList(),
+    val artists: List<ArtistDto> = emptyList(),
+    val meta: SearchMetaDto? = null,
     val trendingTracks: List<TrackDto> = emptyList(),
     val isLoadingTrending: Boolean = false,
     val trendingError: String? = null,
-    val capabilities: DiscoverCapabilitiesDto? = null,
-    val importJobs: List<ImportJobDto> = emptyList()
+    val capabilities: DiscoverCapabilitiesDto? = null
 )
 
 @Immutable
 data class LibraryUiState(
-    val activeSubTab: LibrarySubTab = LibrarySubTab.TRACKS,
+    val activeSubTab: LibrarySubTab = LibrarySubTab.PLAYLISTS,
     val isRefreshing: Boolean = false,
-    val tracks: List<TrackDto> = emptyList(),
-    val tracksNextCursor: String? = null,
-    val tracksSort: String = "title",
-    val isLoadingTracks: Boolean = false,
-    val isLoadingMoreTracks: Boolean = false,
-    val tracksError: String? = null,
     val likedTracks: List<TrackDto> = emptyList(),
     val likedNextCursor: String? = null,
     val isLoadingLiked: Boolean = false,
@@ -255,7 +237,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
 
-    private val _searchState = MutableStateFlow(SearchUiState())
+    private val _searchState = MutableStateFlow(
+        SearchUiState(flacOnly = app.settingsStore.current.flacOnlySearch)
+    )
     val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
 
     private val _libraryState = MutableStateFlow(LibraryUiState())
@@ -273,15 +257,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val settingsUiState: StateFlow<SettingsUiState> = _settingsUiState.asStateFlow()
 
     private val searchQueryFlow = MutableStateFlow("")
-    private val searchModeFlow = MutableStateFlow(SearchMode.LOCAL)
+    private val searchFlacOnlyFlow = MutableStateFlow(app.settingsStore.current.flacOnlySearch)
 
     private var lastLoadedSessionKey: String? = null
-    private var importPollingJob: Job? = null
     private var lyricsJob: Job? = null
     private var translateJob: Job? = null
     private var romanizeJob: Job? = null
     private var homeLoadedOnce = false
-    private var libraryTracksLoaded = false
     private var libraryLikedLoaded = false
     private var libraryAlbumsLoaded = false
     private var libraryArtistsLoaded = false
@@ -326,13 +308,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun resetOnSessionCleared() {
         lastLoadedSessionKey = null
-        importPollingJob?.cancel()
-        importPollingJob = null
         lyricsJob?.cancel()
         translateJob?.cancel()
         romanizeJob?.cancel()
         homeLoadedOnce = false
-        libraryTracksLoaded = false
         libraryLikedLoaded = false
         libraryAlbumsLoaded = false
         libraryArtistsLoaded = false
@@ -351,13 +330,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _lyricsState.value = LyricsUiState()
         _pinningTrackIds.value = emptyMap()
         _homeState.value = HomeUiState()
-        _searchState.value = SearchUiState()
+        val flacPref = app.settingsStore.current.flacOnlySearch
+        _searchState.value = SearchUiState(flacOnly = flacPref)
         _libraryState.value = LibraryUiState()
         _detailState.value = DetailUiState()
         _statsState.value = StatsUiState()
         _settingsUiState.value = SettingsUiState(appVersion = readAppVersionName())
         searchQueryFlow.value = ""
-        searchModeFlow.value = SearchMode.LOCAL
+        searchFlacOnlyFlow.value = flacPref
     }
 
     private fun bootstrapSignedInData() {
@@ -389,11 +369,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun observeSearchInputs() {
         viewModelScope.launch {
-            combine(searchQueryFlow, searchModeFlow) { q, mode -> q to mode }
+            combine(searchQueryFlow, searchFlacOnlyFlow) { q, flacOnly -> q to flacOnly }
                 .debounce { (q, _) -> if (q.isBlank()) 0L else 300L }
-                .collectLatest { (query, mode) ->
+                .collectLatest { (query, flacOnly) ->
                     if (session.value == null) return@collectLatest
-                    performSearch(query, mode)
+                    performSearch(query, flacOnly)
                 }
         }
     }
@@ -443,13 +423,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     discoverLoadedOnce = true
                     refreshDiscoverMetadata()
                 }
-                if (_searchState.value.mode == SearchMode.ONLINE &&
-                    _searchState.value.query.isBlank() &&
+                if (_searchState.value.query.isBlank() &&
                     _searchState.value.trendingTracks.isEmpty()
                 ) {
                     refreshTrending()
                 }
-                refreshImportJobs()
             }
             TopLevelTab.LIBRARY -> ensureLibrarySubTabLoaded(_libraryState.value.activeSubTab)
         }
@@ -640,22 +618,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleLike(track: TrackDto) {
         val strings = currentStrings()
-        val localId = track.localTrackId
-        val targetId = if (track.isExternal && !localId.isNullOrBlank()) {
-            localId
-        } else {
-            track.resolvedId
-        }
+        val localId = track.localTrackId?.takeIf { it.isNotBlank() }
+        val isUnresolvedExternal = track.isExternal && localId == null &&
+            !track.provider.isNullOrBlank() && !track.externalId.isNullOrBlank()
+        val targetId = localId ?: track.resolvedId
         if (targetId.isBlank()) return
-        if (track.isExternal && localId.isNullOrBlank()) {
-            emitSnackbar(strings.importToLibrary)
-            return
-        }
 
         val previousLiked = track.isLiked
         val newLiked = !previousLiked
 
-        applyLikeStateLocally(targetId, newLiked)
+        if (isUnresolvedExternal) {
+            val provider = track.provider.orEmpty()
+            val externalId = track.externalId.orEmpty()
+            applyLikeStateLocally(track.copy(isLiked = newLiked), targetId, newLiked)
+            viewModelScope.launch {
+                try {
+                    val res = app.apiClient.resolveExternalTrack(
+                        ResolveExternalRequestDto(
+                            provider = provider,
+                            externalId = externalId,
+                            title = track.title,
+                            artist = track.artistName,
+                            album = track.albumTitle.takeIf { it.isNotBlank() },
+                            coverUrl = track.coverUrl,
+                            like = newLiked
+                        )
+                    )
+                    val resolvedTrack = res.track.copy(isLiked = newLiked)
+                    _isOfflineMode.value = false
+                    replaceResolvedExternalTrack(track.resolvedId, resolvedTrack)
+                    withContext(Dispatchers.IO) {
+                        app.offlineStore.upsertTracks(listOf(resolvedTrack))
+                    }
+                    emitSnackbar(if (newLiked) strings.trackLiked else strings.trackUnliked)
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    applyLikeStateLocally(track, targetId, previousLiked)
+                    if (err is IOException) _isOfflineMode.value = true
+                    emitSnackbar(friendlyErrorMessage(err, strings))
+                }
+            }
+            return
+        }
+
+        applyLikeStateLocally(track.copy(isLiked = newLiked), targetId, newLiked)
 
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -669,7 +676,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 throw err
             } catch (err: MwlApiException) {
                 if (err.statusCode in 400..499 && err.statusCode != 408 && err.statusCode != 429) {
-                    applyLikeStateLocally(targetId, previousLiked)
+                    applyLikeStateLocally(track, targetId, previousLiked)
                     withContext(Dispatchers.IO) {
                         app.offlineStore.updateTrackLikeLocal(targetId, previousLiked)
                     }
@@ -691,7 +698,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun applyLikeStateLocally(trackId: String, liked: Boolean) {
+    private fun replaceResolvedExternalTrack(oldId: String, resolved: TrackDto) {
+        fun patch(list: List<TrackDto>): List<TrackDto> =
+            list.map { item ->
+                if (item.resolvedId == oldId ||
+                    (!item.provider.isNullOrBlank() && !item.externalId.isNullOrBlank() &&
+                        item.provider == resolved.provider && item.externalId == resolved.externalId)
+                ) {
+                    resolved
+                } else {
+                    item
+                }
+            }
+
+        app.playbackManager.updateTrackLikeState(oldId, resolved.isLiked)
+        if (_activeTrackForActions.value?.resolvedId == oldId) {
+            _activeTrackForActions.value = resolved
+        }
+
+        _homeState.update { state ->
+            val data = state.data ?: return@update state
+            state.copy(
+                data = data.copy(
+                    quickPicks = patch(data.quickPicks),
+                    recentlyPlayed = patch(data.recentlyPlayed),
+                    recommendedTracks = patch(data.recommendedTracks),
+                    madeForYou = data.madeForYou.map { mix -> mix.copy(tracks = patch(mix.tracks)) },
+                    becauseYouListenedTo = data.becauseYouListenedTo?.let { bylt ->
+                        bylt.copy(
+                            seedTrack = bylt.seedTrack?.let { seed ->
+                                if (seed.resolvedId == oldId) resolved else seed
+                            },
+                            tracks = patch(bylt.tracks)
+                        )
+                    }
+                )
+            )
+        }
+
+        _searchState.update { state ->
+            state.copy(
+                tracks = patch(state.tracks),
+                trendingTracks = patch(state.trendingTracks)
+            )
+        }
+
+        _libraryState.update { state ->
+            val updatedLiked = if (resolved.isLiked) {
+                val filtered = state.likedTracks.filterNot {
+                    it.resolvedId == oldId || it.resolvedId == resolved.resolvedId
+                }
+                listOf(resolved) + filtered
+            } else {
+                state.likedTracks.filterNot {
+                    it.resolvedId == oldId || it.resolvedId == resolved.resolvedId
+                }
+            }
+            state.copy(likedTracks = updatedLiked)
+        }
+
+        _detailState.update { state ->
+            state.copy(
+                albumDetail = state.albumDetail?.let { it.copy(tracks = patch(it.tracks)) },
+                artistDetail = state.artistDetail?.let { it.copy(tracks = patch(it.tracks)) },
+                playlistDetail = state.playlistDetail?.let { it.copy(tracks = patch(it.tracks)) },
+                mixTracks = patch(state.mixTracks)
+            )
+        }
+    }
+
+    private fun applyLikeStateLocally(sourceTrack: TrackDto, trackId: String, liked: Boolean) {
         app.playbackManager.updateTrackLikeState(trackId, liked)
         if (_activeTrackForActions.value?.resolvedId == trackId) {
             _activeTrackForActions.update { it?.copy(isLiked = liked) }
@@ -722,27 +798,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _searchState.update { state ->
             state.copy(
-                localTracks = patch(state.localTracks),
-                onlineTracks = patch(state.onlineTracks),
+                tracks = patch(state.tracks),
                 trendingTracks = patch(state.trendingTracks)
             )
         }
 
         _libraryState.update { state ->
-            val updatedTracks = patch(state.tracks)
             val updatedLiked = if (liked) {
                 val existing = state.likedTracks.any { it.resolvedId == trackId }
                 if (existing) {
                     patch(state.likedTracks)
                 } else {
-                    val found = updatedTracks.firstOrNull { it.resolvedId == trackId }
-                    if (found != null) listOf(found) + state.likedTracks else state.likedTracks
+                    listOf(sourceTrack.copy(isLiked = true)) + state.likedTracks
                 }
             } else {
                 state.likedTracks.filterNot { it.resolvedId == trackId }
             }
             state.copy(
-                tracks = updatedTracks,
                 likedTracks = updatedLiked,
                 downloads = state.downloads.map { entry ->
                     if (entry.track.resolvedId == trackId) entry.copy(track = entry.track.copy(isLiked = liked)) else entry
@@ -764,10 +836,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val strings = currentStrings()
         val trackId = track.resolvedId
         if (trackId.isBlank()) return
-        if (track.isExternal && track.isPreview) {
-            emitSnackbar(strings.previewBadge)
-            return
-        }
+        if (track.isExternal && track.isPreview) return
         if (_pinningTrackIds.value.containsKey(trackId)) return
 
         if (pinnedTrackIds.value.contains(trackId)) {
@@ -875,50 +944,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
-    // --- Search & Discover ---
+    // --- Unified Search ---
 
     fun updateSearchQuery(query: String) {
         _searchState.update { it.copy(query = query) }
         searchQueryFlow.value = query
     }
 
-    fun setSearchMode(mode: SearchMode) {
-        _searchState.update { it.copy(mode = mode, error = null) }
-        searchModeFlow.value = mode
-        if (mode == SearchMode.ONLINE) {
-            if (!discoverLoadedOnce) {
-                discoverLoadedOnce = true
-                refreshDiscoverMetadata()
-            }
-            if (_searchState.value.query.isBlank() && _searchState.value.trendingTracks.isEmpty()) {
-                refreshTrending()
-            }
-            refreshImportJobs()
-        }
+    fun toggleFlacOnlySearch() {
+        setFlacOnlySearch(!_searchState.value.flacOnly)
+    }
+
+    fun setFlacOnlySearch(enabled: Boolean) {
+        app.settingsStore.setFlacOnlySearch(enabled)
+        _searchState.update { it.copy(flacOnly = enabled, error = null) }
+        searchFlacOnlyFlow.value = enabled
     }
 
     fun executeSearchNow() {
         viewModelScope.launch {
-            performSearch(_searchState.value.query, _searchState.value.mode)
+            performSearch(_searchState.value.query, _searchState.value.flacOnly)
         }
     }
 
-    private suspend fun performSearch(rawQuery: String, mode: SearchMode) {
+    private suspend fun performSearch(rawQuery: String, flacOnly: Boolean) {
         val query = rawQuery.trim()
         if (query.isEmpty()) {
             _searchState.update {
                 it.copy(
                     isSearching = false,
                     error = null,
-                    localTracks = emptyList(),
-                    localAlbums = emptyList(),
-                    localArtists = emptyList(),
-                    onlineTracks = emptyList(),
-                    onlineAlbums = emptyList(),
-                    onlineArtists = emptyList()
+                    tracks = emptyList(),
+                    albums = emptyList(),
+                    artists = emptyList(),
+                    meta = null
                 )
             }
-            if (mode == SearchMode.ONLINE && _searchState.value.trendingTracks.isEmpty()) {
+            if (_searchState.value.trendingTracks.isEmpty()) {
                 refreshTrending()
             }
             return
@@ -926,58 +988,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         _searchState.update { it.copy(isSearching = true, error = null) }
         try {
-            when (mode) {
-                SearchMode.LOCAL -> {
-                    val res = app.apiClient.search(query = query, limit = 50)
-                    _isOfflineMode.value = false
-                    _searchState.update {
-                        it.copy(
-                            isSearching = false,
-                            error = null,
-                            localTracks = res.tracks,
-                            localAlbums = res.albums,
-                            localArtists = res.artists
-                        )
-                    }
-                }
-                SearchMode.ONLINE -> {
-                    val res = app.apiClient.discoverSearch(query = query, type = "all", limit = 25)
-                    _isOfflineMode.value = false
-                    _searchState.update {
-                        it.copy(
-                            isSearching = false,
-                            error = null,
-                            onlineTracks = res.tracks.map { ext -> ext.toTrackDto() },
-                            onlineAlbums = res.albums,
-                            onlineArtists = res.artists
-                        )
-                    }
-                }
+            val res = app.apiClient.search(
+                query = query,
+                limit = 50,
+                includeExternal = settings.value.includeExternalRecs,
+                quality = if (flacOnly) "flac" else "any"
+            )
+            _isOfflineMode.value = false
+            _searchState.update {
+                it.copy(
+                    isSearching = false,
+                    error = null,
+                    tracks = res.tracks,
+                    albums = res.albums,
+                    artists = res.artists,
+                    meta = res.meta
+                )
             }
         } catch (err: CancellationException) {
             throw err
         } catch (err: Exception) {
             if (err is IOException) _isOfflineMode.value = true
-            if (mode == SearchMode.LOCAL) {
-                val offlineTracks = withContext(Dispatchers.IO) {
-                    app.offlineStore.searchMirroredTracks(query)
-                }
-                _searchState.update {
-                    it.copy(
-                        isSearching = false,
-                        localTracks = offlineTracks,
-                        localAlbums = emptyList(),
-                        localArtists = emptyList(),
-                        error = if (offlineTracks.isEmpty()) friendlyErrorMessage(err, currentStrings()) else null
-                    )
-                }
-            } else {
-                _searchState.update {
-                    it.copy(
-                        isSearching = false,
-                        error = friendlyErrorMessage(err, currentStrings())
-                    )
-                }
+            val offlineTracks = withContext(Dispatchers.IO) {
+                val mirrored = app.offlineStore.searchMirroredTracks(query)
+                if (flacOnly) mirrored.filter { it.mimeType.contains("flac", ignoreCase = true) || it.isLossless }
+                else mirrored
+            }
+            _searchState.update {
+                it.copy(
+                    isSearching = false,
+                    tracks = offlineTracks,
+                    albums = emptyList(),
+                    artists = emptyList(),
+                    meta = null,
+                    error = if (offlineTracks.isEmpty()) friendlyErrorMessage(err, currentStrings()) else null
+                )
             }
         }
     }
@@ -1018,130 +1063,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importExternalTrack(track: TrackDto) {
-        val strings = currentStrings()
-        val provider = track.provider?.takeIf { it.isNotBlank() }
-        val externalId = track.externalId?.takeIf { it.isNotBlank() }
-        if (provider == null || externalId == null) return
-
-        viewModelScope.launch {
-            try {
-                val job = app.apiClient.enqueueImport(
-                    ImportTrackRequestDto(
-                        provider = provider,
-                        externalId = externalId,
-                        title = track.title,
-                        artist = track.artistName,
-                        album = track.albumTitle.takeIf { it.isNotBlank() },
-                        coverUrl = track.coverUrl,
-                        allowPreviewFallback = false
-                    )
-                )
-                _isOfflineMode.value = false
-                _searchState.update { state ->
-                    val filtered = state.importJobs.filterNot { it.id == job.id }
-                    state.copy(importJobs = listOf(job) + filtered)
-                }
-                emitSnackbar(strings.importStarted)
-                ensureImportPolling()
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                if (err is IOException) _isOfflineMode.value = true
-                emitSnackbar(friendlyErrorMessage(err, strings))
-            }
-        }
-    }
-
-    fun refreshImportJobs() {
-        viewModelScope.launch {
-            try {
-                val jobs = app.apiClient.getImportJobs()
-                _searchState.update { it.copy(importJobs = jobs) }
-                if (hasActiveImportJobs(jobs)) {
-                    ensureImportPolling()
-                }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (_: Exception) {
-                // Non-critical background refresh.
-            }
-        }
-    }
-
-    fun cancelImportJob(jobId: String) {
-        viewModelScope.launch {
-            val strings = currentStrings()
-            try {
-                app.apiClient.deleteImportJob(jobId)
-                _searchState.update { state ->
-                    state.copy(importJobs = state.importJobs.filterNot { it.id == jobId })
-                }
-                emitSnackbar(strings.importCancelled)
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                emitSnackbar(friendlyErrorMessage(err, strings))
-            }
-        }
-    }
-
-    private fun hasActiveImportJobs(jobs: List<ImportJobDto>): Boolean =
-        jobs.any {
-            it.status.equals("queued", ignoreCase = true) ||
-                it.status.equals("running", ignoreCase = true)
-        }
-
-    private fun ensureImportPolling() {
-        if (importPollingJob?.isActive == true) return
-        importPollingJob = viewModelScope.launch {
-            while (session.value != null) {
-                delay(2500L)
-                val jobs = try {
-                    app.apiClient.getImportJobs()
-                } catch (err: CancellationException) {
-                    throw err
-                } catch (_: Exception) {
-                    break
-                }
-                val previous = _searchState.value.importJobs.associateBy { it.id }
-                _searchState.update { it.copy(importJobs = jobs) }
-                // Mark newly imported tracks as in-library across visible online lists.
-                val newlyCompleted = jobs.filter { job ->
-                    job.status.equals("completed", ignoreCase = true) &&
-                        previous[job.id]?.status?.equals("completed", ignoreCase = true) != true
-                }
-                if (newlyCompleted.isNotEmpty()) {
-                    patchImportedTracks(newlyCompleted)
-                    libraryTracksLoaded = false
-                }
-                if (!hasActiveImportJobs(jobs)) {
-                    break
-                }
-            }
-            importPollingJob = null
-        }
-    }
-
-    private fun patchImportedTracks(completedJobs: List<ImportJobDto>) {
-        val byKey = completedJobs.associateBy { "${it.provider.lowercase()}:${it.externalId}" }
-        fun patchList(list: List<TrackDto>): List<TrackDto> = list.map { track ->
-            val key = "${track.provider.orEmpty().lowercase()}:${track.externalId.orEmpty()}"
-            val job = byKey[key]
-            if (job != null) {
-                track.copy(inLibrary = true, localTrackId = job.localTrackId ?: track.localTrackId)
-            } else {
-                track
-            }
-        }
-        _searchState.update {
-            it.copy(
-                onlineTracks = patchList(it.onlineTracks),
-                trendingTracks = patchList(it.trendingTracks)
-            )
-        }
-    }
-
     // --- Library (Cursor Pagination) ---
 
     fun selectLibrarySubTab(subTab: LibrarySubTab) {
@@ -1151,7 +1072,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun ensureLibrarySubTabLoaded(subTab: LibrarySubTab) {
         when (subTab) {
-            LibrarySubTab.TRACKS -> if (!libraryTracksLoaded) loadTracksPage(reset = true)
             LibrarySubTab.LIKED -> if (!libraryLikedLoaded) loadLikedPage(reset = true)
             LibrarySubTab.ALBUMS -> if (!libraryAlbumsLoaded) loadAlbumsPage(reset = true)
             LibrarySubTab.ARTISTS -> if (!libraryArtistsLoaded) loadArtistsPage(reset = true)
@@ -1162,7 +1082,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshLibraryTab() {
         when (_libraryState.value.activeSubTab) {
-            LibrarySubTab.TRACKS -> loadTracksPage(reset = true, isRefresh = true)
             LibrarySubTab.LIKED -> loadLikedPage(reset = true, isRefresh = true)
             LibrarySubTab.ALBUMS -> loadAlbumsPage(reset = true, isRefresh = true)
             LibrarySubTab.ARTISTS -> loadArtistsPage(reset = true, isRefresh = true)
@@ -1171,22 +1090,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun setTracksSort(sort: String) {
-        if (_libraryState.value.tracksSort == sort) return
-        _libraryState.update { it.copy(tracksSort = sort) }
-        loadTracksPage(reset = true)
-    }
-
     fun setAlbumsSort(sort: String) {
         if (_libraryState.value.albumsSort == sort) return
         _libraryState.update { it.copy(albumsSort = sort) }
         loadAlbumsPage(reset = true)
-    }
-
-    fun loadMoreTracks() {
-        val state = _libraryState.value
-        if (state.isLoadingTracks || state.isLoadingMoreTracks || state.tracksNextCursor.isNullOrBlank()) return
-        loadTracksPage(reset = false)
     }
 
     fun loadMoreLiked() {
@@ -1205,76 +1112,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _libraryState.value
         if (state.isLoadingArtists || state.isLoadingMoreArtists || state.artistsNextCursor.isNullOrBlank()) return
         loadArtistsPage(reset = false)
-    }
-
-    private fun loadTracksPage(reset: Boolean, isRefresh: Boolean = false) {
-        val currentState = _libraryState.value
-        val cursor = if (reset) null else currentState.tracksNextCursor
-        val sort = currentState.tracksSort
-
-        viewModelScope.launch {
-            _libraryState.update {
-                when {
-                    isRefresh -> it.copy(isRefreshing = true, tracksError = null)
-                    reset -> it.copy(isLoadingTracks = true, tracksError = null)
-                    else -> it.copy(isLoadingMoreTracks = true, tracksError = null)
-                }
-            }
-            try {
-                val page = app.apiClient.getTracksPage(
-                    limit = LIBRARY_PAGE_SIZE,
-                    cursor = cursor,
-                    sort = sort
-                )
-                withContext(Dispatchers.IO) { app.offlineStore.upsertTracks(page.items) }
-                libraryTracksLoaded = true
-                _isOfflineMode.value = false
-                _libraryState.update { state ->
-                    val merged = if (reset) {
-                        page.items
-                    } else {
-                        val existingIds = state.tracks.mapTo(HashSet()) { it.resolvedId }
-                        state.tracks + page.items.filterNot { existingIds.contains(it.resolvedId) }
-                    }
-                    val next = page.nextCursor?.takeIf { it.isNotBlank() && it != cursor }
-                    state.copy(
-                        isRefreshing = false,
-                        isLoadingTracks = false,
-                        isLoadingMoreTracks = false,
-                        tracks = merged,
-                        tracksNextCursor = next,
-                        tracksError = null
-                    )
-                }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Exception) {
-                if (err is IOException) _isOfflineMode.value = true
-                if (reset && _libraryState.value.tracks.isEmpty()) {
-                    val offline = withContext(Dispatchers.IO) { app.offlineStore.getMirroredTracks() }
-                    _libraryState.update {
-                        it.copy(
-                            isRefreshing = false,
-                            isLoadingTracks = false,
-                            isLoadingMoreTracks = false,
-                            tracks = offline,
-                            tracksNextCursor = null,
-                            tracksError = if (offline.isEmpty()) friendlyErrorMessage(err, currentStrings()) else null
-                        )
-                    }
-                } else {
-                    _libraryState.update {
-                        it.copy(
-                            isRefreshing = false,
-                            isLoadingTracks = false,
-                            isLoadingMoreTracks = false,
-                            tracksError = if (reset && it.tracks.isEmpty()) friendlyErrorMessage(err, currentStrings()) else null
-                        )
-                    }
-                    emitSnackbar(friendlyErrorMessage(err, currentStrings()))
-                }
-            }
-        }
     }
 
     private fun loadLikedPage(reset: Boolean, isRefresh: Boolean = false) {
@@ -1553,7 +1390,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         albumError = null
                     )
                 }
-                withContext(Dispatchers.IO) { app.offlineStore.upsertTracks(detail.tracks) }
+                if (!albumId.startsWith("ext:") && !detail.isExternal) {
+                    withContext(Dispatchers.IO) { app.offlineStore.upsertTracks(detail.tracks) }
+                }
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Exception) {
@@ -1617,18 +1456,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         artistError = null
                     )
                 }
-                withContext(Dispatchers.IO) {
-                    app.offlineStore.upsertTracks(detail.tracks)
-                    app.offlineStore.upsertAlbums(detail.albums)
-                }
-                // Load similar artists asynchronously without blocking main profile.
-                launch {
-                    runCatching { app.apiClient.getSimilarArtists(artistId) }
-                        .onSuccess { similar ->
-                            _detailState.update {
-                                if (it.artistId == artistId) it.copy(similarArtists = similar) else it
+                if (!artistId.startsWith("ext:") && !detail.isExternal) {
+                    withContext(Dispatchers.IO) {
+                        app.offlineStore.upsertTracks(detail.tracks)
+                        app.offlineStore.upsertAlbums(detail.albums)
+                    }
+                    // Load similar artists asynchronously without blocking main profile.
+                    launch {
+                        runCatching { app.apiClient.getSimilarArtists(artistId) }
+                            .onSuccess { similar ->
+                                _detailState.update {
+                                    if (it.artistId == artistId) it.copy(similarArtists = similar) else it
+                                }
                             }
-                        }
+                    }
                 }
             } catch (err: CancellationException) {
                 throw err
@@ -1843,20 +1684,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addTrackToPlaylist(playlistId: String, track: TrackDto) {
         val strings = currentStrings()
-        val localId = track.localTrackId
-        val trackId = if (track.isExternal && !localId.isNullOrBlank()) {
-            localId
-        } else {
-            track.resolvedId
-        }
-        if (trackId.isBlank()) return
-        if (track.isExternal && localId.isNullOrBlank()) {
-            emitSnackbar(strings.importToLibrary)
-            return
-        }
+        val localId = track.localTrackId?.takeIf { it.isNotBlank() }
+        val isUnresolvedExternal = track.isExternal && localId == null &&
+            !track.provider.isNullOrBlank() && !track.externalId.isNullOrBlank()
+        val initialTrackId = localId ?: track.resolvedId
+        if (initialTrackId.isBlank()) return
 
         viewModelScope.launch {
             try {
+                val trackId: String
+                val effectiveTrack: TrackDto
+                if (isUnresolvedExternal) {
+                    val resolved = app.apiClient.resolveExternalTrack(
+                        ResolveExternalRequestDto(
+                            provider = track.provider.orEmpty(),
+                            externalId = track.externalId.orEmpty(),
+                            title = track.title,
+                            artist = track.artistName,
+                            album = track.albumTitle.takeIf { it.isNotBlank() },
+                            coverUrl = track.coverUrl,
+                            playlistId = playlistId
+                        )
+                    ).track
+                    trackId = resolved.resolvedId
+                    effectiveTrack = resolved
+                    replaceResolvedExternalTrack(track.resolvedId, resolved)
+                    withContext(Dispatchers.IO) {
+                        app.offlineStore.upsertTracks(listOf(resolved))
+                    }
+                    val detail = app.apiClient.getPlaylistDetail(playlistId)
+                    _playlists.update { list ->
+                        list.map {
+                            if (it.id == playlistId) {
+                                it.copy(
+                                    trackCount = detail.trackCount,
+                                    coverHash = detail.coverHash ?: it.coverHash,
+                                    updatedAt = detail.updatedAt.ifBlank { it.updatedAt }
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    }
+                    if (_detailState.value.playlistId == playlistId) {
+                        _detailState.update { it.copy(playlistDetail = detail) }
+                        withContext(Dispatchers.IO) {
+                            app.offlineStore.replacePlaylistTracksLocal(playlistId, detail.tracks)
+                        }
+                    }
+                    _isOfflineMode.value = false
+                    emitSnackbar(strings.addedToPlaylist)
+                    return@launch
+                } else {
+                    trackId = initialTrackId
+                    effectiveTrack = track
+                }
+
                 val existing = app.apiClient.getPlaylistDetail(playlistId)
                 val currentIds = existing.tracks.map { it.resolvedId }
                 val updatedIds = if (currentIds.contains(trackId)) currentIds else currentIds + trackId
@@ -1875,7 +1758,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 if (_detailState.value.playlistId == playlistId) {
-                    val refreshedTracks = if (currentIds.contains(trackId)) existing.tracks else existing.tracks + track
+                    val refreshedTracks = if (currentIds.contains(trackId)) existing.tracks else existing.tracks + effectiveTrack
                     _detailState.update { state ->
                         state.copy(
                             playlistDetail = state.playlistDetail?.copy(
@@ -2003,17 +1886,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Lyrics / Translation / Romanization ---
 
     fun loadLyricsForTrack(track: TrackDto, forceRefresh: Boolean = false) {
-        val localId = track.localTrackId
-        val targetId = if (track.isExternal && !localId.isNullOrBlank()) {
-            localId
-        } else {
-            track.resolvedId
-        }
-        if (targetId.isBlank() || (track.isExternal && localId.isNullOrBlank())) {
+        val localId = track.localTrackId?.takeIf { it.isNotBlank() }
+        val targetId = localId ?: track.resolvedId
+        if (targetId.isBlank()) {
             lyricsJob?.cancel()
             translateJob?.cancel()
             romanizeJob?.cancel()
-            _lyricsState.value = LyricsUiState(trackId = targetId.ifBlank { null })
+            _lyricsState.value = LyricsUiState(trackId = null)
             return
         }
 
@@ -2044,6 +1923,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 applyParsedLyrics(targetId, parsed, remote.source)
             } catch (err: CancellationException) {
                 throw err
+            } catch (err: MwlApiException) {
+                if (err.statusCode == 404) {
+                    applyParsedLyrics(targetId, ParsedLyrics(isSynced = false, lines = emptyList()), "none")
+                } else if (cached != null) {
+                    applyParsedLyrics(targetId, LrcParser.parse(cached.content), cached.source)
+                } else {
+                    _lyricsState.update { state ->
+                        if (state.trackId != targetId) state else state.copy(
+                            isLoading = false,
+                            error = friendlyErrorMessage(err, currentStrings())
+                        )
+                    }
+                }
             } catch (err: Exception) {
                 if (cached != null) {
                     applyParsedLyrics(targetId, LrcParser.parse(cached.content), cached.source)
@@ -2287,7 +2179,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 refreshDownloads()
                 refreshStorageStats()
                 // Reset library loaded flags so fresh data appears immediately on next visit.
-                libraryTracksLoaded = false
                 libraryLikedLoaded = false
                 libraryAlbumsLoaded = false
                 libraryArtistsLoaded = false
@@ -2442,7 +2333,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        importPollingJob?.cancel()
         lyricsJob?.cancel()
         translateJob?.cancel()
         romanizeJob?.cancel()

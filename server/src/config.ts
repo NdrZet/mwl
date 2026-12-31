@@ -24,6 +24,11 @@ const envSchema = z.object({
   DISCOVER_ENABLED: z.enum(['0', '1']).default('1'),
   DISCOVER_STREAM_CACHE_MB: z.coerce.number().int().min(50).max(50000).default(1024),
   DISCOVER_STREAM_CACHE_TTL_HOURS: z.coerce.number().int().min(1).max(720).default(24),
+  FLAC_ONLY_SEARCH: z.enum(['0', '1']).default('0'),
+  AUTO_PERSIST_STREAMS: z.enum(['0', '1']).default('1'),
+  SLSKD_URL: z.string().optional(),
+  SLSKD_API_KEY: z.string().optional(),
+  SLSKD_DOWNLOAD_DIR: z.string().optional(),
 });
 
 export interface AppConfig {
@@ -50,6 +55,11 @@ export interface AppConfig {
   discoverEnabled: boolean;
   discoverStreamCacheMb: number;
   discoverStreamCacheTtlHours: number;
+  flacOnlySearch: boolean;
+  autoPersistStreams: boolean;
+  slskdUrl: string | null;
+  slskdApiKey: string | null;
+  slskdDownloadDir: string | null;
 }
 
 function parseTrustProxy(raw: string | undefined): boolean | number | string {
@@ -98,5 +108,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     discoverEnabled: v.DISCOVER_ENABLED === '1',
     discoverStreamCacheMb: v.DISCOVER_STREAM_CACHE_MB,
     discoverStreamCacheTtlHours: v.DISCOVER_STREAM_CACHE_TTL_HOURS,
+    flacOnlySearch: v.FLAC_ONLY_SEARCH === '1',
+    autoPersistStreams: v.AUTO_PERSIST_STREAMS === '1',
+    slskdUrl: v.SLSKD_URL?.trim() || null,
+    slskdApiKey: v.SLSKD_API_KEY?.trim() || null,
+    slskdDownloadDir: v.SLSKD_DOWNLOAD_DIR?.trim() ? path.resolve(v.SLSKD_DOWNLOAD_DIR.trim()) : null,
   };
 }

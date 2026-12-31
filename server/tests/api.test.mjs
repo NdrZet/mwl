@@ -14,7 +14,10 @@ import { errorHandler } from '../dist-v2/src/middleware/errorHandler.js';
 import { LibraryScanner } from '../dist-v2/src/modules/admin/scanner.js';
 import { hashPassword } from '../dist-v2/src/modules/auth/router.js';
 import { createApp } from '../dist-v2/src/app.js';
+import { execFileSync } from 'node:child_process';
 import { createDiscoverRouter } from '../dist-v2/src/modules/discover/router.js';
+import { verifyAudioFileQuality } from '../dist-v2/src/modules/discover/flac.js';
+import { createLibraryRouter } from '../dist-v2/src/modules/library/router.js';
 import {
   DiscoverService,
   isBlockedIp,
@@ -366,19 +369,34 @@ describe('MWL v2 API', () => {
   });
 
   it('supports FTS5 search after VACUUM, track_artists consistency, and validates search types', async () => {
-    const badType = await req('GET', '/api/v1/search?q=test&types=invalid', {
+    const badType = await req('GET', '/api/v1/search?q=test&types=invalid&includeExternal=0', {
       token: adminTokens.accessToken,
     });
     assert.equal(badType.status, 400);
 
-    const cyrSearch = await req('GET', `/api/v1/search?q=${encodeURIComponent('Кирилл')}`, {
+    const cyrSearch = await req('GET', `/api/v1/search?q=${encodeURIComponent('Кирилл')}&includeExternal=0`, {
       token: adminTokens.accessToken,
     });
     assert.equal(cyrSearch.status, 200);
     assert.equal(cyrSearch.json.tracks.length, 1);
     assert.equal(cyrSearch.json.tracks[0].path, undefined);
+    assert.equal(cyrSearch.json.tracks[0].isLossless, false);
+    assert.equal(cyrSearch.json.meta.includeExternal, false);
 
-    const albumSearch = await req('GET', '/api/v1/search?q=Test&types=albums', {
+    // Transliteration + infix + fuzzy fallback matching
+    const translitSearch = await req('GET', '/api/v1/search?q=kirillicheskiy&includeExternal=0', {
+      token: adminTokens.accessToken,
+    });
+    assert.equal(translitSearch.status, 200);
+    assert.ok(translitSearch.json.tracks.some((t) => t.id === trackId));
+
+    const fuzzySearch = await req('GET', '/api/v1/search?q=Colab%20Antem&includeExternal=0', {
+      token: adminTokens.accessToken,
+    });
+    assert.equal(fuzzySearch.status, 200);
+    assert.ok(fuzzySearch.json.tracks.some((t) => t.id === track2Id));
+
+    const albumSearch = await req('GET', '/api/v1/search?q=Test&types=albums&includeExternal=0', {
       token: adminTokens.accessToken,
     });
     assert.equal(albumSearch.status, 200);
@@ -390,7 +408,7 @@ describe('MWL v2 API', () => {
     });
     assert.equal(vac.status, 200);
 
-    const afterVacSearch = await req('GET', `/api/v1/search?q=${encodeURIComponent('Кирилл')}`, {
+    const afterVacSearch = await req('GET', `/api/v1/search?q=${encodeURIComponent('Кирилл')}&includeExternal=0`, {
       token: adminTokens.accessToken,
     });
     assert.equal(afterVacSearch.status, 200);
@@ -1340,7 +1358,7 @@ describe('MWL v2 API', () => {
       assert.equal(fallbackRes.status, 404);
       assert.ok(previewLookupHits >= 1);
 
-      // Full import writes into IMPORT_ROOT/Imports (leaving MUSIC_ROOT untouched), re-tags via ffmpeg, and scans track.
+      // Full import reuses cached full stream (NO double download), re-tags via ffmpeg, and indexes track.
       failYtDlp = false;
       const impRes = await fetch(`${isoBaseUrl}/api/v1/discover/import`, {
         method: 'POST',
@@ -1371,7 +1389,8 @@ describe('MWL v2 API', () => {
       assert.equal(finalJob.status, 'completed', finalJob.error || '');
       assert.equal(finalJob.mode, 'full');
       assert.ok(finalJob.localTrackId);
-      const expectedImportPath = path.join(isoImportDir, 'Imports', 'Stream Artist', 'Full Stream Song.mp3');
+      assert.equal(ytDlpDownloads, 1);
+      const expectedImportPath = path.join(isoImportDir, 'Imports', 'Stream Artist', 'Full Stream Song.m4a');
       assert.equal(fs.existsSync(expectedImportPath), true);
       assert.deepEqual(fs.readdirSync(isoMusicDir), []);
       assert.ok(lastFfmpegArgs && lastFfmpegArgs.includes('title=Full Stream Song'));
@@ -1382,6 +1401,323 @@ describe('MWL v2 API', () => {
       await new Promise((resolve) => isoServer.close(resolve));
       isoDb.close();
       fs.rmSync(isoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports unified search, deduplication, strict FLAC verification, auto-persist on stream, and resolve-external', async () => {
+    const uDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mwl-unified-'));
+    const uMusic = path.join(uDir, 'music');
+    const uImport = path.join(uDir, 'imports');
+    const uCache = path.join(uDir, 'cache');
+    fs.mkdirSync(uMusic, { recursive: true });
+    fs.mkdirSync(uImport, { recursive: true });
+    fs.mkdirSync(uCache, { recursive: true });
+
+    // Generate a tiny real lossless FLAC file when ffmpeg is available; verify fake .flac is rejected.
+    const fakeFlacPath = path.join(uDir, 'fake.flac');
+    fs.writeFileSync(fakeFlacPath, Buffer.from('ID3-not-really-a-flac-file-at-all'));
+    const fakeVerify = await verifyAudioFileQuality(fakeFlacPath);
+    assert.equal(fakeVerify.isTrueFlac, false);
+
+    const ffmpegPath = fs.existsSync('C:\\ffmpeg\\bin\\ffmpeg.exe') ? 'C:\\ffmpeg\\bin\\ffmpeg.exe' : 'ffmpeg';
+    let realFlacBytes = null;
+    try {
+      const realFlacPath = path.join(uDir, 'real.flac');
+      execFileSync(ffmpegPath, [
+        '-y',
+        '-f', 'lavfi',
+        '-i', 'sine=frequency=440:duration=0.3',
+        '-c:a', 'flac',
+        realFlacPath,
+      ], { stdio: 'ignore' });
+      const realVerify = await verifyAudioFileQuality(realFlacPath);
+      assert.equal(realVerify.isTrueFlac, true);
+      assert.equal(realVerify.qualityTier, 'lossless');
+      realFlacBytes = fs.readFileSync(realFlacPath);
+    } catch {
+      realFlacBytes = null;
+    }
+
+    const uConfig = loadConfig({
+      NODE_ENV: 'test',
+      JWT_SECRET: 'test-secret-that-is-well-over-32-characters-long',
+      DB_PATH: ':memory:',
+      CACHE_DIR: uCache,
+      MUSIC_ROOT: uMusic,
+      IMPORT_ROOT: uImport,
+      YT_DLP_PATH: 'fake-yt-dlp',
+      DISCOVER_ENABLED: '1',
+      AUTO_PERSIST_STREAMS: '1',
+    });
+
+    const uDb = openDatabase(':memory:', false);
+    runMigrations(uDb);
+    const now = new Date().toISOString();
+    const uUserId = crypto.randomUUID();
+    const uRootId = crypto.randomUUID();
+    const uImpRootId = crypto.randomUUID();
+    const uArtistId = crypto.randomUUID();
+    const uAlbumId = crypto.randomUUID();
+    const uMp3TrackId = crypto.randomUUID();
+    const uFlacTrackId = crypto.randomUUID();
+    const uPlaylistId = crypto.randomUUID();
+
+    uDb.prepare(
+      "INSERT INTO users (id, username, password_hash, role, is_active, created_at, updated_at) VALUES (?, 'uuser', 'hash', 'member', 1, ?, ?)"
+    ).run(uUserId, now, now);
+    uDb.prepare(
+      "INSERT INTO library_roots (id, label, path, is_enabled, created_at) VALUES (?, 'Music', ?, 1, ?)"
+    ).run(uRootId, uMusic, now);
+    uDb.prepare(
+      "INSERT INTO library_roots (id, label, path, is_enabled, created_at) VALUES (?, 'Imports', ?, 1, ?)"
+    ).run(uImpRootId, uImport, now);
+    uDb.prepare(
+      "INSERT INTO artists (id, name, norm_name, updated_at) VALUES (?, 'Кино', 'кино', ?)"
+    ).run(uArtistId, now);
+    uDb.prepare(
+      "INSERT INTO albums (id, title, norm_key, album_artist, year, updated_at) VALUES (?, 'Группа крови', 'группа крови::кино', 'Кино', 1988, ?)"
+    ).run(uAlbumId, now);
+    uDb.prepare(
+      "INSERT INTO playlists (id, user_id, name, description, created_at, updated_at) VALUES (?, ?, 'Roadtrip', '', ?, ?)"
+    ).run(uPlaylistId, uUserId, now, now);
+
+    fs.writeFileSync(path.join(uMusic, 'mp3-cut.mp3'), Buffer.alloc(256, 0x33));
+    if (realFlacBytes) {
+      fs.writeFileSync(path.join(uMusic, 'flac-cut.flac'), realFlacBytes);
+    } else {
+      fs.writeFileSync(path.join(uMusic, 'flac-cut.flac'), Buffer.from('fLaC\x00\x00\x00\x22' + '0'.repeat(40)));
+    }
+
+    const insT = uDb.prepare(`
+      INSERT INTO tracks (
+        id, root_id, rel_path, title, artist_id, artist_name, album_id, album_title,
+        duration_sec, mime_type, file_size, mtime_ms, content_etag, is_available, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'Кино', ?, 'Группа крови', 200, ?, 256, 1, ?, 1, ?, ?)
+    `);
+    insT.run(uMp3TrackId, uRootId, 'mp3-cut.mp3', 'Спокойная ночь', uArtistId, uAlbumId, 'audio/mpeg', 'e-mp3', now, now);
+    insT.run(uFlacTrackId, uRootId, 'flac-cut.flac', 'Группа крови', uArtistId, uAlbumId, 'audio/flac', 'e-flac', now, now);
+    uDb.prepare('INSERT INTO track_artists (track_id, artist_id, position) VALUES (?, ?, 0)').run(uMp3TrackId, uArtistId);
+    uDb.prepare('INSERT INTO track_artists (track_id, artist_id, position) VALUES (?, ?, 0)').run(uFlacTrackId, uArtistId);
+
+    let dlCount = 0;
+    const sampleLossy = Buffer.from('LOSSY-STREAM-DATA-0123456789');
+    const fakeExec = async (file, args) => {
+      if (file !== 'fake-yt-dlp') throw new Error(`No ${file}`);
+      if (args.includes('--version')) return { stdout: '2026.01.01\n', stderr: '' };
+      dlCount++;
+      const outIdx = args.indexOf('-o');
+      const outFile = args[outIdx + 1].replace('%(ext)s', 'm4a');
+      fs.mkdirSync(path.dirname(outFile), { recursive: true });
+      fs.writeFileSync(outFile, sampleLossy);
+      return { stdout: '', stderr: '' };
+    };
+
+    const uScanner = new LibraryScanner(uConfig, uDb);
+    const uDiscover = new DiscoverService(uConfig, uDb, uScanner, fakeExec, null);
+
+    const uApp = express();
+    uApp.use(express.json());
+    uApp.use((req, _res, next) => {
+      req.user = { id: uUserId, username: 'uuser', role: 'member' };
+      next();
+    });
+    uApp.use('/api/v1', createLibraryRouter(uConfig, uDb, uDiscover));
+    uApp.use('/api/v1/discover', createDiscoverRouter(uConfig, uDb, uDiscover));
+    uApp.use(errorHandler);
+
+    const uServer = await new Promise((resolve) => {
+      const s = uApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const uBase = `http://127.0.0.1:${uServer.address().port}`;
+    const origFetch = globalThis.fetch;
+
+    globalThis.fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith(uBase)) return origFetch(input, init);
+      if (urlStr.includes('api.deezer.com/search?')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 777,
+                title: 'Группа крови',
+                duration: 280,
+                artist: { name: 'Кино' },
+                album: { title: 'Группа крови' },
+              },
+              {
+                id: 888,
+                title: 'Звезда по имени Солнце',
+                duration: 225,
+                artist: { name: 'Кино' },
+                album: { title: 'Звезда по имени Солнце' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('api.deezer.com/track/888')) {
+        return new Response(
+          JSON.stringify({
+            id: 888,
+            title: 'Звезда по имени Солнце',
+            duration: 225,
+            artist: { name: 'Кино' },
+            album: { title: 'Звезда по имени Солнце' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('api.deezer.com/track/999')) {
+        return new Response(
+          JSON.stringify({
+            id: 999,
+            title: 'Лето',
+            duration: 240,
+            artist: { name: 'Кино' },
+            album: { title: 'Лето' },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('api.deezer.com/artist/555/top')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 777,
+                title: 'Группа крови',
+                duration: 280,
+                artist: { name: 'Кино' },
+                album: { title: 'Группа крови' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('api.deezer.com/artist/555/albums')) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (urlStr.includes('api.deezer.com/artist/555')) {
+        return new Response(JSON.stringify({ id: 555, name: 'Кино' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    };
+
+    try {
+      // 1. Unified search merges local + external, deduplicates "Группа крови", preserves local FLAC row.
+      const unified = await (await fetch(`${uBase}/api/v1/search?q=${encodeURIComponent('Кино')}`)).json();
+      assert.equal(unified.meta.includeExternal, true);
+      assert.equal(unified.meta.externalIncluded, true);
+      assert.equal(unified.meta.losslessExternalAvailable, false);
+      const gruppaHits = unified.tracks.filter((t) => t.title === 'Группа крови');
+      assert.equal(gruppaHits.length, 1);
+      assert.equal(gruppaHits[0].id, uFlacTrackId);
+      assert.equal(gruppaHits[0].isLossless, true);
+      assert.equal(gruppaHits[0].qualityLabel, 'FLAC');
+      const extHit = unified.tracks.find((t) => t.id === 'ext:deezer:888');
+      assert.ok(extHit);
+      assert.equal(extHit.artistId, '');
+      assert.equal(extHit.albumId, '');
+      assert.equal(extHit.isExternal, true);
+      assert.equal(extHit.isLossless, false);
+      assert.equal(extHit.mimeType, 'audio/mpeg');
+
+      // 2. Strict FLAC search returns ONLY local true FLAC, excludes mp3 and lossy external catalog.
+      const flacRes = await (await fetch(`${uBase}/api/v1/search?q=${encodeURIComponent('Кино')}&quality=flac`)).json();
+      assert.equal(flacRes.meta.quality, 'flac');
+      assert.equal(flacRes.meta.externalIncluded, false);
+      assert.equal(flacRes.tracks.length, 1);
+      assert.equal(flacRes.tracks[0].id, uFlacTrackId);
+
+      // 3. Strict FLAC stream returns 503 LOSSLESS_SOURCE_UNAVAILABLE when no lossless provider exists.
+      const strictStream = await fetch(`${uBase}/api/v1/discover/stream/deezer/888?quality=flac`);
+      assert.equal(strictStream.status, 503);
+      assert.equal((await strictStream.json()).error.code, 'LOSSLESS_SOURCE_UNAVAILABLE');
+      assert.equal(dlCount, 0);
+
+      // 4. HEAD and ?persist=0 do NOT trigger auto-persist.
+      const headStream = await fetch(`${uBase}/api/v1/discover/stream/deezer/888`, { method: 'HEAD' });
+      assert.equal(headStream.status, 200);
+      assert.equal(headStream.headers.get('x-mwl-stream-kind'), 'full');
+      assert.equal(headStream.headers.get('x-mwl-auto-persist'), 'skipped');
+      assert.equal(headStream.headers.get('x-mwl-lossless'), '0');
+      assert.equal(dlCount, 1);
+
+      // 5. Normal GET triggers deduplicated background auto-persist reusing cached stream (dlCount stays 1).
+      const liveStream = await fetch(`${uBase}/api/v1/discover/stream/deezer/888`);
+      assert.equal(liveStream.status, 200);
+      assert.equal(liveStream.headers.get('x-mwl-auto-persist'), 'queued');
+      assert.deepEqual(Buffer.from(await liveStream.arrayBuffer()), sampleLossy);
+      assert.equal(dlCount, 1);
+
+      let persistedLink = null;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        persistedLink = uDb
+          .prepare('SELECT track_id, is_lossless FROM external_track_links WHERE provider = ? AND external_id = ?')
+          .get('deezer', '888');
+        if (persistedLink) break;
+      }
+      assert.ok(persistedLink);
+      assert.equal(persistedLink.is_lossless, 0);
+
+      // 6. Repeat stream hits the permanent local library track directly.
+      const localStream = await fetch(`${uBase}/api/v1/discover/stream/deezer/888`);
+      assert.equal(localStream.status, 200);
+      assert.equal(localStream.headers.get('x-mwl-stream-kind'), 'local');
+      assert.equal(localStream.headers.get('x-mwl-track-id'), persistedLink.track_id);
+      assert.equal(localStream.headers.get('x-mwl-auto-persist'), 'persisted');
+      assert.equal(dlCount, 1);
+
+      // 7. POST /api/v1/tracks/resolve-external seamlessly likes & adds to playlist (and rejects bad playlistId).
+      const badPl = await fetch(`${uBase}/api/v1/tracks/resolve-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'deezer', externalId: '999', playlistId: 'missing' }),
+      });
+      assert.equal(badPl.status, 404);
+      assert.equal(dlCount, 1);
+
+      const resolvedNew = await fetch(`${uBase}/api/v1/tracks/resolve-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'deezer',
+          externalId: '999',
+          like: true,
+          playlistId: uPlaylistId,
+        }),
+      });
+      assert.equal(resolvedNew.status, 201);
+      const rJson = await resolvedNew.json();
+      assert.equal(rJson.existed, false);
+      assert.equal(rJson.persisted, true);
+      assert.equal(rJson.quality, 'lossy');
+      assert.equal(rJson.track.isLiked, true);
+      assert.equal(dlCount, 2);
+
+      const resolvedAgain = await fetch(`${uBase}/api/v1/tracks/resolve-external`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'deezer', externalId: '999' }),
+      });
+      assert.equal(resolvedAgain.status, 200);
+      assert.equal((await resolvedAgain.json()).existed, true);
+      assert.equal(dlCount, 2);
+
+      // 8. External artist detail route returns unified DTO with local track swapped in.
+      const extArtist = await (await fetch(`${uBase}/api/v1/artists/ext:deezer:555`)).json();
+      assert.equal(extArtist.id, 'ext:deezer:555');
+      assert.equal(extArtist.tracks[0].id, uFlacTrackId);
+      assert.equal(extArtist.tracks[0].isLossless, true);
+    } finally {
+      globalThis.fetch = origFetch;
+      await new Promise((resolve) => uServer.close(resolve));
+      uDb.close();
+      fs.rmSync(uDir, { recursive: true, force: true });
     }
   });
 });

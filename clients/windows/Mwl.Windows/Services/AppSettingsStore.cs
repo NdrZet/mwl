@@ -15,7 +15,7 @@ public sealed class AppSettingsData
     public bool LibraryExpanded { get; set; } = true;
     public double LibraryWidth { get; set; } = 320;
     public string RightPanelMode { get; set; } = "nowplaying"; // none | nowplaying | queue | lyrics
-    public string HomeFilter { get; set; } = "all"; // all | music | discover
+    public string HomeFilter { get; set; } = "all"; // all | music | mixes
 
     public double Volume { get; set; } = 0.5;
     public double LastNonZeroVolume { get; set; } = 0.5;
@@ -52,7 +52,7 @@ public sealed class AppSettingsData
     public string LyricsFontScale { get; set; } = "normal"; // compact | normal | large
     public bool EnableOnlineDiscovery { get; set; } = true;
     public bool IncludeExternalInRadio { get; set; } = true;
-    public string TrackSort { get; set; } = "title";
+    public bool FlacOnlySearch { get; set; }
     public string AlbumSort { get; set; } = "title";
     public string StatsRange { get; set; } = "30d";
 }
@@ -118,7 +118,7 @@ public sealed class AppSettingsStore
         parsed.RightPanelMode = parsed.RightPanelMode is "none" or "nowplaying" or "queue" or "lyrics"
             ? parsed.RightPanelMode
             : "nowplaying";
-        parsed.HomeFilter = parsed.HomeFilter is "all" or "music" or "discover"
+        parsed.HomeFilter = parsed.HomeFilter is "all" or "music" or "mixes"
             ? parsed.HomeFilter
             : "all";
         if (!SupportedTranslateLangs.Contains(parsed.TranslateTargetLang ?? string.Empty))
@@ -133,7 +133,6 @@ public sealed class AppSettingsStore
         parsed.Backdrop = normalizedBackdrop is "mica_alt" or "mica" or "acrylic" ? normalizedBackdrop : "mica_alt";
         var normalizedScale = (parsed.LyricsFontScale ?? "normal").Trim().ToLowerInvariant();
         parsed.LyricsFontScale = normalizedScale is "compact" or "normal" or "large" ? normalizedScale : "normal";
-        parsed.TrackSort = parsed.TrackSort is "title" or "added" or "recent" ? parsed.TrackSort : "title";
         parsed.AlbumSort = parsed.AlbumSort is "title" or "year_desc" or "year_asc" or "artist" ? parsed.AlbumSort : "title";
         parsed.StatsRange = parsed.StatsRange is "7d" or "30d" or "all" ? parsed.StatsRange : "30d";
         parsed.LastQueue ??= [];

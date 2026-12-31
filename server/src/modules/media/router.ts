@@ -10,13 +10,15 @@ import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
 import { splitArtistCredits } from '../../utils/artists';
 import { normalizeKey, sha256Hex } from '../../utils/crypto';
-import { matchesIfRange, parseIfNoneMatch, SingleFlight } from '../../utils/http';
+import { parseIfNoneMatch, SingleFlight } from '../../utils/http';
+import { sendAudioFileStream } from '../../utils/streaming';
 import {
   isValidLangCode,
   resolveContainedFileAsync,
   resolveCoverFileAsync,
 } from '../../utils/paths';
 import { getServerSettings } from '../../utils/settings';
+import type { DiscoverService } from '../discover/service';
 
 const translateSchema = z.object({
   text: z.string().trim().min(1),
@@ -196,7 +198,7 @@ async function sendCoverFile(
   pipeline(fs.createReadStream(coverPath), res, (err) => logPipelineError('cover', err));
 }
 
-export function createMediaRouter(config: AppConfig, db: SqliteDb) {
+export function createMediaRouter(config: AppConfig, db: SqliteDb, discover?: DiscoverService) {
   const router = Router();
   const lyricsFlight = new SingleFlight<{
     trackId: string;
@@ -244,102 +246,15 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
         throw Errors.notFound('Audio file unavailable');
       }
 
-      let stat: fs.Stats;
-      try {
-        stat = await fs.promises.stat(filePath);
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'ENOENT' || code === 'ENOTDIR') {
-          throw Errors.notFound('Audio file unavailable');
-        }
-        throw err;
-      }
-
-      const fileSize = stat.size;
-      const etag = `"${track.content_etag}"`;
-      res.setHeader('ETag', etag);
-      res.setHeader('Last-Modified', stat.mtime.toUTCString());
-      res.setHeader('Accept-Ranges', 'bytes');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-
-      if (!req.headers.range && parseIfNoneMatch(req.headers['if-none-match'], etag)) {
-        res.status(304).end();
-        return;
-      }
-
-      const rawRange = req.headers.range;
-      const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined;
-      const rangeAllowed = rawRange && matchesIfRange(ifRange, etag, stat.mtimeMs);
-
-      if (rangeAllowed && rawRange) {
-        // RFC 9110: multi-range requests fall back cleanly to 200 full representation.
-        if (rawRange.includes(',')) {
-          res.writeHead(200, {
-            'Content-Length': fileSize,
-            'Content-Type': track.mime_type,
-          });
-          if (req.method === 'HEAD') {
-            res.end();
-            return;
-          }
-          pipeline(fs.createReadStream(filePath), res, (err) => logPipelineError('stream', err));
-          return;
-        }
-
-        const match = /^bytes=(\d*)-(\d*)$/.exec(rawRange.trim());
-        if (!match || (match[1] === '' && match[2] === '')) {
-          res.setHeader('Content-Range', `bytes */${fileSize}`);
-          res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid Range header' } });
-          return;
-        }
-
-        let start: number;
-        let end: number;
-        if (match[1] === '') {
-          const suffix = Number.parseInt(match[2] ?? '', 10);
-          if (!Number.isFinite(suffix) || suffix <= 0 || fileSize === 0) {
-            res.setHeader('Content-Range', `bytes */${fileSize}`);
-            res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid suffix range' } });
-            return;
-          }
-          start = Math.max(0, fileSize - suffix);
-          end = fileSize - 1;
-        } else {
-          start = Number.parseInt(match[1] ?? '', 10);
-          end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
-        }
-
-        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || end < start) {
-          res.setHeader('Content-Range', `bytes */${fileSize}`);
-          res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Range out of bounds' } });
-          return;
-        }
-
-        const chunkSize = end - start + 1;
-        res.writeHead(206, {
-          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-          'Content-Length': chunkSize,
-          'Content-Type': track.mime_type,
-        });
-        if (req.method === 'HEAD') {
-          res.end();
-          return;
-        }
-        pipeline(fs.createReadStream(filePath, { start, end }), res, (err) =>
-          logPipelineError('stream-range', err)
-        );
-        return;
-      }
-
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': track.mime_type,
+      const streamed = await sendAudioFileStream(req, res, {
+        filePath,
+        contentType: track.mime_type,
+        etag: `"${track.content_etag}"`,
+        logLabel: 'stream',
       });
-      if (req.method === 'HEAD') {
-        res.end();
-        return;
+      if (!streamed) {
+        throw Errors.notFound('Audio file unavailable');
       }
-      pipeline(fs.createReadStream(filePath), res, (err) => logPipelineError('stream', err));
     })
   );
 
@@ -410,7 +325,99 @@ export function createMediaRouter(config: AppConfig, db: SqliteDb) {
   router.get(
     '/tracks/:id/lyrics',
     asyncHandler(async (req, res) => {
-      const trackId = String(req.params.id);
+      let trackId = String(req.params.id);
+      const extMatch = /^ext:(deezer|itunes):([a-zA-Z0-9_-]{1,64})$/.exec(trackId);
+      if (extMatch) {
+        const linked = db
+          .prepare(`
+            SELECT l.track_id
+            FROM external_track_links l
+            JOIN tracks t ON t.id = l.track_id AND t.is_available = 1
+            WHERE l.provider = ? AND l.external_id = ?
+          `)
+          .get(extMatch[1], extMatch[2]) as { track_id: string } | undefined;
+        if (linked) {
+          trackId = linked.track_id;
+        } else {
+          if (!discover) {
+            res.json({ trackId, content: null, isSynced: false, source: 'none' });
+            return;
+          }
+          const extMeta = await discover.resolveTrackMetadata(
+            extMatch[1] as 'deezer' | 'itunes',
+            extMatch[2]!
+          );
+          if (!extMeta?.title || !extMeta?.artist) {
+            res.json({ trackId, content: null, isSynced: false, source: 'none' });
+            return;
+          }
+          const settings = getServerSettings(db, config);
+          if (!settings.lyricsAutoFetch) {
+            res.json({ trackId, content: null, isSynced: false, source: 'none' });
+            return;
+          }
+          const extHasCyrillic =
+            CYRILLIC_RE.test(extMeta.title) ||
+            CYRILLIC_RE.test(extMeta.artist) ||
+            CYRILLIC_RE.test(extMeta.album);
+          const primaryArtist = splitArtistCredits(extMeta.artist)[0] ?? extMeta.artist;
+          let content: string | null = null;
+          let source: 'lrclib' | 'none' = 'none';
+          try {
+            const url = new URL('https://lrclib.net/api/get');
+            url.searchParams.set('track_name', extMeta.title);
+            url.searchParams.set('artist_name', primaryArtist);
+            if (extMeta.album) url.searchParams.set('album_name', extMeta.album);
+            const upstream = await fetch(url.toString(), {
+              headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
+              signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+            });
+            if (upstream.ok) {
+              const data = (await upstream.json()) as LrclibCandidate;
+              const candidate = data.syncedLyrics || data.plainLyrics || null;
+              if (candidate && (extHasCyrillic || !isPredominantlyCyrillic(candidate))) {
+                content = candidate;
+                source = 'lrclib';
+              }
+            }
+            if (!content) {
+              const searchUrl = new URL('https://lrclib.net/api/search');
+              searchUrl.searchParams.set('track_name', extMeta.title);
+              searchUrl.searchParams.set('artist_name', primaryArtist);
+              const searchRes = await fetch(searchUrl.toString(), {
+                headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
+                signal: AbortSignal.timeout(config.upstreamTimeoutMs),
+              });
+              if (searchRes.ok) {
+                const list = (await searchRes.json()) as unknown;
+                if (Array.isArray(list)) {
+                  const picked = pickBestLrclibCandidate(
+                    list as LrclibCandidate[],
+                    0,
+                    !extHasCyrillic,
+                    extMeta.title,
+                    extMeta.artist
+                  );
+                  if (picked) {
+                    content = picked;
+                    source = 'lrclib';
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            console.error('External LRCLIB fetch failed:', (err as Error).message);
+          }
+          res.json({
+            trackId,
+            content,
+            isSynced: content ? LRC_TIME_RE.test(content) : false,
+            source,
+          });
+          return;
+        }
+      }
+
       const track = findTrackMedia.get(trackId) as
         | {
             id: string;

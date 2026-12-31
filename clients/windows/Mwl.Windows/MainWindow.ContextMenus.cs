@@ -47,23 +47,16 @@ public sealed partial class MainWindow
         };
         flyout.Items.Add(addQueueItem);
 
-        if (row.IsExternal && !row.InLibrary)
+        var likeItem = new MenuFlyoutItem
         {
-            var importItem = new MenuFlyoutItem { Text = Loc.Get("ImportToLibrary"), Icon = new FontIcon { Glyph = "\uE896" } };
-            importItem.Click += async (_, _) => await ImportExternalTrackAsync(row);
-            flyout.Items.Add(importItem);
-        }
+            Text = Loc.Get(row.IsLiked ? "Unlike" : "Like"),
+            Icon = new FontIcon { Glyph = row.IsLiked ? "\uE73E" : "\uEB51" },
+        };
+        likeItem.Click += async (_, _) => await ToggleLikeAsync(row.Track, !row.IsLiked);
+        flyout.Items.Add(likeItem);
 
         if (!row.IsExternal)
         {
-            var likeItem = new MenuFlyoutItem
-            {
-                Text = Loc.Get(row.IsLiked ? "Unlike" : "Like"),
-                Icon = new FontIcon { Glyph = row.IsLiked ? "\uE73E" : "\uEB51" },
-            };
-            likeItem.Click += async (_, _) => await ToggleLikeAsync(row.Id, !row.IsLiked);
-            flyout.Items.Add(likeItem);
-
             var pinItem = new MenuFlyoutItem
             {
                 Text = Loc.Get(row.IsPinned ? "SavedOfflineTooltip" : "SaveOfflineTooltip"),
@@ -71,25 +64,25 @@ public sealed partial class MainWindow
             };
             pinItem.Click += async (_, _) => await TogglePinTrackAsync(row.Id);
             flyout.Items.Add(pinItem);
-
-            var playlistSub = new MenuFlyoutSubItem { Text = Loc.Get("AddToPlaylist"), Icon = new FontIcon { Glyph = "\uE90B" } };
-            var lists = _cache.GetMirrorPlaylists();
-            if (lists.Count == 0)
-            {
-                playlistSub.Items.Add(new MenuFlyoutItem { Text = Loc.Get("EmptyPlaylists"), IsEnabled = false });
-            }
-            else
-            {
-                foreach (var p in lists)
-                {
-                    var pItem = new MenuFlyoutItem { Text = p.Name };
-                    var captured = p;
-                    pItem.Click += async (_, _) => await AddTrackToPlaylistAsync(captured, row.Id);
-                    playlistSub.Items.Add(pItem);
-                }
-            }
-            flyout.Items.Add(playlistSub);
         }
+
+        var playlistSub = new MenuFlyoutSubItem { Text = Loc.Get("AddToPlaylist"), Icon = new FontIcon { Glyph = "\uE90B" } };
+        var lists = _cache.GetMirrorPlaylists();
+        if (lists.Count == 0)
+        {
+            playlistSub.Items.Add(new MenuFlyoutItem { Text = Loc.Get("EmptyPlaylists"), IsEnabled = false });
+        }
+        else
+        {
+            foreach (var p in lists)
+            {
+                var pItem = new MenuFlyoutItem { Text = p.Name };
+                var captured = p;
+                pItem.Click += async (_, _) => await AddTrackToPlaylistAsync(captured, row.Track);
+                playlistSub.Items.Add(pItem);
+            }
+        }
+        flyout.Items.Add(playlistSub);
 
         // Sleep timer submenu
         var sleepSub = new MenuFlyoutSubItem { Text = Loc.Get("SleepTimer"), Icon = new FontIcon { Glyph = "\uEC92" } };
@@ -199,24 +192,17 @@ public sealed partial class MainWindow
         var t = row.Track;
         var lines = new List<string>
         {
-            $"Title: {t.Title}",
-            $"Artist: {t.ArtistName}",
-            $"Album: {t.AlbumTitle}",
-            $"Duration: {row.DurationDisplay}",
+            $"{Loc.Get("ColTitle")}: {t.Title}",
+            $"{Loc.Get("SortArtist")}: {t.ArtistName}",
+            $"{Loc.Get("ColAlbum")}: {t.AlbumTitle}",
+            $"{Loc.Get("ColDuration")}: {row.DurationDisplay}",
         };
-        if (row.IsExternal)
-        {
-            lines.Add($"Source: {row.ExternalProvider?.ToUpperInvariant() ?? "ONLINE"} ({(row.IsPreview ? "30s Preview" : "Full stream")})");
-            lines.Add($"In Library: {(row.InLibrary ? "Yes" : "No")}");
-        }
-        else
-        {
-            if (t.Year.HasValue) lines.Add($"Year: {t.Year}");
-            if (!string.IsNullOrWhiteSpace(t.Genre)) lines.Add($"Genre: {t.Genre}");
-            lines.Add($"Format: {AudioQualityFormatter.FormatFullBadge(t)}");
-            lines.Add($"File Size: {AudioQualityFormatter.FormatBytes(t.FileSize)}");
-            lines.Add($"Offline: {(row.IsPinned ? "Pinned" : "Not pinned")}");
-        }
+        if (t.Year.HasValue) lines.Add($"{Loc.Get("DetailsYear")}: {t.Year}");
+        if (!string.IsNullOrWhiteSpace(t.Genre)) lines.Add($"{Loc.Get("DetailsGenre")}: {t.Genre}");
+        var fmt = AudioQualityFormatter.FormatFullBadge(t);
+        if (!string.IsNullOrWhiteSpace(fmt)) lines.Add($"{Loc.Get("DetailsFormat")}: {fmt}");
+        if (t.FileSize > 0) lines.Add($"{Loc.Get("DetailsFileSize")}: {AudioQualityFormatter.FormatBytes(t.FileSize)}");
+        if (!row.IsExternal) lines.Add($"{Loc.Get("NavDownloads")}: {(row.IsPinned ? Loc.Get("DetailsPinned") : Loc.Get("DetailsNotPinned"))}");
 
         var dialog = new ContentDialog
         {

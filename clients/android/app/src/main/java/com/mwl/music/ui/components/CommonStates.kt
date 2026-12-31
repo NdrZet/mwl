@@ -34,7 +34,6 @@ import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.LibraryAdd
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Radio
@@ -336,8 +335,8 @@ fun MediaCard(
             if (!badge.isNullOrBlank()) {
                 BadgeChip(
                     text = badge,
-                    backgroundColor = extendedColors.onlineBadgeBg.copy(alpha = 0.94f),
-                    contentColor = extendedColors.onlineBadgeContent,
+                    backgroundColor = extendedColors.losslessBadgeBg.copy(alpha = 0.94f),
+                    contentColor = extendedColors.losslessBadgeContent,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp)
@@ -389,7 +388,6 @@ fun TrackActionsBottomSheet(
     onStartRadio: () -> Unit,
     onGoToAlbum: (() -> Unit)?,
     onGoToArtist: (() -> Unit)?,
-    onImport: (() -> Unit)?,
     extraActionLabel: String? = null,
     onExtraAction: (() -> Unit)? = null
 ) {
@@ -397,7 +395,8 @@ fun TrackActionsBottomSheet(
     val extendedColors = LocalExtendedColors.current
     val colorScheme = MaterialTheme.colorScheme
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val qualityBadge = if (!track.isPreview) AudioFormatters.formatQualityBadge(track) else null
+    val qualityBadge = AudioFormatters.formatQualityBadge(track)
+    val isLossless = AudioFormatters.isLossless(track)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -441,25 +440,12 @@ fun TrackActionsBottomSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (track.isPreview || isPinned || qualityBadge != null || track.isExternal) {
+                    if (isPinned || qualityBadge != null) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (track.isPreview) {
-                                BadgeChip(
-                                    text = strings.previewBadge,
-                                    backgroundColor = extendedColors.previewBadgeBg,
-                                    contentColor = extendedColors.previewBadgeContent
-                                )
-                            } else if (track.isExternal) {
-                                BadgeChip(
-                                    text = if (track.inLibrary) strings.inLibraryBadge else strings.onlineBadge,
-                                    backgroundColor = extendedColors.onlineBadgeBg,
-                                    contentColor = extendedColors.onlineBadgeContent
-                                )
-                            }
                             if (isPinned) {
                                 BadgeChip(
                                     text = strings.offlineBadge,
@@ -470,8 +456,16 @@ fun TrackActionsBottomSheet(
                             if (qualityBadge != null) {
                                 BadgeChip(
                                     text = qualityBadge,
-                                    backgroundColor = colorScheme.surfaceContainerHighest,
-                                    contentColor = colorScheme.onSurfaceVariant
+                                    backgroundColor = if (isLossless) {
+                                        extendedColors.losslessBadgeBg
+                                    } else {
+                                        colorScheme.surfaceContainerHighest
+                                    },
+                                    contentColor = if (isLossless) {
+                                        extendedColors.losslessBadgeContent
+                                    } else {
+                                        colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
                         }
@@ -516,15 +510,6 @@ fun TrackActionsBottomSheet(
                     showProgress = isPinning,
                     tint = if (isPinned) extendedColors.offlineBadgeContent else colorScheme.onSurface,
                     onClick = onTogglePin
-                )
-            }
-
-            if (onImport != null) {
-                SheetActionRow(
-                    icon = Icons.Rounded.LibraryAdd,
-                    label = strings.importToLibrary,
-                    tint = extendedColors.onlineBadgeContent,
-                    onClick = onImport
                 )
             }
 

@@ -35,7 +35,6 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Shuffle
@@ -117,11 +116,10 @@ fun LibraryScreen(
     )
 
     val subTabs = listOf(
-        LibrarySubTab.TRACKS to strings.libraryTabTracks,
+        LibrarySubTab.PLAYLISTS to strings.libraryTabPlaylists,
         LibrarySubTab.LIKED to strings.libraryTabLiked,
         LibrarySubTab.ALBUMS to strings.libraryTabAlbums,
         LibrarySubTab.ARTISTS to strings.libraryTabArtists,
-        LibrarySubTab.PLAYLISTS to strings.libraryTabPlaylists,
         LibrarySubTab.DOWNLOADS to strings.libraryTabDownloads
     )
 
@@ -158,35 +156,6 @@ fun LibraryScreen(
                 .weight(1f)
         ) {
             when (state.activeSubTab) {
-                LibrarySubTab.TRACKS -> {
-                    val sortOptions = listOf(
-                        "title" to strings.sortTitle,
-                        "recent" to strings.sortRecent,
-                        "added" to strings.sortAdded
-                    )
-                    PaginatedTrackList(
-                        tracks = state.tracks,
-                        isLoading = state.isLoadingTracks,
-                        isLoadingMore = state.isLoadingMoreTracks,
-                        hasMore = !state.tracksNextCursor.isNullOrBlank(),
-                        error = state.tracksError,
-                        currentTrackId = playbackState.currentTrack?.resolvedId,
-                        isPlaying = playbackState.isPlaying,
-                        pinnedIds = pinnedIds,
-                        sourceContext = "library_tracks",
-                        emptyIcon = Icons.Rounded.MusicNote,
-                        emptyTitle = strings.emptyTracksTitle,
-                        emptySubtitle = strings.emptyTracksSubtitle,
-                        sortOptions = sortOptions,
-                        activeSort = state.tracksSort,
-                        onSelectSort = { viewModel.setTracksSort(it) },
-                        onRetry = { viewModel.refreshLibraryTab() },
-                        onLoadMore = { viewModel.loadMoreTracks() },
-                        viewModel = viewModel,
-                        contentPadding = listContentPadding
-                    )
-                }
-
                 LibrarySubTab.LIKED -> {
                     PaginatedTrackList(
                         tracks = state.likedTracks,
@@ -201,9 +170,6 @@ fun LibraryScreen(
                         emptyIcon = Icons.Rounded.FavoriteBorder,
                         emptyTitle = strings.emptyLikedTitle,
                         emptySubtitle = strings.emptyLikedSubtitle,
-                        sortOptions = emptyList(),
-                        activeSort = "",
-                        onSelectSort = {},
                         onRetry = { viewModel.refreshLibraryTab() },
                         onLoadMore = { viewModel.loadMoreLiked() },
                         viewModel = viewModel,
@@ -515,9 +481,6 @@ private fun PaginatedTrackList(
     emptyIcon: androidx.compose.ui.graphics.vector.ImageVector,
     emptyTitle: String,
     emptySubtitle: String,
-    sortOptions: List<Pair<String, String>>,
-    activeSort: String,
-    onSelectSort: (String) -> Unit,
     onRetry: () -> Unit,
     onLoadMore: () -> Unit,
     viewModel: MainViewModel,
@@ -560,15 +523,6 @@ private fun PaginatedTrackList(
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (sortOptions.isNotEmpty()) {
-                            SortHeaderBar(
-                                countText = LocalStrings.current.tracksCount(tracks.size),
-                                sortOptions = sortOptions,
-                                activeSort = activeSort,
-                                onSelectSort = onSelectSort,
-                                applyHorizontalPadding = false
-                            )
-                        }
                         PlayShuffleBar(
                             onPlayAll = { viewModel.playTracks(tracks, 0, sourceContext) },
                             onShuffleAll = { viewModel.playTracks(tracks.shuffled(), 0, sourceContext) }
@@ -638,8 +592,7 @@ private fun SortHeaderBar(
     countText: String,
     sortOptions: List<Pair<String, String>>,
     activeSort: String,
-    onSelectSort: (String) -> Unit,
-    applyHorizontalPadding: Boolean = true
+    onSelectSort: (String) -> Unit
 ) {
     val strings = LocalStrings.current
     var expanded by remember { mutableStateOf(false) }
@@ -648,7 +601,7 @@ private fun SortHeaderBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = if (applyHorizontalPadding) 6.dp else 0.dp),
+            .padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {

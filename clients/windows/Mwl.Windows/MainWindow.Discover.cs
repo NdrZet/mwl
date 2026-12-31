@@ -10,7 +10,6 @@ namespace Mwl.Windows;
 public sealed partial class MainWindow
 {
     private long _homeVersion;
-    private long _discoverVersion;
     private long _searchVersion;
     private CancellationTokenSource? _searchCts;
     private bool _suppressSearchBox;
@@ -36,22 +35,21 @@ public sealed partial class MainWindow
         var inactive = (Style)Application.Current.Resources["FluentPillButtonStyle"];
         HomeFilterAllBtn.Style = f == "all" ? active : inactive;
         HomeFilterMusicBtn.Style = f == "music" ? active : inactive;
-        HomeFilterDiscoverBtn.Style = f == "discover" ? active : inactive;
+        HomeFilterMixesBtn.Style = f == "mixes" ? active : inactive;
     }
 
     private void ApplyHomeSectionVisibility()
     {
         var f = _settings.Data.HomeFilter;
         var showMusic = f is "all" or "music";
-        var showDiscover = _settings.Data.EnableOnlineDiscovery && f is "all" or "discover";
+        var showMixes = f is "all" or "mixes";
 
         HomeQuickPicksGrid.Visibility = showMusic && _homeQuickPicks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        HomeMadeForYouSection.Visibility = showMusic && _homeMadeForYou.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        HomeMadeForYouSection.Visibility = showMixes && _homeMadeForYou.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         HomeAlbumsSection.Visibility = showMusic && _homeAlbums.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         HomeBecauseSection.Visibility = showMusic && _homeBecauseTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         HomeRecommendedSection.Visibility = showMusic && _homeTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         HomeTopArtistsSection.Visibility = showMusic && _homeTopArtists.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        HomeDiscoverSection.Visibility = showDiscover && _homeDiscoverTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void PopulateHomeFromCache()
@@ -168,6 +166,7 @@ public sealed partial class MainWindow
         _homeMadeForYou.Clear();
         foreach (var mix in recs.MadeForYou)
         {
+            RegisterExternalTracksFromUnified(mix.Tracks);
             var capturedTracks = mix.Tracks;
             var vm = new MixCardViewModel(
                 mix.Id,
@@ -187,6 +186,7 @@ public sealed partial class MainWindow
 
         if (recs.BecauseYouListenedTo is { Tracks.Count: > 0 } because)
         {
+            RegisterExternalTracksFromUnified(because.Tracks);
             var seedName = because.SeedArtist?.Name ?? because.SeedTrack?.Title ?? string.Empty;
             HomeBecauseTitle.Text = $"{Loc.Get("BecauseYouListenedTo")} {seedName}";
             PopulateTrackRows(_homeBecauseTracks, because.Tracks);
@@ -196,21 +196,55 @@ public sealed partial class MainWindow
             _homeBecauseTracks.Clear();
         }
 
-        var recTracks = recs.RecommendedTracks.Count > 0 ? recs.RecommendedTracks : recs.RecentlyPlayed;
-        PopulateTrackRows(_homeTracks, recTracks);
+        // Merge recommendations and trending tracks seamlessly into a single deduplicated list.
+        var baseTracks = recs.RecommendedTracks.Count > 0 ? recs.RecommendedTracks : recs.RecentlyPlayed;
+        var merged = new List<TrackDto>(baseTracks.Count + recs.DiscoverOnline.Count);
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var discoverDtos = RegisterAndConvertExternalTracks(recs.DiscoverOnline);
-        PopulateTrackRows(_homeDiscoverTracks, discoverDtos);
+        void TryAdd(TrackDto track)
+        {
+            if (seenIds.Contains(track.Id)) return;
+            var normKey = BuildNormalizedTrackKey(track.Title, track.ArtistName);
+            if (normKey.Length > 1 && seenKeys.Contains(normKey)) return;
+            if (!string.IsNullOrWhiteSpace(track.LocalTrackId) && seenIds.Contains(track.LocalTrackId)) return;
+            seenIds.Add(track.Id);
+            if (normKey.Length > 1) seenKeys.Add(normKey);
+            merged.Add(track);
+        }
 
+        foreach (var t in baseTracks)
+        {
+            RegisterExternalTrackIfNeeded(t);
+            TryAdd(t);
+        }
+
+        if (_settings.Data.EnableOnlineDiscovery && recs.DiscoverOnline.Count > 0)
+        {
+            var extDtos = RegisterAndConvertExternalTracks(recs.DiscoverOnline);
+            foreach (var t in extDtos)
+            {
+                TryAdd(t);
+            }
+        }
+
+        PopulateTrackRows(_homeTracks, merged.Take(25).ToList());
         PopulateArtistCards(_homeTopArtists, recs.TopArtists);
     }
 
+    private static string BuildNormalizedTrackKey(string title, string artist) =>
+        $"{(title ?? string.Empty).Trim().ToLowerInvariant()}|{(artist ?? string.Empty).Trim().ToLowerInvariant()}";
+
     private async Task LoadQuickPickCoverAsync(QuickPickViewModel qp)
     {
-        if (qp.Track is null || string.IsNullOrEmpty(qp.Track.CoverHash)) return;
+        if (qp.Track is null) return;
         try
         {
-            var path = await _covers.GetCachedOrFetchTrackCoverPathAsync(qp.Track.Id, qp.Track.CoverHash, "thumb");
+            string? path = null;
+            if (!string.IsNullOrEmpty(qp.Track.CoverHash))
+                path = await _covers.GetCachedOrFetchTrackCoverPathAsync(qp.Track.Id, qp.Track.CoverHash, "thumb");
+            else if (!string.IsNullOrWhiteSpace(qp.Track.CoverUrl))
+                path = await _covers.GetCachedOrFetchExternalCoverPathAsync($"qp:{qp.Track.Id}", qp.Track.CoverUrl);
             if (path is not null) DispatcherQueue.TryEnqueue(() => qp.CoverImage = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 64));
         }
         catch { }
@@ -237,91 +271,50 @@ public sealed partial class MainWindow
     private async void OnQuickPickClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is not QuickPickViewModel qp) return;
-        switch (qp.Kind)
+        try
         {
-            case "liked": await NavigateAsync(new NavRoute("liked")); break;
-            case "downloads": await NavigateAsync(new NavRoute("downloads")); break;
-            case "track" when qp.Track is not null:
-                await _player.PlayTrackAsync(qp.Track, _homeQuickPicks.Where(x => x.Track is not null).Select(x => x.Track!).ToList(), sourceContext: "home");
-                break;
+            switch (qp.Kind)
+            {
+                case "liked": await NavigateAsync(new NavRoute("liked")); break;
+                case "downloads": await NavigateAsync(new NavRoute("downloads")); break;
+                case "track" when qp.Track is not null:
+                    await _player.PlayTrackAsync(qp.Track, _homeQuickPicks.Where(x => x.Track is not null).Select(x => x.Track!).ToList(), sourceContext: "home");
+                    break;
+            }
         }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async void OnMixCardClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is MixCardViewModel mix && mix.Tracks.Count > 0)
+        if (e.ClickedItem is not MixCardViewModel mix || mix.Tracks.Count == 0) return;
+        try
         {
             await _player.PlayTrackAsync(mix.Tracks[0], mix.Tracks, sourceContext: $"mix:{mix.Id}");
         }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
-    // ==================== DISCOVER / RADIO HUB ====================
+    // ==================== EXTERNAL TRACK METADATA HELPERS ====================
 
-    private async Task LoadDiscoverHubAsync()
+    private void RegisterExternalTracksFromUnified(IReadOnlyList<TrackDto> tracks)
     {
-        var version = Interlocked.Increment(ref _discoverVersion);
-        DiscoverLoadingRing.IsActive = true;
-        DiscoverLoadingRing.Visibility = Visibility.Visible;
-        DiscoverEmptyText.Visibility = Visibility.Collapsed;
-        DiscoverCapBanner.Visibility = Visibility.Collapsed;
+        foreach (var t in tracks)
+        {
+            RegisterExternalTrackIfNeeded(t);
+        }
+    }
 
-        if (!_settings.Data.EnableOnlineDiscovery || _isOffline)
-        {
-            _discoverTracks.Clear();
-            DiscoverEmptyText.Visibility = Visibility.Visible;
-            DiscoverLoadingRing.IsActive = false;
-            DiscoverLoadingRing.Visibility = Visibility.Collapsed;
-            return;
-        }
-
-        try
-        {
-            var caps = await _api.GetDiscoverCapabilitiesAsync();
-            if (version != Interlocked.Read(ref _discoverVersion)) return;
-            if (!caps.Enabled)
-            {
-                DiscoverCapBanner.Visibility = Visibility.Visible;
-                DiscoverCapText.Text = "Online discovery is disabled on this server.";
-                _discoverTracks.Clear();
-                DiscoverEmptyText.Visibility = Visibility.Visible;
-                return;
-            }
-            if (!caps.CanFullStream && caps.CanPreviewStream)
-            {
-                DiscoverCapBanner.Visibility = Visibility.Visible;
-                DiscoverCapText.Text = caps.ImporterAvailable
-                    ? "Streaming 30-second previews from external providers. Imports use the server's configured importer."
-                    : "Streaming 30-second previews from Deezer / iTunes. Upload full tracks in Web Admin or configure YT_DLP_PATH for full imports.";
-            }
-
-            var trending = await _api.GetDiscoverTrendingAsync(limit: 30);
-            if (version != Interlocked.Read(ref _discoverVersion)) return;
-            var dtos = RegisterAndConvertExternalTracks(trending.Tracks);
-            PopulateTrackRows(_discoverTracks, dtos);
-            DiscoverEmptyText.Visibility = dtos.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-            SetOfflineState(false);
-        }
-        catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
-        {
-            if (version != Interlocked.Read(ref _discoverVersion)) return;
-            SetOfflineState(true);
-            _discoverTracks.Clear();
-            DiscoverEmptyText.Visibility = Visibility.Visible;
-        }
-        catch (Exception ex)
-        {
-            if (version != Interlocked.Read(ref _discoverVersion)) return;
-            DiscoverEmptyText.Text = ex.Message;
-            DiscoverEmptyText.Visibility = Visibility.Visible;
-        }
-        finally
-        {
-            if (version == Interlocked.Read(ref _discoverVersion))
-            {
-                DiscoverLoadingRing.IsActive = false;
-                DiscoverLoadingRing.Visibility = Visibility.Collapsed;
-            }
-        }
+    private void RegisterExternalTrackIfNeeded(TrackDto t)
+    {
+        if (!t.IsExternal && string.IsNullOrWhiteSpace(t.ExternalId)) return;
+        _externalTracksById[t.Id] = new ExternalTrackMeta(
+            t.Provider ?? "deezer",
+            t.ExternalId ?? t.Id,
+            t.IsPreview,
+            t.CoverUrl,
+            t.InLibrary,
+            t.LocalTrackId);
     }
 
     private List<TrackDto> RegisterAndConvertExternalTracks(IReadOnlyList<ExternalTrackDto> items)
@@ -346,24 +339,19 @@ public sealed partial class MainWindow
     {
         try
         {
-            var res = await _api.GetRadioAsync(trackId: seed.IsExternal ? null : seed.Id, artistId: seed.IsExternal ? null : seed.ArtistId, limit: 25, includeExternal: true);
+            var res = await _api.GetRadioAsync(
+                trackId: seed.IsExternal ? null : seed.Id,
+                artistId: seed.IsExternal ? null : seed.ArtistId,
+                limit: 25,
+                includeExternal: _settings.Data.IncludeExternalInRadio);
             if (res.Tracks.Count == 0)
             {
-                ShowStatus("No radio recommendations found for this track.", InfoBarSeverity.Informational);
+                ShowStatus(Loc.Get("NoRadioFound"), InfoBarSeverity.Informational);
                 return;
             }
-            foreach (var t in res.Tracks.Where(x => x.IsExternal))
-            {
-                _externalTracksById[t.Id] = new ExternalTrackMeta(
-                    t.Provider ?? "deezer",
-                    t.ExternalId ?? t.Id,
-                    t.IsPreview,
-                    t.CoverUrl,
-                    t.InLibrary,
-                    t.LocalTrackId);
-            }
+            RegisterExternalTracksFromUnified(res.Tracks);
             await _player.PlayTrackAsync(res.Tracks[0], res.Tracks, sourceContext: "radio");
-            ShowStatus($"Playing radio based on \"{seed.Title}\".", InfoBarSeverity.Success);
+            ShowStatus(string.Format(Loc.Get("PlayingTrackRadioFormat"), seed.Title), InfoBarSeverity.Success);
         }
         catch (Exception ex)
         {
@@ -375,24 +363,15 @@ public sealed partial class MainWindow
     {
         try
         {
-            var res = await _api.GetRadioAsync(artistId: artistId, limit: 25, includeExternal: true);
+            var res = await _api.GetRadioAsync(artistId: artistId, limit: 25, includeExternal: _settings.Data.IncludeExternalInRadio);
             if (res.Tracks.Count == 0)
             {
-                ShowStatus("No radio tracks available for this artist.", InfoBarSeverity.Informational);
+                ShowStatus(Loc.Get("NoRadioArtist"), InfoBarSeverity.Informational);
                 return;
             }
-            foreach (var t in res.Tracks.Where(x => x.IsExternal))
-            {
-                _externalTracksById[t.Id] = new ExternalTrackMeta(
-                    t.Provider ?? "deezer",
-                    t.ExternalId ?? t.Id,
-                    t.IsPreview,
-                    t.CoverUrl,
-                    t.InLibrary,
-                    t.LocalTrackId);
-            }
+            RegisterExternalTracksFromUnified(res.Tracks);
             await _player.PlayTrackAsync(res.Tracks[0], res.Tracks, sourceContext: $"radio:artist:{artistId}");
-            ShowStatus($"Playing {artistName} Radio.", InfoBarSeverity.Success);
+            ShowStatus(string.Format(Loc.Get("PlayingArtistRadioFormat"), artistName), InfoBarSeverity.Success);
         }
         catch (Exception ex)
         {
@@ -400,7 +379,7 @@ public sealed partial class MainWindow
         }
     }
 
-    // ==================== UNIFIED SEARCH & DISCOVER ====================
+    // ==================== UNIFIED SEARCH ====================
 
     private void OnSearchBoxTextChanged(object sender, TextChangedEventArgs e)
     {
@@ -418,7 +397,7 @@ public sealed partial class MainWindow
         {
             e.Handled = true;
             _searchDebounceTimer.Stop();
-            _ = NavigateAsync(new NavRoute("search", Query: GlobalSearchBox.Text.Trim()));
+            _ = NavigateSafeAsync(new NavRoute("search", Query: GlobalSearchBox.Text.Trim()));
         }
     }
 
@@ -435,14 +414,18 @@ public sealed partial class MainWindow
     private async void OnSearchDebounceTick(object? sender, object e)
     {
         _searchDebounceTimer.Stop();
-        if (!string.IsNullOrEmpty(_pendingSearchQuery))
+        try
         {
-            await NavigateAsync(new NavRoute("search", Query: _pendingSearchQuery));
+            if (!string.IsNullOrEmpty(_pendingSearchQuery))
+            {
+                await NavigateAsync(new NavRoute("search", Query: _pendingSearchQuery));
+            }
+            else if (_activeNav == "search")
+            {
+                await ExecuteSearchAsync(string.Empty);
+            }
         }
-        else if (_activeNav == "search")
-        {
-            await ExecuteSearchAsync(string.Empty);
-        }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private void OnSearchChipClick(object sender, RoutedEventArgs e)
@@ -456,8 +439,25 @@ public sealed partial class MainWindow
         SearchChipArtists.Style = chip == "artists" ? active : inactive;
         SearchChipAlbums.Style = chip == "albums" ? active : inactive;
         SearchChipPlaylists.Style = chip == "playlists" ? active : inactive;
-        SearchChipOnline.Style = chip == "online" ? active : inactive;
         ApplySearchChipVisibility();
+    }
+
+    private void OnSearchFlacToggleClick(object sender, RoutedEventArgs e)
+    {
+        _settings.Data.FlacOnlySearch = !_settings.Data.FlacOnlySearch;
+        _settings.Save();
+        ApplySearchFlacChipVisual();
+        if (_activeNav == "search")
+        {
+            _ = ExecuteSearchAsync(_pendingSearchQuery);
+        }
+    }
+
+    private void ApplySearchFlacChipVisual()
+    {
+        var active = (Style)Application.Current.Resources["FluentPillActiveButtonStyle"];
+        var inactive = (Style)Application.Current.Resources["FluentPillButtonStyle"];
+        SearchFlacToggleBtn.Style = _settings.Data.FlacOnlySearch ? active : inactive;
     }
 
     private async Task ExecuteSearchAsync(string query)
@@ -465,16 +465,20 @@ public sealed partial class MainWindow
         var version = Interlocked.Increment(ref _searchVersion);
         var cts = ReplaceCts(ref _searchCts);
         var ct = cts.Token;
+        var flacOnly = _settings.Data.FlacOnlySearch;
+        ApplySearchFlacChipVisual();
 
         if (string.IsNullOrEmpty(query))
         {
             SearchSubtitle.Text = Loc.Get("SearchSubtitlePrompt");
             SearchTopResultCard.Visibility = Visibility.Collapsed;
+            SearchLosslessNoteText.Visibility = Visibility.Collapsed;
+            SearchLoadingRing.IsActive = false;
+            SearchLoadingRing.Visibility = Visibility.Collapsed;
             _searchArtists.Clear();
             _searchAlbums.Clear();
             _searchMixed.Clear();
             _searchTracks.Clear();
-            _searchOnlineTracks.Clear();
             SearchEmptyText.Text = Loc.Get("SearchPrompt");
             SearchEmptyText.Visibility = Visibility.Visible;
             ApplySearchChipVisibility();
@@ -483,17 +487,39 @@ public sealed partial class MainWindow
 
         SearchSubtitle.Text = $"\"{query}\"";
         SearchEmptyText.Visibility = Visibility.Collapsed;
+        SearchLosslessNoteText.Visibility = Visibility.Collapsed;
 
-        // Render local cached search immediately so Search feels instant and never stalls when offline.
-        ApplyLocalSearchResult(query, _cache.SearchMirror(query, 30));
-        if (_isOffline) return;
+        // Render cached local search immediately so Search feels instant and stays resilient offline.
+        ApplyUnifiedSearchResult(query, _cache.SearchMirror(query, 30, flacOnly));
+        if (_isOffline)
+        {
+            if (flacOnly)
+            {
+                SearchLosslessNoteText.Text = Loc.Get("FlacExternalUnavailableNote");
+                SearchLosslessNoteText.Visibility = Visibility.Visible;
+            }
+            return;
+        }
 
-        // 1. Refresh local search from server
+        SearchLoadingRing.IsActive = true;
+        SearchLoadingRing.Visibility = Visibility.Visible;
         try
         {
-            var res = await _api.SearchAsync(query, limit: 30, ct);
+            var res = await _api.SearchAsync(
+                query,
+                limit: 30,
+                ct,
+                includeExternal: _settings.Data.EnableOnlineDiscovery,
+                quality: flacOnly ? "flac" : "any");
             if (ct.IsCancellationRequested || version != Interlocked.Read(ref _searchVersion)) return;
-            ApplyLocalSearchResult(query, res);
+
+            RegisterExternalTracksFromUnified(res.Tracks);
+            ApplyUnifiedSearchResult(query, res);
+            if (flacOnly && res.Meta?.LosslessExternalAvailable == false)
+            {
+                SearchLosslessNoteText.Text = Loc.Get("FlacExternalUnavailableNote");
+                SearchLosslessNoteText.Visibility = Visibility.Visible;
+            }
             SetOfflineState(false);
         }
         catch (OperationCanceledException) { return; }
@@ -501,45 +527,29 @@ public sealed partial class MainWindow
         {
             if (ct.IsCancellationRequested || version != Interlocked.Read(ref _searchVersion)) return;
             SetOfflineState(true);
-            ApplyLocalSearchResult(query, _cache.SearchMirror(query, 30));
-            return;
+            ApplyUnifiedSearchResult(query, _cache.SearchMirror(query, 30, flacOnly));
+            if (flacOnly)
+            {
+                SearchLosslessNoteText.Text = Loc.Get("FlacExternalUnavailableNote");
+                SearchLosslessNoteText.Visibility = Visibility.Visible;
+            }
         }
         catch (Exception ex)
         {
             if (ct.IsCancellationRequested || version != Interlocked.Read(ref _searchVersion)) return;
             ShowStatus(ex.Message, InfoBarSeverity.Error);
         }
-
-        // 2. Online Discover search in parallel/follow-up (filtered to non-library results)
-        if (!_settings.Data.EnableOnlineDiscovery)
-        {
-            _searchOnlineTracks.Clear();
-            ApplySearchChipVisibility();
-            return;
-        }
-        SearchOnlineSpinner.IsActive = true;
-        SearchOnlineSpinner.Visibility = Visibility.Visible;
-        try
-        {
-            var disc = await _api.SearchDiscoverAsync(query, type: "track", limit: 20, ct);
-            if (ct.IsCancellationRequested || version != Interlocked.Read(ref _searchVersion)) return;
-            var notInLibrary = disc.Tracks.Where(t => !t.InLibrary).ToList();
-            var extDtos = RegisterAndConvertExternalTracks(notInLibrary);
-            PopulateTrackRows(_searchOnlineTracks, extDtos);
-            ApplySearchChipVisibility();
-        }
-        catch { }
         finally
         {
             if (version == Interlocked.Read(ref _searchVersion))
             {
-                SearchOnlineSpinner.IsActive = false;
-                SearchOnlineSpinner.Visibility = Visibility.Collapsed;
+                SearchLoadingRing.IsActive = false;
+                SearchLoadingRing.Visibility = Visibility.Collapsed;
             }
         }
     }
 
-    private void ApplyLocalSearchResult(string query, SearchResponseDto res)
+    private void ApplyUnifiedSearchResult(string query, SearchResponseDto res)
     {
         PopulateArtistCards(_searchArtists, res.Artists);
         PopulateAlbumCards(_searchAlbums, res.Albums);
@@ -556,6 +566,8 @@ public sealed partial class MainWindow
 
         // Top Result banner card
         _searchTopResult = null;
+        SearchTopResultImg.Source = null;
+        SearchTopResultIcon.Visibility = Visibility.Visible;
         if (res.Artists.Count > 0)
         {
             var a = res.Artists[0];
@@ -563,8 +575,9 @@ public sealed partial class MainWindow
             SearchTopResultArtBorder.CornerRadius = new CornerRadius(36);
             SearchTopResultIcon.Glyph = "\uE77B";
             SearchTopResultTitle.Text = a.Name;
-            SearchTopResultSubtitle.Text = $"{Loc.Get("ArtistEyebrow")} · {Loc.FormatTracks(a.TrackCount)}";
-            SearchTopResultImg.Source = null;
+            SearchTopResultSubtitle.Text = a.TrackCount > 0
+                ? $"{Loc.Get("ArtistEyebrow")} · {Loc.FormatTracks(a.TrackCount)}"
+                : Loc.Get("ArtistEyebrow");
             SearchTopResultCard.Visibility = Visibility.Visible;
             _ = LoadTopResultImageAsync(a);
         }
@@ -575,8 +588,7 @@ public sealed partial class MainWindow
             SearchTopResultArtBorder.CornerRadius = new CornerRadius(4);
             SearchTopResultIcon.Glyph = "\uE8D6";
             SearchTopResultTitle.Text = t.Title;
-            SearchTopResultSubtitle.Text = $"{t.ArtistName} · {t.AlbumTitle}";
-            SearchTopResultImg.Source = null;
+            SearchTopResultSubtitle.Text = string.IsNullOrWhiteSpace(t.AlbumTitle) ? t.ArtistName : $"{t.ArtistName} · {t.AlbumTitle}";
             SearchTopResultCard.Visibility = Visibility.Visible;
             _ = LoadTopResultTrackCoverAsync(t);
         }
@@ -611,10 +623,13 @@ public sealed partial class MainWindow
 
     private async Task LoadTopResultTrackCoverAsync(TrackDto track)
     {
-        if (string.IsNullOrEmpty(track.CoverHash)) return;
         try
         {
-            var path = await _covers.GetCachedOrFetchTrackCoverPathAsync(track.Id, track.CoverHash, "thumb");
+            string? path = null;
+            if (!string.IsNullOrWhiteSpace(track.CoverHash))
+                path = await _covers.GetCachedOrFetchTrackCoverPathAsync(track.Id, track.CoverHash, "thumb");
+            else if (!string.IsNullOrWhiteSpace(track.CoverUrl))
+                path = await _covers.GetCachedOrFetchExternalCoverPathAsync($"top:{track.Id}", track.CoverUrl);
             if (path is not null && SearchTopResultTitle.Text == track.Title)
             {
                 DispatcherQueue.TryEnqueue(() =>
@@ -635,89 +650,82 @@ public sealed partial class MainWindow
         SearchAlbumsSection.Visibility = c is "all" or "albums" && _searchAlbums.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SearchPlaylistsSection.Visibility = c is "all" or "playlists" && _searchMixed.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SearchTracksSection.Visibility = c is "all" or "songs" && _searchTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        SearchOnlineSection.Visibility = _settings.Data.EnableOnlineDiscovery && c is "all" or "online" && _searchOnlineTracks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         var anyVisible = SearchTopResultCard.Visibility == Visibility.Visible
             || SearchArtistsSection.Visibility == Visibility.Visible
             || SearchAlbumsSection.Visibility == Visibility.Visible
             || SearchPlaylistsSection.Visibility == Visibility.Visible
-            || SearchTracksSection.Visibility == Visibility.Visible
-            || SearchOnlineSection.Visibility == Visibility.Visible;
+            || SearchTracksSection.Visibility == Visibility.Visible;
         if (!string.IsNullOrEmpty(_pendingSearchQuery))
         {
-            SearchEmptyText.Text = $"Nothing found for \"{_pendingSearchQuery}\".";
+            SearchEmptyText.Text = string.Format(Loc.Get("SearchEmptyFormat"), _pendingSearchQuery);
             SearchEmptyText.Visibility = !anyVisible ? Visibility.Visible : Visibility.Collapsed;
         }
     }
 
     private async void OnTopResultCardTapped(object sender, TappedRoutedEventArgs e)
     {
-        switch (_searchTopResult)
+        try
         {
-            case ArtistDto a: await OpenArtistDetailAsync(a.Id); break;
-            case TrackDto t: await _player.PlayTrackAsync(t, _searchTracks.Select(x => x.Track).ToList(), sourceContext: "search"); break;
+            switch (_searchTopResult)
+            {
+                case ArtistDto a: await OpenArtistDetailAsync(a.Id); break;
+                case TrackDto t: await _player.PlayTrackAsync(t, _searchTracks.Select(x => x.Track).ToList(), sourceContext: "search"); break;
+            }
         }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async void OnTopResultPlayClick(object sender, RoutedEventArgs e)
     {
-        switch (_searchTopResult)
+        try
         {
-            case ArtistDto a:
-                try
-                {
+            switch (_searchTopResult)
+            {
+                case ArtistDto a:
                     var detail = await _api.GetArtistAsync(a.Id);
+                    RegisterExternalTracksFromUnified(detail.Tracks);
                     if (detail.Tracks.Count > 0) await _player.PlayTrackAsync(detail.Tracks[0], detail.Tracks, sourceContext: $"artist:{a.Id}");
-                }
-                catch { }
-                break;
-            case TrackDto t:
-                await _player.PlayTrackAsync(t, _searchTracks.Select(x => x.Track).ToList(), sourceContext: "search");
-                break;
+                    break;
+                case TrackDto t:
+                    await _player.PlayTrackAsync(t, _searchTracks.Select(x => x.Track).ToList(), sourceContext: "search");
+                    break;
+            }
         }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async void OnSearchMixedItemClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is SearchMixedRowViewModel row && row.Kind == "playlist")
-        {
-            await OpenPlaylistDetailAsync(row.EntityId);
-        }
+        if (e.ClickedItem is not SearchMixedRowViewModel row || row.Kind != "playlist") return;
+        try { await OpenPlaylistDetailAsync(row.EntityId); }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
-    // ==================== IMPORT JOBS ====================
+    // ==================== ADMIN IMPORT JOBS POPOVER ====================
 
-    private async Task ImportExternalTrackAsync(TrackRowViewModel row)
+    private async void OnImportJobsButtonClick(object sender, RoutedEventArgs e)
     {
-        if (!row.IsExternal || string.IsNullOrWhiteSpace(row.ExternalProvider) || string.IsNullOrWhiteSpace(row.ExternalId)) return;
-        try
-        {
-            await _api.ImportExternalTrackAsync(
-                row.ExternalProvider,
-                row.ExternalId,
-                row.Title,
-                row.ArtistName,
-                row.AlbumTitle,
-                row.ExternalCoverUrl,
-                allowPreviewFallback: true);
-            ShowStatus(string.Format(Loc.Get("ImportQueued"), row.Title), InfoBarSeverity.Success);
-            await RefreshImportJobsAsync();
-            _importPollTimer.Start();
-        }
-        catch (Exception ex)
-        {
-            ShowStatus(ex.Message, InfoBarSeverity.Error);
-        }
+        try { await RefreshImportJobsAsync(); }
+        catch { }
     }
 
-    private async void OnImportJobsButtonClick(object sender, RoutedEventArgs e) => await RefreshImportJobsAsync();
-    private async void OnRefreshImportJobsClick(object sender, RoutedEventArgs e) => await RefreshImportJobsAsync();
+    private async void OnRefreshImportJobsClick(object sender, RoutedEventArgs e)
+    {
+        try { await RefreshImportJobsAsync(); }
+        catch { }
+    }
 
-    private async void OnImportPollTick(object? sender, object e) => await RefreshImportJobsAsync();
+    private async void OnImportPollTick(object? sender, object e)
+    {
+        try { await RefreshImportJobsAsync(); }
+        catch { }
+    }
 
     private async Task RefreshImportJobsAsync()
     {
-        if (_isOffline || _tokens.CurrentSession is null) return;
+        var isAdmin = string.Equals(_tokens.CurrentSession?.Role, "admin", StringComparison.OrdinalIgnoreCase);
+        if (!isAdmin || _isOffline || _tokens.CurrentSession is null) return;
         try
         {
             var jobs = await _api.GetImportJobsAsync();

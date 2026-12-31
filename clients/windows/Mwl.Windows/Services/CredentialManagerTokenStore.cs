@@ -8,18 +8,40 @@ namespace Mwl.Windows.Services;
 
 public sealed class CredentialManagerTokenStore : ITokenStore
 {
-    private const string TargetName = "MWL.PrivateMusic.Session";
-    private const string ChunkPrefix = TargetName + "#part";
+    private const string DefaultTargetName = "MWL.PrivateMusic.Session";
     private const int MaxCredentialBlobBytes = 2560; // CRED_MAX_CREDENTIAL_BLOB_SIZE
     private const int MaxChunks = 64;
     private const uint CredTypeGeneric = 1;
     private const uint CredPersistLocalMachine = 2;
 
+    private readonly string _targetName;
+    private readonly string _chunkPrefix;
+
     private sealed record ChunkManifest(int MwlChunks, int TotalBytes);
+
+    public CredentialManagerTokenStore(string? profile = null)
+    {
+        var safeProfile = NormalizeProfile(profile);
+        _targetName = safeProfile is null ? DefaultTargetName : $"{DefaultTargetName}.{safeProfile}";
+        _chunkPrefix = $"{_targetName}#part";
+    }
+
+    public static string? NormalizeProfile(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var trimmed = raw.Trim();
+        if (trimmed.Length is < 1 or > 32) return null;
+        foreach (var ch in trimmed)
+        {
+            var valid = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch is '-' or '_';
+            if (!valid) return null;
+        }
+        return trimmed;
+    }
 
     public StoredSession? Load()
     {
-        var raw = ReadBlob(TargetName);
+        var raw = ReadBlob(_targetName);
         if (raw is null || raw.Length == 0)
         {
             return null;
@@ -45,7 +67,7 @@ public sealed class CredentialManagerTokenStore : ITokenStore
                 var offset = 0;
                 for (var i = 0; i < manifest.MwlChunks; i++)
                 {
-                    var part = ReadBlob($"{ChunkPrefix}{i}");
+                    var part = ReadBlob($"{_chunkPrefix}{i}");
                     if (part is null)
                     {
                         return null;
@@ -89,7 +111,7 @@ public sealed class CredentialManagerTokenStore : ITokenStore
         {
             if (bytes.Length <= MaxCredentialBlobBytes)
             {
-                WriteBlob(TargetName, bytes, session.Username);
+                WriteBlob(_targetName, bytes, session.Username);
                 DeleteChunks();
                 return;
             }
@@ -108,7 +130,7 @@ public sealed class CredentialManagerTokenStore : ITokenStore
                 try
                 {
                     Buffer.BlockCopy(bytes, offset, slice, 0, len);
-                    WriteBlob($"{ChunkPrefix}{i}", slice, session.Username);
+                    WriteBlob($"{_chunkPrefix}{i}", slice, session.Username);
                 }
                 finally
                 {
@@ -117,10 +139,10 @@ public sealed class CredentialManagerTokenStore : ITokenStore
             }
 
             var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(new ChunkManifest(chunkCount, bytes.Length));
-            WriteBlob(TargetName, manifestBytes, session.Username);
+            WriteBlob(_targetName, manifestBytes, session.Username);
             for (var i = chunkCount; i < MaxChunks; i++)
             {
-                CredDeleteW($"{ChunkPrefix}{i}", CredTypeGeneric, 0);
+                CredDeleteW($"{_chunkPrefix}{i}", CredTypeGeneric, 0);
             }
         }
         finally
@@ -131,15 +153,15 @@ public sealed class CredentialManagerTokenStore : ITokenStore
 
     public void Clear()
     {
-        CredDeleteW(TargetName, CredTypeGeneric, 0);
+        CredDeleteW(_targetName, CredTypeGeneric, 0);
         DeleteChunks();
     }
 
-    private static void DeleteChunks()
+    private void DeleteChunks()
     {
         for (var i = 0; i < MaxChunks; i++)
         {
-            if (!CredDeleteW($"{ChunkPrefix}{i}", CredTypeGeneric, 0))
+            if (!CredDeleteW($"{_chunkPrefix}{i}", CredTypeGeneric, 0))
             {
                 break;
             }

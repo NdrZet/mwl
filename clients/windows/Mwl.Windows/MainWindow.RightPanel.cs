@@ -157,19 +157,11 @@ public sealed partial class MainWindow
             RightNpBadge.Visibility = Visibility.Collapsed;
             return;
         }
-        if (_externalTracksById.TryGetValue(track.Id, out var ext))
-        {
-            RightNpBadgeText.Text = ext.IsPreview ? Loc.Get("Preview30s") : Loc.Get("OnlineBadge");
-            RightNpBadge.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            var badge = Mwl.Core.Media.AudioQualityFormatter.FormatFullBadge(track);
-            RightNpBadgeText.Text = badge;
-            RightNpBadge.Visibility = _settings.Data.ShowAudioQualityBadges && !string.IsNullOrEmpty(badge)
-                ? Visibility.Visible
-                : Visibility.Collapsed;
-        }
+        var badge = Mwl.Core.Media.AudioQualityFormatter.FormatFullBadge(track);
+        RightNpBadgeText.Text = badge;
+        RightNpBadge.Visibility = _settings.Data.ShowAudioQualityBadges && !string.IsNullOrEmpty(badge)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private void OnRightNpMoreClick(object sender, RoutedEventArgs e)
@@ -385,8 +377,7 @@ public sealed partial class MainWindow
         for (var i = 0; i < _recentPlayedTracks.Count; i++)
         {
             var t = _recentPlayedTracks[i];
-            var isPreview = _externalTracksById.TryGetValue(t.Id, out var ext) && ext.IsPreview;
-            var vm = new QueueItemViewModel(t, i, t.Id == currentId, isPreview);
+            var vm = new QueueItemViewModel(t, i, t.Id == currentId);
             _recentQueueItems.Add(vm);
             _ = LoadQueueItemCoverAsync(vm);
         }
@@ -452,9 +443,7 @@ public sealed partial class MainWindow
             for (var i = 0; i < list.Count; i++)
             {
                 var t = list[i];
-                var isPreview = _externalTracksById.TryGetValue(t.Id, out var ext) && ext.IsPreview;
-                var capturedIdx = i;
-                var vm = new QueueItemViewModel(t, i, i == currentIdx, isPreview, idx => _player.RemoveFromQueue(idx));
+                var vm = new QueueItemViewModel(t, i, i == currentIdx, onRemove: idx => _player.RemoveFromQueue(idx));
                 _queueItems.Add(vm);
                 _ = LoadQueueItemCoverAsync(vm);
             }

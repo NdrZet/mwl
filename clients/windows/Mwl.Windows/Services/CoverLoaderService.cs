@@ -91,17 +91,29 @@ public sealed class CoverLoaderService : IDisposable
         {
             return Task.FromResult<string?>(null);
         }
-        if (!Uri.TryCreate(imageUrl, UriKind.Absolute, out var uri)
+
+        Uri? uri;
+        var useAuthClient = false;
+        if (imageUrl.StartsWith("/", StringComparison.Ordinal))
+        {
+            if (!Uri.TryCreate(new Uri(_api.BaseUrl.TrimEnd('/') + "/"), imageUrl.TrimStart('/'), out uri))
+            {
+                return Task.FromResult<string?>(null);
+            }
+            useAuthClient = true;
+        }
+        else if (!Uri.TryCreate(imageUrl, UriKind.Absolute, out uri)
             || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
         {
             return Task.FromResult<string?>(null);
         }
 
-        var cached = _cache.GetCachedArtistImagePath(artistId, kind, imageUrl);
+        var urlStr = uri.ToString();
+        var cached = _cache.GetCachedArtistImagePath(artistId, kind, urlStr);
         if (cached is not null) return Task.FromResult<string?>(cached);
 
-        var key = $"artist:{artistId}:{kind}:{imageUrl}";
-        var task = _inFlight.GetOrAdd(key, _ => FetchAndPersistArtistImageAsync(key, artistId, kind, uri));
+        var key = $"artist:{artistId}:{kind}:{urlStr}";
+        var task = _inFlight.GetOrAdd(key, _ => FetchAndPersistArtistImageAsync(key, artistId, kind, uri, useAuthClient));
         return ct.CanBeCanceled ? task.WaitAsync(ct) : task;
     }
 

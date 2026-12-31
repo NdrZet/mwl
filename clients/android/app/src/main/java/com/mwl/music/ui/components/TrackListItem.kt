@@ -58,7 +58,8 @@ fun TrackListItem(
     val extendedColors = LocalExtendedColors.current
     val colorScheme = MaterialTheme.colorScheme
     val isPlayable = track.isAvailable || track.isExternal || isPinned
-    val qualityBadge = if (!track.isPreview) AudioFormatters.formatQualityBadge(track) else null
+    val qualityBadge = AudioFormatters.formatQualityBadge(track)
+    val isLossless = AudioFormatters.isLossless(track)
     val hasTrailingIcons = onToggleLike != null || onMoreClick != null || trailingContent != null
 
     val rowBackground = if (isCurrent) {
@@ -167,17 +168,19 @@ fun TrackListItem(
                         modifier = Modifier.size(14.dp)
                     )
                 }
-                if (track.isPreview) {
-                    BadgeChip(
-                        text = strings.previewBadge,
-                        backgroundColor = extendedColors.previewBadgeBg,
-                        contentColor = extendedColors.previewBadgeContent
-                    )
-                } else if (qualityBadge != null) {
+                if (qualityBadge != null) {
                     BadgeChip(
                         text = qualityBadge,
-                        backgroundColor = colorScheme.surfaceContainerHighest,
-                        contentColor = colorScheme.onSurfaceVariant
+                        backgroundColor = if (isLossless) {
+                            extendedColors.losslessBadgeBg
+                        } else {
+                            colorScheme.surfaceContainerHighest
+                        },
+                        contentColor = if (isLossless) {
+                            extendedColors.losslessBadgeContent
+                        } else {
+                            colorScheme.onSurfaceVariant
+                        }
                     )
                 }
                 Text(

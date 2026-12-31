@@ -12,7 +12,8 @@ data class AppSettings(
     val language: AppLanguage = AppLanguage.AUTO,
     val autoCacheMaxBytes: Long = OfflineCacheManager.DEFAULT_MAX_CACHE_BYTES,
     val translateTargetLang: String = "ru",
-    val includeExternalRecs: Boolean = true
+    val includeExternalRecs: Boolean = true,
+    val flacOnlySearch: Boolean = false
 )
 
 class SettingsStore(context: Context) {
@@ -47,7 +48,8 @@ class SettingsStore(context: Context) {
             language = language,
             autoCacheMaxBytes = maxCacheBytes,
             translateTargetLang = targetLang,
-            includeExternalRecs = prefs.getBoolean(KEY_INCLUDE_EXTERNAL_RECS, true)
+            includeExternalRecs = prefs.getBoolean(KEY_INCLUDE_EXTERNAL_RECS, true),
+            flacOnlySearch = prefs.getBoolean(KEY_FLAC_ONLY_SEARCH, false)
         )
     }
 
@@ -83,6 +85,11 @@ class SettingsStore(context: Context) {
         _settingsFlow.value = _settingsFlow.value.copy(includeExternalRecs = include)
     }
 
+    fun setFlacOnlySearch(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FLAC_ONLY_SEARCH, enabled).apply()
+        _settingsFlow.value = _settingsFlow.value.copy(flacOnlySearch = enabled)
+    }
+
     companion object {
         const val MIN_CACHE_BYTES: Long = 64L * 1024L * 1024L // 64 MB
         const val MAX_CACHE_BYTES: Long = 32L * 1024L * 1024L * 1024L // 32 GB
@@ -94,5 +101,6 @@ class SettingsStore(context: Context) {
         private const val KEY_AUTO_CACHE_MAX_BYTES = "auto_cache_max_bytes"
         private const val KEY_TRANSLATE_TARGET_LANG = "translate_target_lang"
         private const val KEY_INCLUDE_EXTERNAL_RECS = "include_external_recs"
+        private const val KEY_FLAC_ONLY_SEARCH = "flac_only_search"
     }
 }

@@ -254,6 +254,209 @@ export class LibraryScanner {
     return this.db.prepare('SELECT * FROM scan_jobs WHERE id = ?').get(jobId) as ScanJobRow;
   }
 
+  /**
+   * Indexes or updates a single audio file inside a registered library root immediately,
+   * avoiding a full library walk on auto-persisted streams or resolved external tracks.
+   */
+  async indexSingleFile(
+    rootId: string,
+    absFilePath: string,
+    metadataOverride?: { title?: string; artist?: string; album?: string }
+  ): Promise<string | null> {
+    const root = this.db
+      .prepare('SELECT id, path FROM library_roots WHERE id = ? AND is_enabled = 1')
+      .get(rootId) as { id: string; path: string } | undefined;
+    if (!root) return null;
+
+    const rootReal = await fs.promises.realpath(root.path);
+    const fileReal = await fs.promises.realpath(absFilePath);
+    if (!fileReal.startsWith(rootReal + path.sep)) {
+      throw new Error('File path escaped library root');
+    }
+
+    const stat = await fs.promises.stat(fileReal);
+    if (!stat.isFile() || stat.size <= 0) return null;
+
+    const relPath = path.relative(rootReal, fileReal).split(path.sep).join('/');
+    const mtimeMs = Math.floor(stat.mtimeMs);
+    const ext = path.extname(fileReal).toLowerCase();
+    if (!ALLOWED_AUDIO_EXTS.has(ext)) return null;
+
+    const mm = await import('music-metadata');
+    let title = metadataOverride?.title?.trim() || path.basename(fileReal, path.extname(fileReal));
+    let artistName = metadataOverride?.artist?.trim() || 'Unknown Artist';
+    let tagArtists: readonly string[] | null = null;
+    let rawAlbumArtist: string | null = null;
+    let rawAlbumTitle: string | null = metadataOverride?.album?.trim() || null;
+    let year: number | null = null;
+    let genre: string | null = null;
+    let durationSec = 0;
+    let bitrateKbps: number | null = null;
+    let sampleRate: number | null = null;
+    let trackNo: number | null = null;
+    let discNo: number | null = null;
+    let coverHash: string | null = null;
+
+    try {
+      const meta = await mm.parseFile(fileReal, { skipCovers: false });
+      const common = meta.common;
+      title = common.title?.trim() || title;
+      artistName = common.artist?.trim() || common.artists?.[0]?.trim() || artistName;
+      tagArtists = common.artists ?? null;
+      rawAlbumArtist = common.albumartist?.trim() || null;
+      rawAlbumTitle = common.album?.trim() || rawAlbumTitle;
+      year = common.year ?? null;
+      genre = common.genre?.[0]?.trim() ?? null;
+      durationSec = meta.format.duration ?? 0;
+      bitrateKbps = meta.format.bitrate ? Math.round(meta.format.bitrate / 1000) : null;
+      sampleRate = meta.format.sampleRate ?? null;
+      trackNo = common.track?.no ?? null;
+      discNo = common.disk?.no ?? null;
+
+      const pic = common.picture?.[0];
+      if (pic && SAFE_IMAGE_MIMES.has(pic.format)) {
+        try {
+          coverHash = await persistDerivedCover(this.config.cacheDir, Buffer.from(pic.data));
+        } catch {
+          coverHash = null;
+        }
+      }
+    } catch {
+      // Fall back to provided metadata override/filename when a synthetic/untagged file cannot be parsed.
+    }
+
+    if (!coverHash) {
+      const folderBuf = await findFolderCover(path.dirname(fileReal));
+      if (folderBuf) {
+        try {
+          coverHash = await persistDerivedCover(this.config.cacheDir, folderBuf);
+        } catch {
+          coverHash = null;
+        }
+      }
+    }
+
+    const mimeType = AUDIO_MIME_BY_EXT[ext] ?? 'application/octet-stream';
+    const contentEtag = sha256Hex(`${relPath}:${stat.size}:${mtimeMs}`).slice(0, 24);
+    const prev = this.db
+      .prepare('SELECT id FROM tracks WHERE root_id = ? AND rel_path = ?')
+      .get(root.id, relPath) as { id: string } | undefined;
+    const trackId = prev?.id ?? generateId();
+    const nowIso = new Date().toISOString();
+
+    const findArtistStmt = this.db.prepare('SELECT id FROM artists WHERE norm_name = ?');
+    const insertArtistStmt = this.db.prepare(
+      'INSERT INTO artists (id, name, norm_name, updated_at) VALUES (?, ?, ?, ?)'
+    );
+    const findAlbumStmt = this.db.prepare('SELECT id, cover_hash, year FROM albums WHERE norm_key = ?');
+    const updateAlbumStmt = this.db.prepare(
+      'UPDATE albums SET cover_hash = ?, year = ?, updated_at = ? WHERE id = ?'
+    );
+    const insertAlbumStmt = this.db.prepare(
+      'INSERT INTO albums (id, title, norm_key, album_artist, year, cover_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+
+    const tx = this.db.transaction(() => {
+      const artistCredits = splitArtistCredits(artistName, tagArtists);
+      const artistIds: string[] = [];
+      for (const name of artistCredits) {
+        const norm = normalizeKey(name || 'Unknown Artist');
+        const existing = findArtistStmt.get(norm) as { id: string } | undefined;
+        if (existing) {
+          artistIds.push(existing.id);
+        } else {
+          const id = generateId();
+          insertArtistStmt.run(id, name.trim() || 'Unknown Artist', norm, nowIso);
+          artistIds.push(id);
+        }
+      }
+      const primaryArtistId = artistIds[0]!;
+      const albumTitle = rawAlbumTitle || 'Unknown Album';
+      const albumArtist = rawAlbumArtist || artistName;
+      const normKey = `${normalizeKey(albumTitle)}::${normalizeKey(albumArtist)}`;
+      let albumId: string;
+      const existingAlbum = findAlbumStmt.get(normKey) as
+        | { id: string; cover_hash: string | null; year: number | null }
+        | undefined;
+      if (existingAlbum) {
+        albumId = existingAlbum.id;
+        const nextCover = existingAlbum.cover_hash ?? coverHash;
+        const nextYear = existingAlbum.year ?? year;
+        if (nextCover !== existingAlbum.cover_hash || nextYear !== existingAlbum.year) {
+          updateAlbumStmt.run(nextCover, nextYear, nowIso, albumId);
+        }
+      } else {
+        albumId = generateId();
+        insertAlbumStmt.run(albumId, albumTitle, normKey, albumArtist, year, coverHash, nowIso);
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO tracks (
+            id, root_id, rel_path, title, artist_id, artist_name, album_id, album_title,
+            track_number, disc_number, year, genre, duration_sec, bitrate_kbps, sample_rate,
+            mime_type, file_size, mtime_ms, content_etag, cover_hash, is_available,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          ON CONFLICT(root_id, rel_path) DO UPDATE SET
+            title = excluded.title,
+            artist_id = excluded.artist_id,
+            artist_name = excluded.artist_name,
+            album_id = excluded.album_id,
+            album_title = excluded.album_title,
+            track_number = excluded.track_number,
+            disc_number = excluded.disc_number,
+            year = excluded.year,
+            genre = excluded.genre,
+            duration_sec = excluded.duration_sec,
+            bitrate_kbps = excluded.bitrate_kbps,
+            sample_rate = excluded.sample_rate,
+            mime_type = excluded.mime_type,
+            file_size = excluded.file_size,
+            mtime_ms = excluded.mtime_ms,
+            content_etag = excluded.content_etag,
+            cover_hash = COALESCE(excluded.cover_hash, tracks.cover_hash),
+            is_available = 1,
+            updated_at = excluded.updated_at
+        `)
+        .run(
+          trackId,
+          root.id,
+          relPath,
+          title,
+          primaryArtistId,
+          artistName,
+          albumId,
+          albumTitle,
+          trackNo,
+          discNo,
+          year,
+          genre,
+          durationSec,
+          bitrateKbps,
+          sampleRate,
+          mimeType,
+          stat.size,
+          mtimeMs,
+          contentEtag,
+          coverHash,
+          nowIso,
+          nowIso
+        );
+
+      this.db.prepare('DELETE FROM track_artists WHERE track_id = ?').run(trackId);
+      const insLink = this.db.prepare(
+        'INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)'
+      );
+      for (let i = 0; i < artistIds.length; i++) {
+        insLink.run(trackId, artistIds[i], i);
+      }
+    });
+    tx();
+
+    return trackId;
+  }
+
   private async runJob(jobId: string, rootId: string | null, forceRescan: boolean): Promise<void> {
     if (this.cancelledJobs.has(jobId)) {
       this.db

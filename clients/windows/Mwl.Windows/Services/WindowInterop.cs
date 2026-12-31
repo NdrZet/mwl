@@ -18,10 +18,13 @@ public sealed class SingleInstanceGuard : IDisposable
 
     public bool IsPrimaryInstance { get; }
 
-    public SingleInstanceGuard(Action onSecondInstanceActivated)
+    public SingleInstanceGuard(Action onSecondInstanceActivated, string? profile = null)
     {
-        _mutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
-        _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, EventName);
+        var safeProfile = CredentialManagerTokenStore.NormalizeProfile(profile);
+        var mutexName = safeProfile is null ? MutexName : $"{MutexName}.{safeProfile}";
+        var eventName = safeProfile is null ? EventName : $"{EventName}.{safeProfile}";
+        _mutex = new Mutex(initiallyOwned: true, mutexName, out var createdNew);
+        _activateEvent = new EventWaitHandle(initialState: false, EventResetMode.AutoReset, eventName);
         IsPrimaryInstance = createdNew;
 
         if (createdNew)

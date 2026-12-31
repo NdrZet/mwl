@@ -1,12 +1,28 @@
 import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
-import { escapeLikePattern, normalizeKey } from '../../utils/crypto';
+import { normalizeKey } from '../../utils/crypto';
 import { SingleFlight } from '../../utils/http';
 import { sanitizeExternalHttpsUrl } from '../../utils/paths';
+import {
+  buildAlbumDedupeKey,
+  buildArtistDedupeKey,
+  buildTrackDedupeKey,
+  isFlacMimeOrPath,
+  scoreSearchMatch,
+} from '../../utils/search';
+import { getServerSettings } from '../../utils/settings';
+import type {
+  DiscoverProvider,
+  DiscoverService,
+  ExternalAlbumDto,
+  ExternalArtistDto,
+  ExternalTrackDto,
+} from '../discover/service';
 
 const ARTIST_INFO_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 const ARTIST_INFO_MISS_RETRY_MS = 6 * 60 * 60 * 1000;
@@ -45,7 +61,67 @@ const searchQuerySchema = z.object({
   q: z.string().trim().min(1).max(120),
   types: z.string().default('tracks,albums,artists'),
   limit: z.coerce.number().int().min(1).max(50).default(20),
+  includeExternal: z.enum(['0', '1', 'true', 'false']).default('true'),
+  quality: z.enum(['any', 'flac']).optional(),
+  flacOnly: z.enum(['0', '1', 'true', 'false']).optional(),
 });
+
+const resolveExternalBodySchema = z.object({
+  provider: z.enum(['deezer', 'itunes']),
+  externalId: z.string().trim().min(1).max(64).regex(/^[a-zA-Z0-9_-]+$/),
+  title: z.string().trim().min(1).max(200).optional(),
+  artist: z.string().trim().min(1).max(200).optional(),
+  album: z.string().trim().max(200).optional(),
+  coverUrl: z.string().max(1000).optional(),
+  like: z.boolean().optional(),
+  playlistId: z.string().min(1).max(128).optional(),
+  quality: z.enum(['any', 'flac']).optional(),
+});
+
+const EXTERNAL_ENTITY_ID_RE = /^ext:(deezer|itunes):([a-zA-Z0-9_-]{1,64})$/;
+
+export function parseExternalEntityId(
+  id: string
+): { provider: DiscoverProvider; externalId: string } | null {
+  const m = EXTERNAL_ENTITY_ID_RE.exec(id);
+  if (!m?.[1] || !m[2]) return null;
+  return { provider: m[1] as DiscoverProvider, externalId: m[2] };
+}
+
+const LOSSLESS_MIMES = new Set([
+  'audio/flac',
+  'audio/x-flac',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/aiff',
+  'audio/x-aiff',
+  'audio/alac',
+]);
+const LOSSLESS_EXTS = new Set(['flac', 'wav', 'aiff', 'alac']);
+
+export function computeTrackQuality(
+  mimeType: string,
+  relPath?: string | null,
+  bitrateKbps?: number | null
+): { isFlac: boolean; isLossless: boolean; qualityLabel: string | null } {
+  const mime = (mimeType ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+  const cleanRel = (relPath ?? '').trim().toLowerCase();
+  const dotIdx = cleanRel.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? cleanRel.slice(dotIdx + 1) : '';
+  const isFlac = mime === 'audio/flac' || mime === 'audio/x-flac' || ext === 'flac';
+  const isLossless = isFlac || LOSSLESS_MIMES.has(mime) || LOSSLESS_EXTS.has(ext);
+  let qualityLabel: string | null = null;
+  if (isFlac) {
+    qualityLabel = 'FLAC';
+  } else if (isLossless) {
+    qualityLabel = ext ? ext.toUpperCase() : 'Lossless';
+  } else if (bitrateKbps && bitrateKbps > 0) {
+    qualityLabel = `${bitrateKbps} kbps`;
+  } else if (ext === 'mp3' || ext === 'm4a' || ext === 'ogg' || ext === 'opus' || ext === 'aac') {
+    qualityLabel = ext.toUpperCase();
+  }
+  return { isFlac, isLossless, qualityLabel };
+}
 
 function decodeOffsetCursor(cursor?: string): number {
   if (!cursor) return 0;
@@ -73,6 +149,7 @@ function toFtsQuery(input: string): string {
 
 export interface TrackRow {
   id: string;
+  rel_path?: string;
   title: string;
   artist_id: string;
   artist_name: string;
@@ -96,6 +173,11 @@ export interface TrackRow {
 }
 
 export function formatTrack(row: TrackRow) {
+  const { isLossless, qualityLabel } = computeTrackQuality(
+    row.mime_type,
+    row.rel_path,
+    row.bitrate_kbps
+  );
   return {
     id: row.id,
     title: row.title,
@@ -116,13 +198,109 @@ export function formatTrack(row: TrackRow) {
     coverHash: row.cover_hash,
     isAvailable: row.is_available === 1,
     isLiked: Boolean(row.is_liked),
+    isLossless,
+    qualityLabel,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
+export function formatExternalAsUnifiedTrack(t: ExternalTrackDto) {
+  const mimeType = t.isLossless
+    ? 'audio/flac'
+    : t.losslessAvailable
+      ? 'audio/flac'
+      : t.provider === 'itunes'
+        ? 'audio/mp4'
+        : 'audio/mpeg';
+  const qualityLabel = t.isLossless ? 'FLAC' : t.isPreview ? 'Preview' : null;
+  return {
+    id: `ext:${t.provider}:${t.externalId}`,
+    title: t.title,
+    artistId: '',
+    artistName: t.artistName || t.artist,
+    albumId: '',
+    albumTitle: t.albumTitle || t.album,
+    trackNumber: null,
+    discNumber: null,
+    year: t.releaseYear,
+    genre: t.genre,
+    durationSec: t.durationSec,
+    bitrateKbps: null,
+    sampleRate: null,
+    mimeType,
+    fileSize: 0,
+    contentEtag: '',
+    coverHash: null,
+    coverUrl: t.coverUrl,
+    isAvailable: true,
+    isLiked: false,
+    isLossless: t.isLossless,
+    qualityLabel,
+    createdAt: '',
+    updatedAt: '',
+    isExternal: true as const,
+    provider: t.provider,
+    externalId: t.externalId,
+    artist: t.artist,
+    album: t.album,
+    isPreview: t.isPreview,
+    streamUrl: t.streamUrl,
+    canImport: t.canImport,
+    inLibrary: t.inLibrary,
+    localTrackId: t.localTrackId,
+    releaseYear: t.releaseYear,
+    explicit: t.explicit,
+    qualityTier: t.qualityTier,
+    audioFormat: t.audioFormat,
+    losslessAvailable: t.losslessAvailable,
+  };
+}
+
+export function formatExternalAlbum(a: ExternalAlbumDto) {
+  return {
+    id: `ext:${a.provider}:${a.externalId}`,
+    title: a.title,
+    albumArtist: a.artistName,
+    albumArtistId: null,
+    year: a.releaseYear,
+    coverHash: null,
+    coverUrl: a.coverUrl,
+    trackCount: a.trackCount ?? 0,
+    totalDurationSec: 0,
+    updatedAt: '',
+    isExternal: true as const,
+    provider: a.provider,
+    externalId: a.externalId,
+  };
+}
+
+export function formatExternalArtist(a: ExternalArtistDto) {
+  return {
+    id: `ext:${a.provider}:${a.externalId}`,
+    name: a.name,
+    thumbUrl: a.imageUrl,
+    bannerUrl: null,
+    genre: a.genre,
+    coverHash: null,
+    albumCount: 0,
+    trackCount: 0,
+    updatedAt: '',
+    isExternal: true as const,
+    provider: a.provider,
+    externalId: a.externalId,
+  };
+}
+
+export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: DiscoverService) {
   const router = Router();
+  const resolveLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: config.nodeEnv === 'test' ? 1000 : 60,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { error: { code: 'RATE_LIMITED', message: 'Resolve rate limit exceeded' } },
+  });
   const artistInfoFlight = new SingleFlight<{
     id: string;
     name: string;
@@ -192,7 +370,7 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
     asyncHandler(async (req, res) => {
       const row = db
         .prepare(`
-          SELECT t.id, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+          SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
                  t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
                  t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
                  t.cover_hash, t.is_available, t.created_at, t.updated_at,
@@ -205,6 +383,98 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
 
       if (!row) throw Errors.notFound('Track not found');
       res.json(formatTrack(row));
+    })
+  );
+
+  router.post(
+    '/tracks/resolve-external',
+    resolveLimiter,
+    asyncHandler(async (req, res) => {
+      if (!discover) {
+        throw Errors.serviceUnavailable('IMPORTER_UNAVAILABLE', 'External catalog resolver is unavailable.');
+      }
+      const body = resolveExternalBodySchema.parse(req.body);
+      const userId = req.user!.id;
+
+      if (body.playlistId) {
+        const pl = db
+          .prepare('SELECT id FROM playlists WHERE id = ? AND user_id = ?')
+          .get(body.playlistId, userId) as { id: string } | undefined;
+        if (!pl) throw Errors.notFound('Playlist not found');
+      }
+
+      const settings = getServerSettings(db, config);
+      const requireFlac =
+        body.quality === 'flac' ? true : body.quality === 'any' ? false : settings.flacOnlySearch;
+
+      const resolved = await discover.resolveExternalToLocalTrack(userId, {
+        provider: body.provider,
+        externalId: body.externalId,
+        title: body.title,
+        artist: body.artist,
+        album: body.album,
+        coverUrl: body.coverUrl,
+        requireFlac,
+      });
+
+      if (!resolved.ok) {
+        if (resolved.code === 'NOT_FOUND') {
+          throw Errors.notFound(resolved.message);
+        }
+        throw Errors.serviceUnavailable(resolved.code, resolved.message);
+      }
+
+      const nowIso = new Date().toISOString();
+      const applyTx = db.transaction(() => {
+        if (body.like) {
+          db.prepare('INSERT OR IGNORE INTO likes (user_id, track_id, created_at) VALUES (?, ?, ?)').run(
+            userId,
+            resolved.localTrackId,
+            nowIso
+          );
+        }
+        if (body.playlistId) {
+          const already = db
+            .prepare('SELECT 1 FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?')
+            .get(body.playlistId, resolved.localTrackId);
+          if (!already) {
+            const maxPosRow = db
+              .prepare('SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_tracks WHERE playlist_id = ?')
+              .get(body.playlistId) as { max_pos: number };
+            db.prepare(
+              'INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?, ?, ?, ?)'
+            ).run(body.playlistId, resolved.localTrackId, maxPosRow.max_pos + 1, nowIso);
+            const tCover = db
+              .prepare('SELECT cover_hash FROM tracks WHERE id = ?')
+              .get(resolved.localTrackId) as { cover_hash: string | null } | undefined;
+            db.prepare(
+              'UPDATE playlists SET cover_hash = COALESCE(cover_hash, ?), updated_at = ? WHERE id = ?'
+            ).run(tCover?.cover_hash ?? null, nowIso, body.playlistId);
+          }
+        }
+      });
+      applyTx();
+
+      const row = db
+        .prepare(`
+          SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+                 t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
+                 t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
+                 t.cover_hash, t.is_available, t.created_at, t.updated_at,
+                 CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
+          FROM tracks t
+          LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
+          WHERE t.id = ?
+        `)
+        .get(userId, resolved.localTrackId) as TrackRow | undefined;
+      if (!row) throw Errors.notFound('Resolved track not found');
+
+      res.status(resolved.existed ? 200 : 201).json({
+        track: formatTrack(row),
+        persisted: true,
+        existed: resolved.existed,
+        quality: resolved.quality,
+      });
     })
   );
 
@@ -290,9 +560,46 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
   router.get(
     '/albums/:id',
     asyncHandler(async (req, res) => {
+      const rawId = String(req.params.id);
+      const extRef = parseExternalEntityId(rawId);
+      if (extRef) {
+        if (!discover) throw Errors.notFound('Album not found');
+        const detail = await discover.fetchExternalAlbumDetail(extRef.provider, extRef.externalId);
+        if (!detail) throw Errors.notFound('Album not found');
+        const localIds = detail.tracks
+          .map((t) => t.localTrackId)
+          .filter((id): id is string => Boolean(id));
+        const localById = new Map<string, ReturnType<typeof formatTrack>>();
+        if (localIds.length > 0) {
+          const ph = localIds.map(() => '?').join(', ');
+          const localRows = db
+            .prepare(`
+              SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+                     t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
+                     t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
+                     t.cover_hash, t.is_available, t.created_at, t.updated_at,
+                     CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
+              FROM tracks t
+              LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
+              WHERE t.id IN (${ph}) AND t.is_available = 1
+            `)
+            .all(req.user!.id, ...localIds) as TrackRow[];
+          for (const lr of localRows) localById.set(lr.id, formatTrack(lr));
+        }
+        res.json({
+          ...detail,
+          tracks: detail.tracks.map((t) =>
+            t.localTrackId && localById.has(t.localTrackId)
+              ? localById.get(t.localTrackId)!
+              : formatExternalAsUnifiedTrack(t)
+          ),
+        });
+        return;
+      }
+
       const album = db
         .prepare('SELECT id, title, album_artist, year, cover_hash, updated_at FROM albums WHERE id = ?')
-        .get(req.params.id) as
+        .get(rawId) as
         | {
             id: string;
             title: string;
@@ -408,11 +715,48 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
   router.get(
     '/artists/:id',
     asyncHandler(async (req, res) => {
+      const rawId = String(req.params.id);
+      const extRef = parseExternalEntityId(rawId);
+      if (extRef) {
+        if (!discover) throw Errors.notFound('Artist not found');
+        const detail = await discover.fetchExternalArtistDetail(extRef.provider, extRef.externalId);
+        if (!detail) throw Errors.notFound('Artist not found');
+        const localIds = detail.tracks
+          .map((t) => t.localTrackId)
+          .filter((id): id is string => Boolean(id));
+        const localById = new Map<string, ReturnType<typeof formatTrack>>();
+        if (localIds.length > 0) {
+          const ph = localIds.map(() => '?').join(', ');
+          const localRows = db
+            .prepare(`
+              SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+                     t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
+                     t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
+                     t.cover_hash, t.is_available, t.created_at, t.updated_at,
+                     CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
+              FROM tracks t
+              LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
+              WHERE t.id IN (${ph}) AND t.is_available = 1
+            `)
+            .all(req.user!.id, ...localIds) as TrackRow[];
+          for (const lr of localRows) localById.set(lr.id, formatTrack(lr));
+        }
+        res.json({
+          ...detail,
+          tracks: detail.tracks.map((t) =>
+            t.localTrackId && localById.has(t.localTrackId)
+              ? localById.get(t.localTrackId)!
+              : formatExternalAsUnifiedTrack(t)
+          ),
+        });
+        return;
+      }
+
       const artist = db
         .prepare(
           'SELECT id, name, bio_en, bio_ru, banner_url, thumb_url, genre, updated_at FROM artists WHERE id = ?'
         )
-        .get(req.params.id) as
+        .get(rawId) as
         | {
             id: string;
             name: string;
@@ -497,6 +841,23 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
     '/artists/:id/info',
     asyncHandler(async (req, res) => {
       const artistId = String(req.params.id);
+      const extRef = parseExternalEntityId(artistId);
+      if (extRef) {
+        if (!discover) throw Errors.notFound('Artist not found');
+        const detail = await discover.fetchExternalArtistDetail(extRef.provider, extRef.externalId);
+        if (!detail) throw Errors.notFound('Artist not found');
+        res.json({
+          id: detail.id,
+          name: detail.name,
+          bannerUrl: detail.bannerUrl,
+          thumbUrl: detail.thumbUrl,
+          bioEn: detail.bioEn,
+          bioRu: detail.bioRu,
+          genre: detail.genre,
+        });
+        return;
+      }
+
       const artist = db
         .prepare(
           'SELECT id, name, bio_en, bio_ru, banner_url, thumb_url, genre, info_synced_at FROM artists WHERE id = ?'
@@ -691,32 +1052,107 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
         }
       }
       const wanted = new Set(rawTypes);
+      const settings = getServerSettings(db, config);
+      const includeExternal =
+        (q.includeExternal === '1' || q.includeExternal === 'true') &&
+        settings.discoverEnabled &&
+        Boolean(discover);
+      const requireFlac =
+        q.quality === 'flac' || q.flacOnly === '1' || q.flacOnly === 'true'
+          ? true
+          : q.quality === 'any' || q.flacOnly === '0' || q.flacOnly === 'false'
+            ? false
+            : settings.flacOnlySearch;
+      const losslessExternalAvailable = discover ? discover.isLosslessConfigured() : false;
+      const flacSqlFilter = requireFlac
+        ? " AND (LOWER(t.mime_type) IN ('audio/flac', 'audio/x-flac') OR LOWER(t.rel_path) LIKE '%.flac')"
+        : '';
+
       const ftsQuery = toFtsQuery(q.q);
-      const needleLower = q.q.normalize('NFC').toLowerCase();
-      const isAsciiOnly = /^[\x00-\x7F]*$/.test(needleLower);
-      const likePattern = `%${escapeLikePattern(q.q)}%`;
 
-      const tracks =
-        wanted.has('tracks') && ftsQuery
-          ? (
-              db
-                .prepare(`
-                  SELECT t.id, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
-                         t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
-                         t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
-                         t.cover_hash, t.is_available, t.created_at, t.updated_at,
-                         CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
-                  FROM tracks_fts fts
-                  JOIN tracks t ON t.id = fts.track_id
-                  LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
-                  WHERE tracks_fts MATCH ? AND t.is_available = 1
-                  ORDER BY bm25(tracks_fts)
-                  LIMIT ?
-                `)
-                .all(req.user!.id, ftsQuery, q.limit) as TrackRow[]
-            ).map(formatTrack)
-          : [];
+      // 1. Local tracks: FTS5 prefix match + Unicode/Cyrillic/transliteration/infix/fuzzy fallback.
+      let localTrackRows: TrackRow[] = [];
+      if (wanted.has('tracks')) {
+        const seenIds = new Set<string>();
+        if (ftsQuery) {
+          try {
+            localTrackRows = db
+              .prepare(`
+                SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+                       t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
+                       t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
+                       t.cover_hash, t.is_available, t.created_at, t.updated_at,
+                       CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
+                FROM tracks_fts fts
+                JOIN tracks t ON t.id = fts.track_id
+                LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
+                WHERE tracks_fts MATCH ? AND t.is_available = 1${flacSqlFilter}
+                ORDER BY bm25(tracks_fts)
+                LIMIT ?
+              `)
+              .all(req.user!.id, ftsQuery, q.limit) as TrackRow[];
+            for (const row of localTrackRows) seenIds.add(row.id);
+          } catch {
+            localTrackRows = [];
+          }
+        }
 
+        if (localTrackRows.length < q.limit) {
+          const allCandidates = db
+            .prepare(`
+              SELECT t.id, t.title, t.artist_name, t.album_title, t.mime_type, t.rel_path
+              FROM tracks t
+              WHERE t.is_available = 1${flacSqlFilter}
+            `)
+            .all() as Array<{
+            id: string;
+            title: string;
+            artist_name: string;
+            album_title: string;
+            mime_type: string;
+            rel_path: string;
+          }>;
+
+          const scoredFallback = allCandidates
+            .filter((c) => !seenIds.has(c.id))
+            .map((c) => ({
+              id: c.id,
+              score: scoreSearchMatch(q.q, [
+                { text: c.title, weight: 1.2 },
+                { text: c.artist_name, weight: 1.0 },
+                { text: c.album_title, weight: 0.7 },
+              ]),
+            }))
+            .filter((x) => x.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, q.limit - localTrackRows.length);
+
+          if (scoredFallback.length > 0) {
+            const ph = scoredFallback.map(() => '?').join(', ');
+            const fallbackRows = db
+              .prepare(`
+                SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+                       t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
+                       t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
+                       t.cover_hash, t.is_available, t.created_at, t.updated_at,
+                       CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
+                FROM tracks t
+                LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
+                WHERE t.id IN (${ph}) AND t.is_available = 1
+              `)
+              .all(req.user!.id, ...scoredFallback.map((x) => x.id)) as TrackRow[];
+            const byId = new Map(fallbackRows.map((r) => [r.id, r]));
+            for (const entry of scoredFallback) {
+              const hit = byId.get(entry.id);
+              if (hit) localTrackRows.push(hit);
+            }
+          }
+        }
+      }
+
+      const localTracks = localTrackRows.map(formatTrack);
+
+      // 2. Local albums: score-ranked with ё/е, transliteration, substring, and fuzzy matching.
       type AlbumSearchRow = {
         id: string;
         title: string;
@@ -730,55 +1166,45 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
 
       let albumRows: AlbumSearchRow[] = [];
       if (wanted.has('albums')) {
-        if (isAsciiOnly) {
-          albumRows = db
+        const albumCandidates = db
+          .prepare(`
+            SELECT DISTINCT al.id, al.title, al.album_artist
+            FROM albums al
+            JOIN tracks t ON t.album_id = al.id AND t.is_available = 1${flacSqlFilter}
+            ORDER BY al.title COLLATE NOCASE ASC
+          `)
+          .all() as Array<{ id: string; title: string; album_artist: string }>;
+
+        const matchedAlbumIds = albumCandidates
+          .map((r) => ({
+            id: r.id,
+            score: scoreSearchMatch(q.q, [
+              { text: r.title, weight: 1.2 },
+              { text: r.album_artist, weight: 0.9 },
+            ]),
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, q.limit)
+          .map((x) => x.id);
+
+        if (matchedAlbumIds.length > 0) {
+          const ph = matchedAlbumIds.map(() => '?').join(', ');
+          const fetched = db
             .prepare(`
               SELECT al.id, al.title, al.album_artist, al.year, al.cover_hash, al.updated_at,
                      COUNT(t.id) AS track_count,
                      COALESCE(SUM(t.duration_sec), 0) AS total_duration_sec
               FROM albums al
-              JOIN tracks t ON t.album_id = al.id AND t.is_available = 1
-              WHERE al.title LIKE ? ESCAPE '\\' OR al.album_artist LIKE ? ESCAPE '\\'
+              JOIN tracks t ON t.album_id = al.id AND t.is_available = 1${flacSqlFilter}
+              WHERE al.id IN (${ph})
               GROUP BY al.id
-              ORDER BY al.title COLLATE NOCASE ASC
-              LIMIT ?
             `)
-            .all(likePattern, likePattern, q.limit) as AlbumSearchRow[];
-        } else {
-          // Match lightweight IDs in JS first to avoid aggregating unavailable/unmatched albums.
-          const candidateIds = (
-            db
-              .prepare(`
-                SELECT DISTINCT al.id, al.title, al.album_artist
-                FROM albums al
-                JOIN tracks t ON t.album_id = al.id AND t.is_available = 1
-                ORDER BY al.title COLLATE NOCASE ASC
-              `)
-              .all() as Array<{ id: string; title: string; album_artist: string }>
-          )
-            .filter(
-              (r) =>
-                r.title.normalize('NFC').toLowerCase().includes(needleLower) ||
-                r.album_artist.normalize('NFC').toLowerCase().includes(needleLower)
-            )
-            .slice(0, q.limit)
-            .map((r) => r.id);
-
-          if (candidateIds.length > 0) {
-            const ph = candidateIds.map(() => '?').join(', ');
-            albumRows = db
-              .prepare(`
-                SELECT al.id, al.title, al.album_artist, al.year, al.cover_hash, al.updated_at,
-                       COUNT(t.id) AS track_count,
-                       COALESCE(SUM(t.duration_sec), 0) AS total_duration_sec
-                FROM albums al
-                JOIN tracks t ON t.album_id = al.id AND t.is_available = 1
-                WHERE al.id IN (${ph})
-                GROUP BY al.id
-                ORDER BY al.title COLLATE NOCASE ASC
-              `)
-              .all(...candidateIds) as AlbumSearchRow[];
-          }
+            .all(...matchedAlbumIds) as AlbumSearchRow[];
+          const byId = new Map(fetched.map((r) => [r.id, r]));
+          albumRows = matchedAlbumIds
+            .map((id) => byId.get(id))
+            .filter((r): r is AlbumSearchRow => Boolean(r));
         }
       }
 
@@ -792,7 +1218,7 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
         for (const a of matchedArtists) albumArtistIdByNorm.set(a.norm_name, a.id);
       }
 
-      const albums = albumRows.map((r) => ({
+      const localAlbums = albumRows.map((r) => ({
         id: r.id,
         title: r.title,
         albumArtist: r.album_artist,
@@ -804,6 +1230,7 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
         updatedAt: r.updated_at,
       }));
 
+      // 3. Local artists: two-step match before correlated cover subqueries.
       type ArtistSearchRow = {
         id: string;
         name: string;
@@ -818,32 +1245,29 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
 
       let artistRows: ArtistSearchRow[] = [];
       if (wanted.has('artists')) {
-        let matchedArtistIds: string[] | null = null;
-        if (!isAsciiOnly) {
-          // Two-step non-ASCII match: filter only (id, name) before running correlated cover subqueries.
-          matchedArtistIds = (
-            db
-              .prepare(`
-                SELECT DISTINCT ar.id, ar.name
-                FROM artists ar
-                JOIN track_artists ta ON ta.artist_id = ar.id
-                JOIN tracks t ON t.id = ta.track_id AND t.is_available = 1
-                ORDER BY ar.name COLLATE NOCASE ASC
-              `)
-              .all() as Array<{ id: string; name: string }>
-          )
-            .filter((r) => r.name.normalize('NFC').toLowerCase().includes(needleLower))
-            .slice(0, q.limit)
-            .map((r) => r.id);
-        }
+        const artistCandidates = db
+          .prepare(`
+            SELECT DISTINCT ar.id, ar.name
+            FROM artists ar
+            JOIN track_artists ta ON ta.artist_id = ar.id
+            JOIN tracks t ON t.id = ta.track_id AND t.is_available = 1${flacSqlFilter}
+            ORDER BY ar.name COLLATE NOCASE ASC
+          `)
+          .all() as Array<{ id: string; name: string }>;
 
-        const shouldQueryArtists = isAsciiOnly || (matchedArtistIds !== null && matchedArtistIds.length > 0);
-        if (shouldQueryArtists) {
-          const whereClause = isAsciiOnly
-            ? `WHERE ar.name LIKE ? ESCAPE '\\'`
-            : `WHERE ar.id IN (${matchedArtistIds!.map(() => '?').join(', ')})`;
-          const whereParams = isAsciiOnly ? [likePattern] : matchedArtistIds!;
-          artistRows = db
+        const matchedArtistIds = artistCandidates
+          .map((r) => ({
+            id: r.id,
+            score: scoreSearchMatch(q.q, [{ text: r.name, weight: 1.0 }]),
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score)
+          .slice(0, q.limit)
+          .map((x) => x.id);
+
+        if (matchedArtistIds.length > 0) {
+          const ph = matchedArtistIds.map(() => '?').join(', ');
+          const fetched = db
             .prepare(`
               SELECT ar.id, ar.name, ar.thumb_url, ar.banner_url, ar.genre, ar.updated_at,
                      COUNT(DISTINCT t.album_id) AS album_count,
@@ -865,17 +1289,19 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
                      ) AS cover_hash
               FROM artists ar
               JOIN track_artists ta ON ta.artist_id = ar.id
-              JOIN tracks t ON t.id = ta.track_id AND t.is_available = 1
-              ${whereClause}
+              JOIN tracks t ON t.id = ta.track_id AND t.is_available = 1${flacSqlFilter}
+              WHERE ar.id IN (${ph})
               GROUP BY ar.id
-              ORDER BY ar.name COLLATE NOCASE ASC
-              LIMIT ?
             `)
-            .all(...whereParams, q.limit) as ArtistSearchRow[];
+            .all(...matchedArtistIds) as ArtistSearchRow[];
+          const byId = new Map(fetched.map((r) => [r.id, r]));
+          artistRows = matchedArtistIds
+            .map((id) => byId.get(id))
+            .filter((r): r is ArtistSearchRow => Boolean(r));
         }
       }
 
-      const artists = artistRows.map((r) => ({
+      const localArtists = artistRows.map((r) => ({
         id: r.id,
         name: r.name,
         thumbUrl: r.thumb_url,
@@ -887,7 +1313,111 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb) {
         coverHash: r.cover_hash,
       }));
 
-      res.json({ tracks, albums, artists });
+      // 4. Unified merge with external catalog when enabled (and lossless-capable in strict FLAC mode).
+      const shouldQueryExternal =
+        includeExternal && (!requireFlac || losslessExternalAvailable);
+      let externalIncluded = false;
+      const mergedTracks: Array<ReturnType<typeof formatTrack> | ReturnType<typeof formatExternalAsUnifiedTrack>> = [
+        ...localTracks,
+      ];
+      const mergedAlbums: Array<(typeof localAlbums)[number] | ReturnType<typeof formatExternalAlbum>> = [
+        ...localAlbums,
+      ];
+      const mergedArtists: Array<(typeof localArtists)[number] | ReturnType<typeof formatExternalArtist>> = [
+        ...localArtists,
+      ];
+
+      if (shouldQueryExternal && discover) {
+        const typeParam =
+          wanted.size === 1
+            ? wanted.has('tracks')
+              ? 'track'
+              : wanted.has('albums')
+                ? 'album'
+                : 'artist'
+            : 'all';
+
+        try {
+          const ext = await discover.search(q.q, typeParam, q.limit);
+          externalIncluded = true;
+
+          if (wanted.has('tracks') && mergedTracks.length < q.limit) {
+            const seenTrackKeys = new Set(
+              localTracks.map((t) => buildTrackDedupeKey(t.title, t.artistName))
+            );
+            const seenTrackIds = new Set(localTracks.map((t) => t.id));
+            for (const et of ext.tracks) {
+              if (mergedTracks.length >= q.limit) break;
+              if (et.localTrackId && seenTrackIds.has(et.localTrackId)) continue;
+              const dedupeKey = buildTrackDedupeKey(et.title, et.artistName);
+              if (seenTrackKeys.has(dedupeKey)) continue;
+              if (et.inLibrary && et.localTrackId) {
+                // Local match exists even if query/FTS ranked it lower: skip duplicate external row.
+                if (requireFlac && !et.isLossless) continue;
+                seenTrackKeys.add(dedupeKey);
+                seenTrackIds.add(et.localTrackId);
+                const row = db
+                  .prepare(`
+                    SELECT t.id, t.rel_path, t.title, t.artist_id, t.artist_name, t.album_id, t.album_title,
+                           t.track_number, t.disc_number, t.year, t.genre, t.duration_sec,
+                           t.bitrate_kbps, t.sample_rate, t.mime_type, t.file_size, t.content_etag,
+                           t.cover_hash, t.is_available, t.created_at, t.updated_at,
+                           CASE WHEN l.track_id IS NOT NULL THEN 1 ELSE 0 END AS is_liked
+                    FROM tracks t
+                    LEFT JOIN likes l ON l.track_id = t.id AND l.user_id = ?
+                    WHERE t.id = ? AND t.is_available = 1
+                  `)
+                  .get(req.user!.id, et.localTrackId) as TrackRow | undefined;
+                if (row && (!requireFlac || isFlacMimeOrPath(row.mime_type, row.rel_path))) {
+                  mergedTracks.push(formatTrack(row));
+                  continue;
+                }
+              }
+              seenTrackKeys.add(dedupeKey);
+              mergedTracks.push(formatExternalAsUnifiedTrack(et));
+            }
+          }
+
+          if (wanted.has('albums') && mergedAlbums.length < q.limit) {
+            const seenAlbumKeys = new Set(
+              localAlbums.map((a) => buildAlbumDedupeKey(a.title, a.albumArtist))
+            );
+            for (const ea of ext.albums) {
+              if (mergedAlbums.length >= q.limit) break;
+              const key = buildAlbumDedupeKey(ea.title, ea.artistName);
+              if (seenAlbumKeys.has(key)) continue;
+              seenAlbumKeys.add(key);
+              mergedAlbums.push(formatExternalAlbum(ea));
+            }
+          }
+
+          if (wanted.has('artists') && mergedArtists.length < q.limit) {
+            const seenArtistKeys = new Set(localArtists.map((a) => buildArtistDedupeKey(a.name)));
+            for (const ear of ext.artists) {
+              if (mergedArtists.length >= q.limit) break;
+              if (ear.inLibrary && ear.localArtistId) continue;
+              const key = buildArtistDedupeKey(ear.name);
+              if (seenArtistKeys.has(key)) continue;
+              seenArtistKeys.add(key);
+              mergedArtists.push(formatExternalArtist(ear));
+            }
+          }
+        } catch (err) {
+          console.warn('Unified external search failed:', (err as Error).message);
+        }
+      }
+
+      res.json({
+        tracks: mergedTracks,
+        albums: mergedAlbums,
+        artists: mergedArtists,
+        meta: {
+          quality: requireFlac ? 'flac' : 'any',
+          includeExternal,
+          externalIncluded,
+          losslessExternalAvailable,
+        },
+      });
     })
   );
 

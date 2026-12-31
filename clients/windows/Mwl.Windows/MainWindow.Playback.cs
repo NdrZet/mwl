@@ -101,8 +101,10 @@ public sealed partial class MainWindow
             FsRomanizeButton.IsEnabled = false;
             FsTranslateButton.Content = Loc.Get("Translate");
             FsRomanizeButton.Content = Loc.Get("Romanize");
-            FsLyricsEmptyText.Visibility = Visibility.Collapsed;
-            SideLyricsEmptyText.Visibility = Visibility.Collapsed;
+            FsLyricsEmptyText.Text = Loc.Get("SelectTrack");
+            SideLyricsEmptyText.Text = Loc.Get("SelectTrack");
+            FsLyricsEmptyText.Visibility = Visibility.Visible;
+            SideLyricsEmptyText.Visibility = Visibility.Visible;
             _lastAnimatedTrackId = null;
             _tray.UpdateTooltip("MWL Music");
             _ = UpdateRightNowPlayingAsync(null);
@@ -119,20 +121,10 @@ public sealed partial class MainWindow
         MiniTitleText.Text = track.Title;
         MiniArtistText.Text = track.ArtistName;
 
-        if (_externalTracksById.TryGetValue(track.Id, out var extMeta))
-        {
-            var badgeText = extMeta.IsPreview ? Loc.Get("Preview30s") : Loc.Get("OnlineBadge");
-            BarQualityText.Text = badgeText;
-            ToolTipService.SetToolTip(BarQualityBadge, badgeText);
-            FsQualityText.Text = badgeText;
-        }
-        else
-        {
-            var quality = AudioQualityFormatter.FormatFullBadge(track);
-            BarQualityText.Text = AudioQualityFormatter.FormatCompactBadge(track);
-            ToolTipService.SetToolTip(BarQualityBadge, quality);
-            FsQualityText.Text = quality;
-        }
+        var quality = AudioQualityFormatter.FormatFullBadge(track);
+        BarQualityText.Text = AudioQualityFormatter.FormatCompactBadge(track);
+        ToolTipService.SetToolTip(BarQualityBadge, quality);
+        FsQualityText.Text = quality;
         RefreshCurrentQualityBadges();
 
         UpdateCurrentLikeIcons(track.IsLiked);
@@ -252,12 +244,6 @@ public sealed partial class MainWindow
             FsQualityBadge.Visibility = Visibility.Collapsed;
             return;
         }
-        if (_externalTracksById.ContainsKey(track.Id))
-        {
-            BarQualityBadge.Visibility = Visibility.Visible;
-            FsQualityBadge.Visibility = Visibility.Visible;
-            return;
-        }
         var show = _settings.Data.ShowAudioQualityBadges;
         BarQualityBadge.Visibility = show && !string.IsNullOrEmpty(BarQualityText.Text) ? Visibility.Visible : Visibility.Collapsed;
         FsQualityBadge.Visibility = show && !string.IsNullOrEmpty(FsQualityText.Text) ? Visibility.Visible : Visibility.Collapsed;
@@ -356,8 +342,17 @@ public sealed partial class MainWindow
     }
 
     private void OnPlayPauseClick(object sender, RoutedEventArgs e) => _player.TogglePlayPause();
-    private async void OnNextClick(object sender, RoutedEventArgs e) => await _player.NextAsync();
-    private async void OnPrevClick(object sender, RoutedEventArgs e) => await _player.PreviousAsync();
+    private async void OnNextClick(object sender, RoutedEventArgs e)
+    {
+        try { await _player.NextAsync(); }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
+    }
+
+    private async void OnPrevClick(object sender, RoutedEventArgs e)
+    {
+        try { await _player.PreviousAsync(); }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
+    }
 
     private void OnToggleShuffleClick(object sender, RoutedEventArgs e)
     {
@@ -561,25 +556,115 @@ public sealed partial class MainWindow
     private async void OnToggleCurrentLikeClick(object sender, RoutedEventArgs e)
     {
         var current = _player.CurrentTrack;
-        if (current is null || current.IsExternal) return;
-        await ToggleLikeAsync(current.Id, !current.IsLiked);
+        if (current is null) return;
+        await ToggleLikeAsync(current, !current.IsLiked);
     }
 
-    private async Task ToggleLikeAsync(string trackId, bool nextLiked)
+    private async Task<TrackDto?> ResolveExternalTrackForActionAsync(TrackDto track, bool? like = null, string? playlistId = null)
     {
+        if (!track.IsExternal) return track;
+        if (!string.IsNullOrWhiteSpace(track.LocalTrackId))
+        {
+            return track with { Id = track.LocalTrackId, IsExternal = false };
+        }
+        if (string.IsNullOrWhiteSpace(track.Provider) || string.IsNullOrWhiteSpace(track.ExternalId))
+        {
+            ShowStatus(Loc.Get("ResolveFailedNotice"), InfoBarSeverity.Warning);
+            return null;
+        }
+        if (_isOffline)
+        {
+            ShowStatus(Loc.Get("OfflineBanner"), InfoBarSeverity.Warning);
+            return null;
+        }
+
         try
         {
+            var res = await _api.ResolveExternalTrackAsync(new ResolveExternalRequestDto(
+                Provider: track.Provider,
+                ExternalId: track.ExternalId,
+                Title: track.Title,
+                Artist: track.ArtistName,
+                Album: string.IsNullOrWhiteSpace(track.AlbumTitle) ? null : track.AlbumTitle,
+                CoverUrl: track.CoverUrl,
+                Like: like,
+                PlaylistId: playlistId));
+
+            var resolved = res.Track;
+            if (!resolved.IsExternal && !string.IsNullOrWhiteSpace(resolved.Id))
+            {
+                _cache.UpsertTracks([resolved]);
+                ReplaceExternalTrackInUi(track.Id, resolved);
+                _externalTracksById[track.Id] = new ExternalTrackMeta(
+                    track.Provider,
+                    track.ExternalId,
+                    track.IsPreview,
+                    track.CoverUrl,
+                    InLibrary: true,
+                    LocalTrackId: resolved.Id);
+            }
+            return resolved;
+        }
+        catch (MwlApiException ex) when (ex.ErrorCode is "LOSSLESS_SOURCE_UNAVAILABLE" or "IMPORTER_UNAVAILABLE" or "IMPORT_ROOT_UNCONFIGURED")
+        {
+            ShowStatus(Loc.Get("ResolveUnavailableNotice"), InfoBarSeverity.Warning);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            ShowStatus(ex.Message, InfoBarSeverity.Error);
+            return null;
+        }
+    }
+
+    private void ReplaceExternalTrackInUi(string externalTrackId, TrackDto resolved)
+    {
+        foreach (var col in AllTrackCollections())
+        {
+            foreach (var row in col.Where(r => r.Id == externalTrackId || r.Track.LocalTrackId == resolved.Id))
+            {
+                row.UpdateTrack(resolved);
+            }
+        }
+        if (_player.CurrentTrack?.Id == externalTrackId)
+        {
+            _player.SyncTrackMetadata(resolved with { Id = externalTrackId });
+        }
+    }
+
+    private async Task ToggleLikeAsync(TrackDto track, bool nextLiked)
+    {
+        var trackId = track.Id;
+        try
+        {
+            if (track.IsExternal)
+            {
+                if (!nextLiked && string.IsNullOrWhiteSpace(track.LocalTrackId))
+                {
+                    ApplyLikeVisual(track.Id, false);
+                    return;
+                }
+                var resolved = await ResolveExternalTrackForActionAsync(track, like: nextLiked);
+                if (resolved is null) return;
+                trackId = resolved.Id;
+                _cache.RemovePendingOpsForLike(trackId);
+                _cache.SetLocalLike(trackId, nextLiked);
+                ApplyLikeVisual(track.Id, nextLiked);
+                if (trackId != track.Id) ApplyLikeVisual(trackId, nextLiked);
+                return;
+            }
+
             await _api.SetLikeAsync(trackId, nextLiked);
             // Coalesce stale offline set_like ops so sync never reverts this online change.
             _cache.RemovePendingOpsForLike(trackId);
             _cache.SetLocalLike(trackId, nextLiked);
-            ApplyLikeVisual(trackId, nextLiked);
+            ApplyLikeVisual(track.Id, nextLiked);
         }
         catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
         {
             SetOfflineState(true);
             _sync.QueueLike(trackId, nextLiked);
-            ApplyLikeVisual(trackId, nextLiked);
+            ApplyLikeVisual(track.Id, nextLiked);
         }
         catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
@@ -940,19 +1025,9 @@ public sealed partial class MainWindow
 
     private async Task LoadLyricsForTrackAsync(TrackDto track)
     {
-        if (track.IsExternal)
-        {
-            _lyricsTrackId = track.Id;
-            _lyricLines.Clear();
-            _parsedLyrics = new ParsedLyrics(false, []);
-            FsLyricsEmptyText.Visibility = Visibility.Visible;
-            SideLyricsEmptyText.Visibility = Visibility.Visible;
-            FsTranslateButton.IsEnabled = false;
-            FsRomanizeButton.IsEnabled = false;
-            return;
-        }
-        if (_lyricsTrackId == track.Id) return;
-        _lyricsTrackId = track.Id;
+        var effectiveId = !string.IsNullOrWhiteSpace(track.LocalTrackId) ? track.LocalTrackId : track.Id;
+        if (_lyricsTrackId == effectiveId) return;
+        _lyricsTrackId = effectiveId;
 
         var version = Interlocked.Increment(ref _lyricsVersion);
         var cts = ReplaceCts(ref _lyricsCts);
@@ -974,22 +1049,25 @@ public sealed partial class MainWindow
         string? content = null;
         try
         {
-            var res = await _api.GetLyricsAsync(track.Id, ct);
+            var res = await _api.GetLyricsAsync(effectiveId, ct);
             if (ct.IsCancellationRequested || version != Interlocked.Read(ref _lyricsVersion)) return;
-            _cache.PutLyrics(track.Id, res.Content, res.IsSynced);
+            if (!track.IsExternal || !string.IsNullOrWhiteSpace(track.LocalTrackId))
+            {
+                _cache.PutLyrics(effectiveId, res.Content, res.IsSynced);
+            }
             content = res.Content;
         }
         catch (OperationCanceledException)
         {
-            if (_lyricsTrackId == track.Id) _lyricsTrackId = null;
+            if (_lyricsTrackId == effectiveId) _lyricsTrackId = null;
             return;
         }
         catch
         {
-            var cached = _cache.GetLyrics(track.Id);
+            var cached = _cache.GetLyrics(effectiveId);
             if (cached is not null && !ct.IsCancellationRequested && version == Interlocked.Read(ref _lyricsVersion))
                 content = cached.Value.Content;
-            else if (!ct.IsCancellationRequested && _lyricsTrackId == track.Id)
+            else if (!ct.IsCancellationRequested && _lyricsTrackId == effectiveId)
                 _lyricsTrackId = null;
         }
 
@@ -1010,6 +1088,8 @@ public sealed partial class MainWindow
         }
 
         var emptyVis = _lyricLines.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        FsLyricsEmptyText.Text = Loc.Get("NoLyrics");
+        SideLyricsEmptyText.Text = Loc.Get("NoLyrics");
         FsLyricsEmptyText.Visibility = emptyVis;
         SideLyricsEmptyText.Visibility = emptyVis;
         FsTranslateButton.IsEnabled = _lyricLines.Count > 0;

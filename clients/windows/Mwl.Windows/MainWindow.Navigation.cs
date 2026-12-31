@@ -27,8 +27,8 @@ public sealed partial class MainWindow
         NavForwardBtn.IsEnabled = _navHistory.CanGoForward;
     }
 
-    private async void OnNavBackClick(object sender, RoutedEventArgs e) => NavigateHistoryBack();
-    private async void OnNavForwardClick(object sender, RoutedEventArgs e) => NavigateHistoryForward();
+    private void OnNavBackClick(object sender, RoutedEventArgs e) => NavigateHistoryBack();
+    private void OnNavForwardClick(object sender, RoutedEventArgs e) => NavigateHistoryForward();
 
     private void NavigateHistoryBack()
     {
@@ -46,18 +46,24 @@ public sealed partial class MainWindow
         _ = NavigateInternalAsync(next, pushHistory: false);
     }
 
-    private async void OnTopHomeClick(object sender, RoutedEventArgs e) => await NavigateAsync(new NavRoute("home"));
-    private async void OnTopDiscoverClick(object sender, RoutedEventArgs e) => await NavigateAsync(new NavRoute("discover"));
-    private async void OnTopAdminClick(object sender, RoutedEventArgs e) => await NavigateAsync(new NavRoute("admin"));
-    private async void OnTopStatsClick(object sender, RoutedEventArgs e) => await NavigateAsync(new NavRoute("stats"));
-    private async void OnTopSettingsClick(object sender, RoutedEventArgs e) => await NavigateAsync(new NavRoute("settings"));
+    private async void OnTopHomeClick(object sender, RoutedEventArgs e) => await NavigateSafeAsync(new NavRoute("home"));
+    private async void OnTopAdminClick(object sender, RoutedEventArgs e) => await NavigateSafeAsync(new NavRoute("admin"));
+    private async void OnTopStatsClick(object sender, RoutedEventArgs e) => await NavigateSafeAsync(new NavRoute("stats"));
+    private async void OnTopSettingsClick(object sender, RoutedEventArgs e) => await NavigateSafeAsync(new NavRoute("settings"));
 
     private async void OnQuickNavClick(object sender, RoutedEventArgs e)
     {
         if (sender is Button btn && btn.Tag is string tag)
         {
-            await NavigateAsync(new NavRoute(tag));
+            await NavigateSafeAsync(new NavRoute(tag));
         }
+    }
+
+    private async Task NavigateSafeAsync(NavRoute route)
+    {
+        try { await NavigateAsync(route); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private Task NavigateAsync(string tag) => NavigateAsync(new NavRoute(tag));
@@ -81,29 +87,17 @@ public sealed partial class MainWindow
                 HighlightLibraryActiveContext();
                 await LoadHomeAsync();
                 break;
-            case "discover":
-                SetActiveView("discover", DiscoverView);
-                _activeContextKey = null;
-                HighlightLibraryActiveContext();
-                await LoadDiscoverHubAsync();
-                break;
             case "search":
                 SetActiveView("search", SearchView);
                 _activeContextKey = null;
                 HighlightLibraryActiveContext();
                 await ExecuteSearchAsync(route.Query ?? GlobalSearchBox.Text.Trim());
                 break;
-            case "library":
-                SetActiveView("library", TracksView);
-                _activeContextKey = null;
-                HighlightLibraryActiveContext();
-                await LoadTracksViewAsync(likedOnly: false);
-                break;
             case "liked":
                 SetActiveView("liked", TracksView);
                 _activeContextKey = "liked";
                 HighlightLibraryActiveContext();
-                await LoadTracksViewAsync(likedOnly: true);
+                await LoadLikedTracksViewAsync();
                 break;
             case "downloads":
                 SetActiveView("downloads", TracksView);
@@ -156,7 +150,6 @@ public sealed partial class MainWindow
         if (!string.IsNullOrEmpty(_pendingReorderPlaylistId)) _ = PersistPlaylistOrderAsync();
 
         HomeView.Visibility = Visibility.Collapsed;
-        DiscoverView.Visibility = Visibility.Collapsed;
         TracksView.Visibility = Visibility.Collapsed;
         SearchView.Visibility = Visibility.Collapsed;
         AlbumsView.Visibility = Visibility.Collapsed;
@@ -176,7 +169,6 @@ public sealed partial class MainWindow
         {
             SetCenterAmbientColor(navKey switch
             {
-                "discover" => global::Windows.UI.Color.FromArgb(255, 14, 165, 233),
                 "home" => ThemeBrushes.AccentColor,
                 _ => global::Windows.UI.Color.FromArgb(255, 100, 116, 139),
             });
@@ -241,19 +233,6 @@ public sealed partial class MainWindow
     {
         _libraryQuery = LibraryFilterBox.Text.Trim();
         RebuildLibrarySidebar();
-    }
-
-    private async void OnLibraryOpenFullViewClick(object sender, RoutedEventArgs e)
-    {
-        var target = _libraryFilter switch
-        {
-            "artists" => "artists",
-            "albums" => "albums",
-            "downloads" => "downloads",
-            "playlists" => "playlists",
-            _ => "library",
-        };
-        await NavigateAsync(new NavRoute(target));
     }
 
     private async Task LoadLibrarySidebarAsync()
@@ -385,14 +364,19 @@ public sealed partial class MainWindow
     private async void OnLibraryItemClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is not LibraryItemViewModel item) return;
-        switch (item.Kind)
+        try
         {
-            case "liked": await NavigateAsync(new NavRoute("liked")); break;
-            case "downloads": await NavigateAsync(new NavRoute("downloads")); break;
-            case "playlist": if (item.EntityId is not null) await OpenPlaylistDetailAsync(item.EntityId); break;
-            case "artist": if (item.EntityId is not null) await OpenArtistDetailAsync(item.EntityId); break;
-            case "album": if (item.EntityId is not null) await OpenAlbumDetailAsync(item.EntityId); break;
+            switch (item.Kind)
+            {
+                case "liked": await NavigateAsync(new NavRoute("liked")); break;
+                case "downloads": await NavigateAsync(new NavRoute("downloads")); break;
+                case "playlist": if (item.EntityId is not null) await OpenPlaylistDetailAsync(item.EntityId); break;
+                case "artist": if (item.EntityId is not null) await OpenArtistDetailAsync(item.EntityId); break;
+                case "album": if (item.EntityId is not null) await OpenAlbumDetailAsync(item.EntityId); break;
+            }
         }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private void OnLibraryItemRightTapped(object sender, RightTappedRoutedEventArgs e)

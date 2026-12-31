@@ -26,4 +26,6 @@ export const Errors = {
     new AppError(429, 'RATE_LIMITED', message),
   upstream: (message = 'Upstream service error') =>
     new AppError(502, 'UPSTREAM_ERROR', message),
+  serviceUnavailable: (code: string, message: string) =>
+    new AppError(503, code, message),
 };

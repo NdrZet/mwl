@@ -103,11 +103,8 @@ public sealed partial class MainWindow : Window
 
     private readonly ObservableCollection<TrackRowViewModel> _homeTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _homeBecauseTracks = [];
-    private readonly ObservableCollection<TrackRowViewModel> _homeDiscoverTracks = [];
-    private readonly ObservableCollection<TrackRowViewModel> _discoverTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _tracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _searchTracks = [];
-    private readonly ObservableCollection<TrackRowViewModel> _searchOnlineTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _albumDetailTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _artistDetailTracks = [];
     private readonly ObservableCollection<TrackRowViewModel> _playlistDetailTracks = [];
@@ -132,12 +129,10 @@ public sealed partial class MainWindow : Window
 
     private readonly List<TrackDto> _recentPlayedTracks = [];
     private readonly Dictionary<string, ExternalTrackMeta> _externalTracksById = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, ArtistDetailCacheStub> _externalArtistsById = new(StringComparer.Ordinal);
     private readonly Style? _defaultLyricContainerStyle;
     private readonly Style? _staticLyricContainerStyle;
 
     private sealed record ExternalTrackMeta(string Provider, string ExternalId, bool IsPreview, string? CoverUrl, bool InLibrary, string? LocalTrackId);
-    private sealed record ArtistDetailCacheStub(string Provider, string ExternalId, string Name, string? ImageUrl);
 
     public MainWindow(
         AppSettingsStore settings,
@@ -365,16 +360,13 @@ public sealed partial class MainWindow : Window
         HomeAlbumsGrid.ItemsSource = _homeAlbums;
         HomeBecauseTracksList.ItemsSource = _homeBecauseTracks;
         HomeTracksList.ItemsSource = _homeTracks;
-        HomeDiscoverTracksList.ItemsSource = _homeDiscoverTracks;
         HomeTopArtistsGrid.ItemsSource = _homeTopArtists;
 
-        DiscoverTracksList.ItemsSource = _discoverTracks;
         TracksListView.ItemsSource = _tracks;
         SearchArtistsGrid.ItemsSource = _searchArtists;
         SearchAlbumsGrid.ItemsSource = _searchAlbums;
         SearchMixedList.ItemsSource = _searchMixed;
         SearchTracksList.ItemsSource = _searchTracks;
-        SearchOnlineTracksList.ItemsSource = _searchOnlineTracks;
         AlbumsGridView.ItemsSource = _albums;
         AlbumDetailTracksList.ItemsSource = _albumDetailTracks;
         ArtistsGridView.ItemsSource = _artists;
@@ -398,7 +390,7 @@ public sealed partial class MainWindow : Window
     private void OnTracksListViewLoaded(object sender, RoutedEventArgs e) =>
         TryAttachScrollHook(TracksListView, async () =>
         {
-            if (_activeNav is "library" or "liked" && _tracksNextCursor is not null && !_tracksLoadMoreFailed)
+            if (_activeNav == "liked" && _tracksNextCursor is not null && !_tracksLoadMoreFailed)
             {
                 await LoadMoreTracksAsync();
             }
@@ -465,12 +457,6 @@ public sealed partial class MainWindow : Window
         _suppressSortEvents = true;
         try
         {
-            TrackSortBox.Items.Clear();
-            TrackSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortTitle"), Tag = "title" });
-            TrackSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortAdded"), Tag = "added" });
-            TrackSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortRecent"), Tag = "recent" });
-            TrackSortBox.SelectedIndex = _settings.Data.TrackSort switch { "added" => 1, "recent" => 2, _ => 0 };
-
             AlbumSortBox.Items.Clear();
             AlbumSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortTitle"), Tag = "title" });
             AlbumSortBox.Items.Add(new ComboBoxItem { Content = Loc.Get("SortYearDesc"), Tag = "year_desc" });
@@ -504,22 +490,14 @@ public sealed partial class MainWindow : Window
 
         HomeFilterAllBtn.Content = Loc.Get("FilterAll");
         HomeFilterMusicBtn.Content = Loc.Get("FilterMusic");
-        HomeFilterDiscoverBtn.Content = Loc.Get("FilterDiscoverOnline");
+        HomeFilterMixesBtn.Content = Loc.Get("MixesTitle");
         HomeMadeForYouEyebrow.Text = Loc.Get("MadeForYouEyebrow");
         HomeMadeForYouTitle.Text = Loc.Get("MixesTitle");
         HomeAlbumsTitle.Text = Loc.Get("JumpBackIn");
         HomeSeeAllAlbumsBtn.Content = Loc.Get("SeeAll");
         HomeTracksTitle.Text = Loc.Get("RecommendedForToday");
-        HomeSeeAllTracksBtn.Content = Loc.Get("SeeAll");
-        HomeDiscoverTitle.Text = Loc.Get("DiscoverOnlineShelf");
-        HomeSeeAllDiscoverBtn.Content = Loc.Get("SeeAll");
         HomeTopArtistsTitle.Text = Loc.Get("TopArtists");
         HomeSeeAllArtistsBtn.Content = Loc.Get("SeeAll");
-
-        DiscoverTitleText.Text = Loc.Get("DiscoverHubTitle");
-        DiscoverSubtitleText.Text = Loc.Get("DiscoverHubSubtitle");
-        DiscoverTrendingHeader.Text = Loc.Get("TrendingOnline");
-        DiscoverEmptyText.Text = Loc.Get("EmptyDiscover");
 
         LikedHeroEyebrow.Text = Loc.Get("CollectionEyebrow");
         LikedHeroTitle.Text = Loc.Get("NavLiked");
@@ -530,15 +508,9 @@ public sealed partial class MainWindow : Window
         HomeTracksColTitle.Text = Loc.Get("ColTitle");
         HomeTracksColAlbum.Text = Loc.Get("ColAlbum");
         HomeTracksColPlays.Text = Loc.Get("ColPlays");
-        DiscoverColTitle.Text = Loc.Get("ColTitle");
-        DiscoverColAlbum.Text = Loc.Get("ColAlbum");
-        DiscoverColPlays.Text = Loc.Get("ColPlays");
         SearchColTitle.Text = Loc.Get("ColTitle");
         SearchColAlbum.Text = Loc.Get("ColAlbum");
         SearchColPlays.Text = Loc.Get("ColPlays");
-        SearchOnlineColTitle.Text = Loc.Get("ColTitle");
-        SearchOnlineColAlbum.Text = Loc.Get("ColAlbum");
-        SearchOnlineColPlays.Text = Loc.Get("ColPlays");
         AlbumColTitle.Text = Loc.Get("ColTitle");
         AlbumColPlays.Text = Loc.Get("ColPlays");
         ArtistColTitle.Text = Loc.Get("ColTitle");
@@ -561,13 +533,13 @@ public sealed partial class MainWindow : Window
         SearchChipArtists.Content = Loc.Get("NavArtists");
         SearchChipAlbums.Content = Loc.Get("NavAlbums");
         SearchChipPlaylists.Content = Loc.Get("NavPlaylists");
-        SearchChipOnline.Content = Loc.Get("FilterOnline");
+        SearchFlacToggleBtn.Content = Loc.Get("FlacOnlyChip");
+        ToolTipService.SetToolTip(SearchFlacToggleBtn, Loc.Get("FlacOnlySub"));
         SearchTopResultEyebrow.Text = Loc.Get("TopResult");
         SearchArtistsHeader.Text = Loc.Get("NavArtists");
         SearchAlbumsHeader.Text = Loc.Get("NavAlbums");
         SearchPlaylistsHeader.Text = Loc.Get("NavPlaylists");
         SearchTracksHeader.Text = Loc.Get("TracksHeader");
-        SearchOnlineHeader.Text = Loc.Get("DiscoverOnlineNotInLibrary");
         if (string.IsNullOrEmpty(_pendingSearchQuery))
         {
             SearchSubtitle.Text = Loc.Get("SearchSubtitlePrompt");
@@ -612,8 +584,14 @@ public sealed partial class MainWindow : Window
         RightNextQueueHeader.Text = Loc.Get("NextInQueue");
         RightOpenQueueLink.Content = Loc.Get("OpenQueue");
         RightLyricsTitle.Text = Loc.Get("Lyrics");
-        SideLyricsEmptyText.Text = Loc.Get("NoLyrics");
-        FsLyricsEmptyText.Text = Loc.Get("NoLyrics");
+        var emptyLyricsKey = _player.CurrentTrack is null ? "SelectTrack" : "NoLyrics";
+        SideLyricsEmptyText.Text = Loc.Get(emptyLyricsKey);
+        FsLyricsEmptyText.Text = Loc.Get(emptyLyricsKey);
+        if (_player.CurrentTrack is null)
+        {
+            SideLyricsEmptyText.Visibility = Visibility.Visible;
+            FsLyricsEmptyText.Visibility = Visibility.Visible;
+        }
         FsTranslateButton.Content = _showLyricsTranslation ? Loc.Get("HideTranslation") : Loc.Get("Translate");
         FsRomanizeButton.Content = _showLyricsRomanization ? Loc.Get("HideRomanization") : Loc.Get("Romanize");
 
@@ -639,7 +617,6 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(NavBackBtn, Loc.Get("Back"));
         ToolTipService.SetToolTip(NavForwardBtn, Loc.Get("Forward"));
         ToolTipService.SetToolTip(TopHomeBtn, Loc.Get("NavHome"));
-        ToolTipService.SetToolTip(TopDiscoverBtn, Loc.Get("DiscoverHubTitle"));
         ToolTipService.SetToolTip(ImportJobsBtn, Loc.Get("ImportJobs"));
         ToolTipService.SetToolTip(TopAdminBtn, Loc.Get("NavAdmin"));
         ToolTipService.SetToolTip(TopStatsBtn, Loc.Get("NavStats"));
@@ -982,30 +959,7 @@ public sealed partial class MainWindow : Window
         LyricLineViewModel.GlobalFullscreenLineHeight = fsLineHeight;
         foreach (var line in _lyricLines) line.RefreshFontScale();
 
-        // Online discovery visibility
-        var onlineOn = _settings.Data.EnableOnlineDiscovery;
-        var discVis = onlineOn ? Visibility.Visible : Visibility.Collapsed;
-        TopDiscoverBtn.Visibility = discVis;
-        SearchDiscoverDivider.Visibility = discVis;
-        HomeFilterDiscoverBtn.Visibility = discVis;
-        SearchChipOnline.Visibility = discVis;
-        if (!onlineOn)
-        {
-            if (_settings.Data.HomeFilter == "discover")
-            {
-                _settings.Data.HomeFilter = "all";
-                ApplyHomeFilterPills();
-            }
-            if (_searchActiveChip == "online")
-            {
-                _searchActiveChip = "all";
-                ApplySearchChipVisibility();
-            }
-            if (_activeNav == "discover")
-            {
-                _ = NavigateAsync(new NavRoute("home"));
-            }
-        }
+        ApplySearchFlacChipVisual();
         ApplyHomeSectionVisibility();
         ApplySearchChipVisibility();
         UpdateTitleBarMetrics();
@@ -1248,10 +1202,7 @@ public sealed partial class MainWindow : Window
         AddTrackTable(TracksTableHeader, TracksListView, hideAlbum: false, hideCover: false);
         AddTrackTable(HomeTracksTableHeader, HomeTracksList, hideAlbum: false, hideCover: false);
         AddTrackTable(null, HomeBecauseTracksList, hideAlbum: false, hideCover: false);
-        AddTrackTable(null, HomeDiscoverTracksList, hideAlbum: false, hideCover: false);
-        AddTrackTable(DiscoverTracksTableHeader, DiscoverTracksList, hideAlbum: false, hideCover: false);
         AddTrackTable(SearchTracksTableHeader, SearchTracksList, hideAlbum: false, hideCover: false);
-        AddTrackTable(SearchOnlineTableHeader, SearchOnlineTracksList, hideAlbum: false, hideCover: false);
         AddTrackTable(AlbumDetailTableHeader, AlbumDetailTracksList, hideAlbum: true, hideCover: true);
         AddTrackTable(ArtistTracksTableHeader, ArtistDetailTracksList, hideAlbum: false, hideCover: false);
         AddTrackTable(PlaylistTableHeader, PlaylistDetailTracksList, hideAlbum: false, hideCover: false);
@@ -1717,7 +1668,6 @@ public sealed partial class MainWindow : Window
     private void ShowAuthView()
     {
         Interlocked.Increment(ref _homeVersion);
-        Interlocked.Increment(ref _discoverVersion);
         Interlocked.Increment(ref _tracksVersion);
         Interlocked.Increment(ref _albumsVersion);
         Interlocked.Increment(ref _artistsVersion);
@@ -1777,12 +1727,9 @@ public sealed partial class MainWindow : Window
         _homeAlbums.Clear();
         _homeBecauseTracks.Clear();
         _homeTracks.Clear();
-        _homeDiscoverTracks.Clear();
         _homeTopArtists.Clear();
-        _discoverTracks.Clear();
         _tracks.Clear();
         _searchTracks.Clear();
-        _searchOnlineTracks.Clear();
         _searchMixed.Clear();
         _albumDetailTracks.Clear();
         _artistDetailTracks.Clear();
@@ -1804,7 +1751,6 @@ public sealed partial class MainWindow : Window
         _loadedAlbumDtos.Clear();
         _loadedArtistDtos.Clear();
         _externalTracksById.Clear();
-        _externalArtistsById.Clear();
         lock (_attemptedArtistInfoIds) _attemptedArtistInfoIds.Clear();
 
         _player.StopAndClear();
@@ -1821,6 +1767,7 @@ public sealed partial class MainWindow : Window
         MainShellGrid.Visibility = Visibility.Collapsed;
         PlayerBar.Visibility = Visibility.Collapsed;
         TopAdminBtn.Visibility = Visibility.Collapsed;
+        ImportJobsBtn.Visibility = Visibility.Collapsed;
         MenuAdminItem.Visibility = Visibility.Collapsed;
         MenuWebAdminItem.Visibility = Visibility.Collapsed;
         StatusBanner.IsOpen = false;
@@ -1838,6 +1785,7 @@ public sealed partial class MainWindow : Window
         MenuUserHeader.Text = $"{username} ({session?.Role ?? "member"})";
         ProfileInitialText.Text = string.IsNullOrEmpty(username) ? "M" : username[..1].ToUpperInvariant();
         TopAdminBtn.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
+        ImportJobsBtn.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
         MenuAdminItem.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
         MenuWebAdminItem.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
         _progressTimer.Start();
@@ -1965,11 +1913,8 @@ public sealed partial class MainWindow : Window
     {
         yield return _homeTracks;
         yield return _homeBecauseTracks;
-        yield return _homeDiscoverTracks;
-        yield return _discoverTracks;
         yield return _tracks;
         yield return _searchTracks;
-        yield return _searchOnlineTracks;
         yield return _albumDetailTracks;
         yield return _artistDetailTracks;
         yield return _playlistDetailTracks;

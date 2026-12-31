@@ -368,6 +368,22 @@ const MIGRATIONS: Migration[] = [
       ALTER TABLE scan_jobs_new RENAME TO scan_jobs;
     `,
   },
+  {
+    version: 8,
+    name: 'external_track_links',
+    sql: `
+      CREATE TABLE IF NOT EXISTS external_track_links (
+        provider     TEXT NOT NULL,
+        external_id  TEXT NOT NULL,
+        track_id     TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        quality_tier TEXT NOT NULL DEFAULT 'unknown',
+        is_lossless  INTEGER NOT NULL DEFAULT 0,
+        created_at   TEXT NOT NULL,
+        PRIMARY KEY (provider, external_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_external_track_links_track ON external_track_links(track_id);
+    `,
+  },
 ];
 
 function addColumnIfMissing(db: SqliteDb, table: string, column: string, ddl: string): void {

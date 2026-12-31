@@ -73,7 +73,10 @@
         badge(caps.enabled ? 'Discover Enabled' : 'Discover Disabled', caps.enabled ? 'ok' : 'bad'),
         ...providers.map((p) => badge(String(p).toUpperCase(), 'info')),
         badge(caps.canFullStream ? 'Full Streams' : 'Preview 30s', caps.canFullStream ? 'ok' : 'warn'),
-        badge(caps.importerAvailable ? 'yt-dlp Ready' : 'yt-dlp Not Found', caps.importerAvailable ? 'ok' : 'warn'),
+        badge(caps.losslessExternalAvailable ? `FLAC (${(caps.losslessProviders || []).join(', ')})` : 'No External FLAC', caps.losslessExternalAvailable ? 'ok' : ''),
+        badge(caps.autoPersistStreams ? 'Auto-Persist ON' : 'Auto-Persist OFF', caps.autoPersistStreams ? 'ok' : ''),
+        badge(caps.flacOnlySearch ? 'FLAC-Only Search' : 'All Quality Search', caps.flacOnlySearch ? 'info' : ''),
+        badge(caps.importerAvailable ? 'yt-dlp / Fetcher Ready' : 'yt-dlp Not Found', caps.importerAvailable ? 'ok' : 'warn'),
         badge(caps.importRootConfigured ? 'Import Root Ready' : 'No Import Root', caps.importRootConfigured ? 'ok' : 'bad')
       );
       if (!caps.importerAvailable) {
@@ -339,6 +342,8 @@
       if (!settingsFormRoot) return;
       const enabledCb = el('input', { type: 'checkbox', checked: Boolean(settings.discoverEnabled ?? true) });
       const previewCb = el('input', { type: 'checkbox', checked: Boolean(settings.allowPreviewImport ?? false) });
+      const autoPersistCb = el('input', { type: 'checkbox', checked: Boolean(settings.autoPersistStreams ?? true) });
+      const flacOnlyCb = el('input', { type: 'checkbox', checked: Boolean(settings.flacOnlySearch ?? false) });
       const providerSel = el(
         'select',
         null,
@@ -346,6 +351,14 @@
         el('option', { value: 'itunes', text: 'iTunes' })
       );
       providerSel.value = settings.discoverDefaultProvider || 'deezer';
+
+      const losslessSel = el(
+        'select',
+        null,
+        el('option', { value: 'none', text: 'Disabled (standard full stream / preview)' }),
+        el('option', { value: 'slskd', text: 'Soulseek (slskd REST API, true FLAC)' })
+      );
+      losslessSel.value = settings.losslessProvider || 'none';
 
       const importRootSel = el('select', null, el('option', { value: '', text: 'Auto (first enabled root)' }));
       for (const r of roots) {
@@ -357,6 +370,18 @@
         type: 'text',
         placeholder: 'Optional path to yt-dlp binary',
         value: settings.ytDlpPath || '',
+      });
+
+      const slskdUrlInput = el('input', {
+        type: 'text',
+        placeholder: 'http://127.0.0.1:5030',
+        value: settings.slskdUrl || '',
+      });
+
+      const slskdDirInput = el('input', {
+        type: 'text',
+        placeholder: 'Path to slskd downloads directory',
+        value: settings.slskdDownloadDir || '',
       });
 
       const saveBtn = el('button', { type: 'submit', className: 'btn btn-primary btn-sm', text: 'Save Discover Settings' });
@@ -374,7 +399,12 @@
                   discoverDefaultProvider: providerSel.value,
                   importRootId: importRootSel.value || null,
                   allowPreviewImport: previewCb.checked,
+                  autoPersistStreams: autoPersistCb.checked,
+                  flacOnlySearch: flacOnlyCb.checked,
                   ytDlpPath: ytDlpInput.value.trim() || null,
+                  losslessProvider: losslessSel.value,
+                  slskdUrl: slskdUrlInput.value.trim() || null,
+                  slskdDownloadDir: slskdDirInput.value.trim() || null,
                 });
                 settings = updated?.settings || updated || settings;
                 allowPreviewFallback = Boolean(previewCb.checked);
@@ -392,6 +422,8 @@
           'div',
           { className: 'row' },
           el('label', { className: 'checkbox-row' }, enabledCb, el('span', { text: 'Enable external discovery' })),
+          el('label', { className: 'checkbox-row' }, autoPersistCb, el('span', { text: 'Auto-persist played streams' })),
+          el('label', { className: 'checkbox-row' }, flacOnlyCb, el('span', { text: 'Strict FLAC-only search' })),
           el('label', { className: 'checkbox-row' }, previewCb, el('span', { text: 'Allow 30s preview imports' }))
         ),
         el(
@@ -399,9 +431,20 @@
           { className: 'field-grid' },
           el('label', { className: 'field' }, el('span', { text: 'Default Provider' }), providerSel),
           el('label', { className: 'field' }, el('span', { text: 'Import Library Root' }), importRootSel),
-          el('label', { className: 'field' }, el('span', { text: 'yt-dlp Executable Path' }), ytDlpInput)
+          el('label', { className: 'field' }, el('span', { text: 'yt-dlp Executable Path' }), ytDlpInput),
+          el('label', { className: 'field' }, el('span', { text: 'Lossless FLAC Provider' }), losslessSel),
+          el('label', { className: 'field' }, el('span', { text: 'slskd Base URL' }), slskdUrlInput),
+          el('label', { className: 'field' }, el('span', { text: 'slskd Downloads Directory' }), slskdDirInput)
         ),
-        el('div', { className: 'row' }, saveBtn)
+        el(
+          'div',
+          { className: 'row-between' },
+          badge(
+            settings.slskdApiKeyConfigured ? 'SLSKD_API_KEY configured via env' : 'SLSKD_API_KEY not set in env',
+            settings.slskdApiKeyConfigured ? 'ok' : 'warn'
+          ),
+          saveBtn
+        )
       );
 
       settingsFormRoot.replaceChildren(form);

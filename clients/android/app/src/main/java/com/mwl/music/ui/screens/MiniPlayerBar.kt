@@ -48,10 +48,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.mwl.music.player.PlaybackUiState
-import com.mwl.music.ui.components.BadgeChip
 import com.mwl.music.ui.components.TrackArtwork
 import com.mwl.music.ui.i18n.LocalStrings
-import com.mwl.music.ui.theme.LocalExtendedColors
 import kotlinx.coroutines.launch
 
 @Composable
@@ -69,7 +67,6 @@ fun MiniPlayerBar(
     val track = playbackState.currentTrack ?: return
     val strings = LocalStrings.current
     val colorScheme = MaterialTheme.colorScheme
-    val extendedColors = LocalExtendedColors.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
@@ -191,13 +188,6 @@ fun MiniPlayerBar(
                                         .size(7.dp)
                                         .clip(CircleShape)
                                         .background(colorScheme.error)
-                                )
-                            }
-                            if (track.isPreview) {
-                                BadgeChip(
-                                    text = strings.previewBadge,
-                                    backgroundColor = extendedColors.previewBadgeBg,
-                                    contentColor = extendedColors.previewBadgeContent
                                 )
                             }
                             Text(

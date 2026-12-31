@@ -25,7 +25,6 @@ public sealed partial class MainWindow
     private bool _isLoadingMoreTracks;
     private bool _isLoadingMoreAlbums;
     private bool _isLoadingMoreArtists;
-    private bool _tracksLikedOnly;
     private bool _suppressSortEvents;
     private bool _suppressPlaylistReorder;
     private bool _showingTranslatedArtistBio;
@@ -58,40 +57,32 @@ public sealed partial class MainWindow
     private string? _translatedArtistBio;
     private PlaylistDetailDto? _openedPlaylist;
 
-    // ==================== TRACKS / LIKED / DOWNLOADS ====================
+    // ==================== LIKED / DOWNLOADS ====================
 
-    private async Task LoadTracksViewAsync(bool likedOnly)
+    private async Task LoadLikedTracksViewAsync()
     {
         var version = Interlocked.Increment(ref _tracksVersion);
-        _tracksLikedOnly = likedOnly;
-        LikedHero.Visibility = likedOnly ? Visibility.Visible : Visibility.Collapsed;
-        StandardTracksHeader.Visibility = likedOnly ? Visibility.Collapsed : Visibility.Visible;
+        LikedHero.Visibility = Visibility.Visible;
+        StandardTracksHeader.Visibility = Visibility.Collapsed;
         DownloadsPlayAllBtn.Visibility = Visibility.Collapsed;
         DownloadsUnpinAllBtn.Visibility = Visibility.Collapsed;
-        TrackSortBox.Visibility = likedOnly ? Visibility.Collapsed : Visibility.Visible;
-        TracksPageTitle.Text = Loc.Get("NavLibrary");
-        TracksPageSubtitle.Text = Loc.Get("LibrarySubtitle");
         _tracksNextCursor = null;
         _tracksLoadMoreFailed = false;
         TracksLoadMoreBtn.Visibility = Visibility.Collapsed;
         _loadedTrackDtos.Clear();
 
-        if (likedOnly)
-        {
-            SetCenterAmbientColor(global::Windows.UI.Color.FromArgb(255, 109, 40, 217));
-        }
+        SetCenterAmbientColor(global::Windows.UI.Color.FromArgb(255, 109, 40, 217));
 
-        var sort = likedOnly ? "added" : _settings.Data.TrackSort;
         // Cache-first immediate paint so stale tracks from a previous tab never linger.
-        var cachedInitial = _cache.GetMirrorTracks(likedOnly: likedOnly, sort: sort);
+        var cachedInitial = _cache.GetMirrorTracks(likedOnly: true, sort: "added");
         _loadedTrackDtos.AddRange(cachedInitial);
         PopulateTrackRows(_tracks, cachedInitial);
-        UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, likedOnly ? Loc.Get("EmptyLiked") : Loc.Get("EmptyLibrary"));
+        UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, Loc.Get("EmptyLiked"));
         if (_isOffline) return;
 
         try
         {
-            var page = await _api.GetTracksAsync(limit: 200, sort: sort, likedOnly: likedOnly);
+            var page = await _api.GetTracksAsync(limit: 200, sort: "added", likedOnly: true);
             if (version != Interlocked.Read(ref _tracksVersion)) return;
             _cache.UpsertTracks(page.Items);
             _loadedTrackDtos.Clear();
@@ -99,7 +90,7 @@ public sealed partial class MainWindow
             _tracksNextCursor = string.IsNullOrEmpty(page.NextCursor) ? null : page.NextCursor;
             PopulateTrackRows(_tracks, _loadedTrackDtos);
             TracksLoadMoreBtn.Visibility = _tracksNextCursor is not null ? Visibility.Visible : Visibility.Collapsed;
-            UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, likedOnly ? Loc.Get("EmptyLiked") : Loc.Get("EmptyLibrary"));
+            UpdateEmptyState(_tracks.Count == 0, TracksEmptyState, TracksEmptyText, Loc.Get("EmptyLiked"));
             SetOfflineState(false);
         }
         catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
@@ -121,8 +112,7 @@ public sealed partial class MainWindow
         _isLoadingMoreTracks = true;
         try
         {
-            var sort = _tracksLikedOnly ? "added" : _settings.Data.TrackSort;
-            var page = await _api.GetTracksAsync(limit: 200, cursor: _tracksNextCursor, sort: sort, likedOnly: _tracksLikedOnly);
+            var page = await _api.GetTracksAsync(limit: 200, cursor: _tracksNextCursor, sort: "added", likedOnly: true);
             if (version != Interlocked.Read(ref _tracksVersion)) return;
             _cache.UpsertTracks(page.Items);
             _tracksNextCursor = string.IsNullOrEmpty(page.NextCursor) || page.Items.Count == 0 ? null : page.NextCursor;
@@ -150,7 +140,6 @@ public sealed partial class MainWindow
         Interlocked.Increment(ref _tracksVersion);
         LikedHero.Visibility = Visibility.Collapsed;
         StandardTracksHeader.Visibility = Visibility.Visible;
-        TrackSortBox.Visibility = Visibility.Collapsed;
         DownloadsPlayAllBtn.Visibility = Visibility.Visible;
         DownloadsUnpinAllBtn.Visibility = Visibility.Visible;
         TracksLoadMoreBtn.Visibility = Visibility.Collapsed;
@@ -175,23 +164,31 @@ public sealed partial class MainWindow
 
     private async void OnPlayLikedClick(object sender, RoutedEventArgs e)
     {
-        if (_loadedTrackDtos.Count > 0)
+        try
         {
-            await _player.PlayTrackAsync(_loadedTrackDtos[0], _loadedTrackDtos.ToList(), sourceContext: "liked");
-            return;
+            if (_loadedTrackDtos.Count > 0)
+            {
+                await _player.PlayTrackAsync(_loadedTrackDtos[0], _loadedTrackDtos.ToList(), sourceContext: "liked");
+                return;
+            }
+            await PlayLikedSongsAsync();
         }
-        await PlayLikedSongsAsync();
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async void OnShuffleLikedClick(object sender, RoutedEventArgs e)
     {
-        var tracks = _loadedTrackDtos.Count > 0
-            ? _loadedTrackDtos.ToList()
-            : _cache.GetMirrorTracks(likedOnly: true, sort: "added").ToList();
-        if (tracks.Count == 0) return;
-        _player.SetShuffle(true);
-        var idx = Random.Shared.Next(tracks.Count);
-        await _player.PlayTrackAsync(tracks[idx], tracks, sourceContext: "liked");
+        try
+        {
+            var tracks = _loadedTrackDtos.Count > 0
+                ? _loadedTrackDtos.ToList()
+                : _cache.GetMirrorTracks(likedOnly: true, sort: "added").ToList();
+            if (tracks.Count == 0) return;
+            _player.SetShuffle(true);
+            var idx = Random.Shared.Next(tracks.Count);
+            await _player.PlayTrackAsync(tracks[idx], tracks, sourceContext: "liked");
+        }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async Task PlayLikedSongsAsync()
@@ -332,6 +329,7 @@ public sealed partial class MainWindow
                 : await _api.GetAlbumAsync(albumId);
             if (detail is { Tracks.Count: > 0 })
             {
+                RegisterExternalTracksFromUnified(detail.Tracks);
                 await _player.PlayTrackAsync(detail.Tracks[0], detail.Tracks, sourceContext: $"album:{albumId}");
             }
         }
@@ -354,9 +352,11 @@ public sealed partial class MainWindow
         try
         {
             AlbumDetailDto detail;
+            var isExtAlbum = albumId.StartsWith("ext:", StringComparison.OrdinalIgnoreCase);
             if (_isOffline)
             {
-                detail = _cache.GetMirrorAlbumDetail(albumId) ?? throw new InvalidOperationException("Album is not cached offline.");
+                if (isExtAlbum) throw new InvalidOperationException(Loc.Get("OfflineBanner"));
+                detail = _cache.GetMirrorAlbumDetail(albumId) ?? throw new InvalidOperationException(Loc.Get("EmptyAlbums"));
             }
             else
             {
@@ -364,15 +364,21 @@ public sealed partial class MainWindow
                 {
                     detail = await _api.GetAlbumAsync(albumId);
                     if (version != Interlocked.Read(ref _albumDetailVersion)) return;
-                    _cache.UpsertAlbumDetail(detail);
-                    _cache.UpsertTracks(detail.Tracks);
+                    RegisterExternalTracksFromUnified(detail.Tracks);
+                    if (!isExtAlbum && !detail.IsExternal)
+                    {
+                        _cache.UpsertAlbumDetail(detail);
+                        var localTracks = detail.Tracks.Where(t => !t.IsExternal).ToList();
+                        if (localTracks.Count > 0) _cache.UpsertTracks(localTracks);
+                    }
                     SetOfflineState(false);
                 }
                 catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
                 {
                     if (version != Interlocked.Read(ref _albumDetailVersion)) return;
                     SetOfflineState(true);
-                    detail = _cache.GetMirrorAlbumDetail(albumId) ?? throw new InvalidOperationException("Album is not cached offline.");
+                    if (isExtAlbum) throw new InvalidOperationException(Loc.Get("OfflineBanner"));
+                    detail = _cache.GetMirrorAlbumDetail(albumId) ?? throw new InvalidOperationException(Loc.Get("EmptyAlbums"));
                 }
             }
 
@@ -386,13 +392,18 @@ public sealed partial class MainWindow
             var yearText = detail.Year.HasValue ? $"{detail.Year} · " : string.Empty;
             var durText = TrackRowViewModel.FormatTime(TimeSpan.FromSeconds(Math.Max(0, detail.TotalDurationSec)));
             AlbumDetailMeta.Text = $"· {yearText}{Loc.FormatTracks(detail.TrackCount)} · {durText}";
+            DownloadAlbumBtn.Visibility = detail.Tracks.Any(t => !t.IsExternal) ? Visibility.Visible : Visibility.Collapsed;
 
             AlbumDetailCover.Source = null;
             AlbumDetailPlaceholderIcon.Visibility = Visibility.Visible;
             PopulateTrackRows(_albumDetailTracks, detail.Tracks);
             SetActiveView("album", AlbumDetailView);
 
-            var coverPath = await _covers.GetCachedOrFetchAlbumCoverPathAsync(detail.Id, detail.CoverHash, "full");
+            string? coverPath = !string.IsNullOrWhiteSpace(detail.CoverHash)
+                ? await _covers.GetCachedOrFetchAlbumCoverPathAsync(detail.Id, detail.CoverHash, "full")
+                : !string.IsNullOrWhiteSpace(detail.CoverUrl)
+                    ? await _covers.GetCachedOrFetchExternalCoverPathAsync($"album:{detail.Id}", detail.CoverUrl)
+                    : null;
             if (coverPath is not null && version == Interlocked.Read(ref _albumDetailVersion) && _openedAlbum?.Id == detail.Id)
             {
                 var bmp = CoverLoaderService.CreateBitmapFromFile(coverPath, decodePixelWidth: 222);
@@ -526,15 +537,11 @@ public sealed partial class MainWindow
     private async void OnArtistItemClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is not ArtistCardViewModel card) return;
-        if (card.IsExternal)
+        try
         {
-            _suppressSearchBox = true;
-            GlobalSearchBox.Text = card.Name;
-            _suppressSearchBox = false;
-            await NavigateAsync(new NavRoute("search", Query: card.Name));
-            return;
+            await OpenArtistDetailAsync(card.Artist.Id);
         }
-        await OpenArtistDetailAsync(card.Artist.Id);
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async Task OpenArtistDetailAsync(string artistId, bool pushHistory = true)
@@ -551,10 +558,12 @@ public sealed partial class MainWindow
         try
         {
             ArtistDetailDto detail;
+            var isExtArtist = artistId.StartsWith("ext:", StringComparison.OrdinalIgnoreCase);
             bool offlineDetail = _isOffline;
             if (_isOffline)
             {
-                detail = _cache.GetMirrorArtistDetail(artistId) ?? throw new InvalidOperationException("Artist is not cached offline.");
+                if (isExtArtist) throw new InvalidOperationException(Loc.Get("OfflineBanner"));
+                detail = _cache.GetMirrorArtistDetail(artistId) ?? throw new InvalidOperationException(Loc.Get("EmptyArtists"));
             }
             else
             {
@@ -562,7 +571,11 @@ public sealed partial class MainWindow
                 {
                     detail = await _api.GetArtistAsync(artistId, ct);
                     if (ct.IsCancellationRequested || version != Interlocked.Read(ref _artistDetailVersion)) return;
-                    _cache.UpsertArtistDetail(detail);
+                    RegisterExternalTracksFromUnified(detail.Tracks);
+                    if (!isExtArtist && !detail.IsExternal)
+                    {
+                        _cache.UpsertArtistDetail(detail);
+                    }
                     SetOfflineState(false);
                 }
                 catch (Exception ex) when (OfflineSyncService.IsNetworkError(ex))
@@ -570,7 +583,8 @@ public sealed partial class MainWindow
                     if (ct.IsCancellationRequested || version != Interlocked.Read(ref _artistDetailVersion)) return;
                     SetOfflineState(true);
                     offlineDetail = true;
-                    detail = _cache.GetMirrorArtistDetail(artistId) ?? throw new InvalidOperationException("Artist is not cached offline.");
+                    if (isExtArtist) throw new InvalidOperationException(Loc.Get("OfflineBanner"));
+                    detail = _cache.GetMirrorArtistDetail(artistId) ?? throw new InvalidOperationException(Loc.Get("EmptyArtists"));
                 }
             }
 
@@ -605,7 +619,7 @@ public sealed partial class MainWindow
             string? bioEn = detail.BioEn;
             string? bioRu = detail.BioRu;
 
-            if (!offlineDetail)
+            if (!offlineDetail && !isExtArtist && !detail.IsExternal)
             {
                 try
                 {
@@ -655,7 +669,7 @@ public sealed partial class MainWindow
             }
 
             // Similar artists ("Fans also like")
-            if (!offlineDetail)
+            if (!offlineDetail && !isExtArtist && !detail.IsExternal)
             {
                 _ = LoadSimilarArtistsAsync(artistId, version, ct);
             }
@@ -1251,8 +1265,25 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task AddTrackToPlaylistAsync(PlaylistDto p, string trackId)
+    private async Task AddTrackToPlaylistAsync(PlaylistDto p, TrackDto track)
     {
+        var trackId = track.Id;
+        if (track.IsExternal)
+        {
+            var resolved = await ResolveExternalTrackForActionAsync(track, playlistId: p.Id);
+            if (resolved is null) return;
+            trackId = resolved.Id;
+            try
+            {
+                var updatedDetail = await _api.GetPlaylistAsync(p.Id);
+                _cache.UpsertPlaylistDetail(updatedDetail);
+                SyncPlaylistCountInLists(p.Id, updatedDetail.TrackCount);
+                if (_openedPlaylist?.Id == p.Id) await OpenPlaylistDetailAsync(p.Id, pushHistory: false);
+                ShowStatus(string.Format(Loc.Get("AddedToPlaylist"), p.Name), InfoBarSeverity.Success);
+                return;
+            }
+            catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); return; }
+        }
         try
         {
             var detail = await _api.GetPlaylistAsync(p.Id);
@@ -1315,14 +1346,6 @@ public sealed partial class MainWindow
         await _player.PlayTrackAsync(_openedPlaylistAllTracks[idx], _openedPlaylistAllTracks, sourceContext: $"playlist:{_openedPlaylist?.Id}");
     }
 
-    private async void OnTrackSortChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_suppressSortEvents || TrackSortBox.SelectedItem is not ComboBoxItem item || item.Tag is not string sort) return;
-        _settings.Data.TrackSort = sort;
-        _settings.Save();
-        if (_activeNav == "library") await LoadTracksViewAsync(likedOnly: false);
-    }
-
     private async void OnAlbumSortChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSortEvents || AlbumSortBox.SelectedItem is not ComboBoxItem item || item.Tag is not string sort) return;
@@ -1335,24 +1358,42 @@ public sealed partial class MainWindow
         }
     }
 
-    private async void OnLoadMoreTracksClick(object sender, RoutedEventArgs e) { _tracksLoadMoreFailed = false; await LoadMoreTracksAsync(); }
-    private async void OnLoadMoreAlbumsClick(object sender, RoutedEventArgs e) { _albumsLoadMoreFailed = false; await LoadMoreAlbumsAsync(); }
-    private async void OnLoadMoreArtistsClick(object sender, RoutedEventArgs e) { _artistsLoadMoreFailed = false; await LoadMoreArtistsAsync(); }
+    private async void OnLoadMoreTracksClick(object sender, RoutedEventArgs e)
+    {
+        try { _tracksLoadMoreFailed = false; await LoadMoreTracksAsync(); }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
+    }
+
+    private async void OnLoadMoreAlbumsClick(object sender, RoutedEventArgs e)
+    {
+        try { _albumsLoadMoreFailed = false; await LoadMoreAlbumsAsync(); }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
+    }
+
+    private async void OnLoadMoreArtistsClick(object sender, RoutedEventArgs e)
+    {
+        try { _artistsLoadMoreFailed = false; await LoadMoreArtistsAsync(); }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
+    }
 
     private async void OnTrackItemClick(object sender, ItemClickEventArgs e)
     {
         if (e.ClickedItem is not TrackRowViewModel row) return;
-        var queue = sender is ListView lv && lv.ItemsSource is ObservableCollection<TrackRowViewModel> col
-            ? col.Select(r => r.Track).ToList()
-            : [row.Track];
-        var ctx = _activeNav switch
+        try
         {
-            "playlist" when _openedPlaylist is not null => $"playlist:{_openedPlaylist.Id}",
-            "album" when _openedAlbum is not null => $"album:{_openedAlbum.Id}",
-            "artist" when _openedArtist is not null => $"artist:{_openedArtist.Id}",
-            _ => _activeNav,
-        };
-        await _player.PlayTrackAsync(row.Track, queue, sourceContext: ctx);
+            var queue = sender is ListView lv && lv.ItemsSource is ObservableCollection<TrackRowViewModel> col
+                ? col.Select(r => r.Track).ToList()
+                : [row.Track];
+            var ctx = _activeNav switch
+            {
+                "playlist" when _openedPlaylist is not null => $"playlist:{_openedPlaylist.Id}",
+                "album" when _openedAlbum is not null => $"album:{_openedAlbum.Id}",
+                "artist" when _openedArtist is not null => $"artist:{_openedArtist.Id}",
+                _ => _activeNav,
+            };
+            await _player.PlayTrackAsync(row.Track, queue, sourceContext: ctx);
+        }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async Task PinTrackBatchAsync(IReadOnlyList<TrackDto> tracks, Button triggerBtn, string title, string expectedId, bool isAlbum)
@@ -1428,15 +1469,12 @@ public sealed partial class MainWindow
             isPlaying: isCurrent && _player.IsPlaying,
             canRemoveFromPlaylist: canRemoveFromPlaylist,
             isExternal: isExt,
-            isPreview: t.IsPreview || extMeta?.IsPreview == true,
-            inLibrary: !isExt || t.InLibrary || extMeta?.InLibrary == true,
             externalProvider: t.Provider ?? extMeta?.Provider,
             externalId: t.ExternalId ?? extMeta?.ExternalId,
             externalCoverUrl: t.CoverUrl ?? extMeta?.CoverUrl,
             playCount: t.PlayCount ?? 0);
-        row.ToggleLikeCommand = new RelayCommand(() => _ = ToggleLikeAsync(row.Id, !row.IsLiked));
+        row.ToggleLikeCommand = new RelayCommand(() => _ = ToggleLikeAsync(row.Track, !row.IsLiked));
         row.TogglePinCommand = new RelayCommand(() => _ = TogglePinTrackAsync(row.Id));
-        row.ImportCommand = new RelayCommand(() => _ = ImportExternalTrackAsync(row));
         row.MoreCommand = new RelayCommand(param => ShowTrackMoreMenu(row, param as FrameworkElement));
         return row;
     }
@@ -1515,17 +1553,40 @@ public sealed partial class MainWindow
         target.Clear();
         foreach (var artist in artists)
         {
-            var card = new ArtistCardViewModel(artist, onPlay: a => _ = StartArtistRadioAsync(a.Id, a.Name));
+            var isExt = artist.IsExternal || artist.Id.StartsWith("ext:", StringComparison.OrdinalIgnoreCase);
+            var card = new ArtistCardViewModel(artist, isExternal: isExt, onPlay: a =>
+            {
+                if (isExt) _ = PlayExternalArtistAsync(a.Id);
+                else _ = StartArtistRadioAsync(a.Id, a.Name);
+            });
             target.Add(card);
             _ = LoadArtistCardImageAsync(card);
         }
+    }
+
+    private async Task PlayExternalArtistAsync(string artistId)
+    {
+        try
+        {
+            var detail = await _api.GetArtistAsync(artistId);
+            RegisterExternalTracksFromUnified(detail.Tracks);
+            if (detail.Tracks.Count > 0)
+            {
+                await _player.PlayTrackAsync(detail.Tracks[0], detail.Tracks, sourceContext: $"artist:{artistId}");
+            }
+        }
+        catch (Exception ex) { ShowStatus(ex.Message, InfoBarSeverity.Error); }
     }
 
     private async Task LoadAlbumCardCoverAsync(AlbumCardViewModel card)
     {
         try
         {
-            var path = await _covers.GetCachedOrFetchAlbumCoverPathAsync(card.Id, card.Album.CoverHash, "thumb");
+            string? path = null;
+            if (!string.IsNullOrWhiteSpace(card.Album.CoverHash))
+                path = await _covers.GetCachedOrFetchAlbumCoverPathAsync(card.Id, card.Album.CoverHash, "thumb");
+            else if (!string.IsNullOrWhiteSpace(card.Album.CoverUrl))
+                path = await _covers.GetCachedOrFetchExternalCoverPathAsync($"album:{card.Id}", card.Album.CoverUrl);
             if (path is not null) DispatcherQueue.TryEnqueue(() => card.CoverImage = CoverLoaderService.CreateBitmapFromFile(path, decodePixelWidth: 160));
         }
         catch { }
@@ -1555,7 +1616,7 @@ public sealed partial class MainWindow
                     });
                 }
             }
-            if (_isOffline || _tokens.CurrentSession is null) return;
+            if (_isOffline || _tokens.CurrentSession is null || card.Artist.IsExternal || card.Id.StartsWith("ext:", StringComparison.OrdinalIgnoreCase)) return;
             lock (_attemptedArtistInfoIds)
             {
                 if (_attemptedArtistInfoIds.Contains(card.Id)) return;

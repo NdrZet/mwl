@@ -151,7 +151,7 @@ public sealed partial class MainWindow
         // Invites card (create + list + revoke)
         var invitePanel = new StackPanel { Spacing = 10 };
         invitePanel.Children.Add(new TextBlock { Text = Loc.Get("Invites"), FontSize = 18, FontWeight = FontWeights.Bold, Foreground = ThemeBrushes.TextPrimary });
-        var emailBox = new TextBox { PlaceholderText = Loc.Get("AdminEmailHintPlaceholder"), MinWidth = 140, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var emailBox = new TextBox { PlaceholderText = Loc.Get("AdminInviteHintPlaceholder"), MinWidth = 140, HorizontalAlignment = HorizontalAlignment.Stretch };
         var inviteResultBox = new TextBox { IsReadOnly = true, MinWidth = 220, Visibility = Visibility.Collapsed };
         var copyInviteBtn = new Button { Content = Loc.Get("Copy"), Style = (Style)Application.Current.Resources["FluentOutlinedPillButtonStyle"], Visibility = Visibility.Collapsed };
         copyInviteBtn.Click += (_, _) =>
@@ -308,6 +308,61 @@ public sealed partial class MainWindow
                 rootsPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = ThemeBrushes.TextSecondary, TextWrapping = TextWrapping.Wrap });
         }
         AdminContent.Children.Add(MakeCard(rootsPanel));
+
+        // Background Import / Auto-Ingest Jobs card (admin-only monitoring)
+        var importPanel = new StackPanel { Spacing = 8 };
+        var importHeader = new Grid { ColumnSpacing = 8 };
+        importHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        importHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        importHeader.Children.Add(new TextBlock
+        {
+            Text = Loc.Get("ImportJobs"),
+            FontSize = 18,
+            FontWeight = FontWeights.Bold,
+            Foreground = ThemeBrushes.TextPrimary,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var refreshJobsBtn = new Button
+        {
+            Content = Loc.Get("AdminRefresh"),
+            Style = (Style)Application.Current.Resources["FluentOutlinedPillButtonStyle"],
+        };
+        refreshJobsBtn.Click += async (_, _) => await LoadAdminAsync();
+        Grid.SetColumn(refreshJobsBtn, 1);
+        importHeader.Children.Add(refreshJobsBtn);
+        importPanel.Children.Add(importHeader);
+
+        try
+        {
+            var jobs = await _api.GetImportJobsAsync();
+            if (version != Interlocked.Read(ref _adminRenderVersion)) return;
+            if (jobs.Count == 0)
+            {
+                importPanel.Children.Add(new TextBlock { Text = Loc.Get("NoImportJobs"), Foreground = ThemeBrushes.TextSecondary });
+            }
+            else
+            {
+                foreach (var j in jobs.Take(12))
+                {
+                    var pct = j.Progress <= 1.0 ? j.Progress * 100.0 : j.Progress;
+                    var statusSuffix = j.Status is "queued" or "running" ? $" ({pct:0}%)" : string.Empty;
+                    var rowText = $"• [{j.Status.ToUpperInvariant()}{statusSuffix}] {j.Artist} — {j.Title} ({j.Mode})";
+                    importPanel.Children.Add(new TextBlock
+                    {
+                        Text = string.IsNullOrWhiteSpace(j.Error) ? rowText : $"{rowText} — {j.Error}",
+                        FontSize = 12.5,
+                        Foreground = j.Status == "failed" ? ThemeBrushes.CriticalText : ThemeBrushes.TextSecondary,
+                        TextWrapping = TextWrapping.Wrap,
+                    });
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            if (version == Interlocked.Read(ref _adminRenderVersion))
+                importPanel.Children.Add(new TextBlock { Text = ex.Message, Foreground = ThemeBrushes.TextSecondary, TextWrapping = TextWrapping.Wrap });
+        }
+        AdminContent.Children.Add(MakeCard(importPanel));
     }
 
     private void StartScanPolling(TextBlock statusText, Button startBtn, Button cancelBtn, long version)

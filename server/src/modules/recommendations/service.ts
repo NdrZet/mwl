@@ -1,7 +1,7 @@
 import { SqliteDb } from '../../db/client';
 import { normalizeKey } from '../../utils/crypto';
-import { DiscoverService, ExternalArtistDto, ExternalTrackDto } from '../discover/service';
-import { formatTrack, TrackRow } from '../library/router';
+import { DiscoverService, ExternalArtistDto } from '../discover/service';
+import { formatExternalAsUnifiedTrack, formatTrack, TrackRow } from '../library/router';
 
 export interface MixCardDto {
   id: string;
@@ -558,16 +558,22 @@ export class RecommendationsService {
       recentAddedRows
     );
 
-    let discoverOnline: ExternalTrackDto[] = [];
+    let discoverOnline: ReturnType<typeof formatExternalAsUnifiedTrack>[] = [];
     if (includeExternal) {
       try {
         if (topArtists[0]) {
           const rel = await this.discover.related(topArtists[0].name, '', 12);
-          discoverOnline = rel.tracks.filter((t) => !t.inLibrary).slice(0, 10);
+          discoverOnline = rel.tracks
+            .filter((t) => !t.inLibrary)
+            .slice(0, 10)
+            .map(formatExternalAsUnifiedTrack);
         }
         if (discoverOnline.length === 0) {
           const tr = await this.discover.trending(12);
-          discoverOnline = tr.tracks.filter((t) => !t.inLibrary).slice(0, 10);
+          discoverOnline = tr.tracks
+            .filter((t) => !t.inLibrary)
+            .slice(0, 10)
+            .map(formatExternalAsUnifiedTrack);
         }
       } catch {
         discoverOnline = [];
@@ -663,15 +669,21 @@ export class RecommendationsService {
       2
     );
 
-    let externalTracks: ExternalTrackDto[] = [];
+    let externalTracks: ReturnType<typeof formatExternalAsUnifiedTrack>[] = [];
     if (opts.includeExternal) {
       try {
         if (seedArtistName) {
           const rel = await this.discover.related(seedArtistName, seedTrackTitle, Math.max(10, externalTarget + 4));
-          externalTracks = rel.tracks.filter((t) => !t.inLibrary).slice(0, limit - localTracks.length);
+          externalTracks = rel.tracks
+            .filter((t) => !t.inLibrary)
+            .slice(0, limit - localTracks.length)
+            .map(formatExternalAsUnifiedTrack);
         } else {
           const tr = await this.discover.trending(Math.max(10, externalTarget + 4));
-          externalTracks = tr.tracks.filter((t) => !t.inLibrary).slice(0, limit - localTracks.length);
+          externalTracks = tr.tracks
+            .filter((t) => !t.inLibrary)
+            .slice(0, limit - localTracks.length)
+            .map(formatExternalAsUnifiedTrack);
         }
       } catch {
         externalTracks = [];

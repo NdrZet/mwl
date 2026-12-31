@@ -276,4 +276,201 @@ class MwlApiClientTest {
         assertEquals("/api/v1/me/playlists/pl1/tracks", replaceReq.path)
         assertTrue(replaceReq.body.readUtf8().contains("\"t1\""))
     }
+
+    @Test
+    fun unifiedSearchSendsQualityAndParsesMixedMeta() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "tracks": [
+                    {
+                      "id": "local-flac-1",
+                      "title": "Lossless Cut",
+                      "artistName": "Local Artist",
+                      "albumTitle": "Local Album",
+                      "durationSec": 200,
+                      "mimeType": "audio/flac",
+                      "isLossless": true,
+                      "qualityLabel": "FLAC"
+                    },
+                    {
+                      "id": "ext:deezer:555",
+                      "title": "Stream Cut",
+                      "artistId": "",
+                      "artistName": "Catalog Artist",
+                      "albumId": "",
+                      "albumTitle": "Catalog Album",
+                      "durationSec": 180,
+                      "mimeType": "audio/mp4",
+                      "isExternal": true,
+                      "provider": "deezer",
+                      "externalId": "555",
+                      "streamUrl": "/api/v1/discover/stream/deezer/555",
+                      "coverUrl": "/api/v1/discover/cover?url=https%3A%2F%2Fcdn.dzcdn.net%2Fa.jpg",
+                      "isLossless": false
+                    }
+                  ],
+                  "albums": [
+                    {
+                      "id": "ext:deezer:77",
+                      "title": "Ext Album",
+                      "albumArtist": "Catalog Artist",
+                      "coverUrl": "/api/v1/discover/cover?url=https%3A%2F%2Fcdn.dzcdn.net%2Fb.jpg",
+                      "isExternal": true,
+                      "provider": "deezer",
+                      "externalId": "77"
+                    }
+                  ],
+                  "artists": [
+                    {
+                      "id": "ext:deezer:88",
+                      "name": "Catalog Artist",
+                      "thumbUrl": "/api/v1/discover/cover?url=https%3A%2F%2Fcdn.dzcdn.net%2Fc.jpg",
+                      "isExternal": true,
+                      "provider": "deezer",
+                      "externalId": "88"
+                    }
+                  ],
+                  "meta": {
+                    "quality": "flac",
+                    "includeExternal": true,
+                    "externalIncluded": false,
+                    "losslessExternalAvailable": false
+                  }
+                }
+                """.trimIndent()
+            )
+        )
+
+        val res = client.search(
+            query = "cut",
+            limit = 30,
+            includeExternal = true,
+            quality = "flac"
+        )
+        assertEquals(2, res.tracks.size)
+        assertTrue(res.tracks[0].isLossless)
+        assertEquals("FLAC", res.tracks[0].qualityLabel)
+        assertTrue(res.tracks[1].isExternal)
+        assertEquals("ext:deezer:555", res.tracks[1].resolvedId)
+        assertEquals("ext:deezer:77", res.albums[0].id)
+        assertTrue(res.albums[0].isExternal)
+        assertEquals("ext:deezer:88", res.artists[0].id)
+        assertTrue(res.artists[0].isExternal)
+        assertEquals("flac", res.meta?.quality)
+        assertFalse(res.meta?.losslessExternalAvailable ?: true)
+
+        val recorded = server.takeRequest()
+        val url = recorded.requestUrl!!
+        assertEquals("/api/v1/search", url.encodedPath)
+        assertEquals("cut", url.queryParameter("q"))
+        assertEquals("30", url.queryParameter("limit"))
+        assertEquals("true", url.queryParameter("includeExternal"))
+        assertEquals("flac", url.queryParameter("quality"))
+    }
+
+    @Test
+    fun resolveExternalTrackPostsPayloadAndParsesPersistedTrack() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(201).setBody(
+                """
+                {
+                  "track": {
+                    "id": "local-persisted-9",
+                    "title": "Saved Song",
+                    "artistId": "ar-9",
+                    "artistName": "Saved Artist",
+                    "albumId": "al-9",
+                    "albumTitle": "Saved Album",
+                    "durationSec": 215,
+                    "mimeType": "audio/flac",
+                    "isLiked": true,
+                    "isLossless": true,
+                    "isExternal": false
+                  },
+                  "persisted": true,
+                  "existed": false,
+                  "quality": "flac"
+                }
+                """.trimIndent()
+            )
+        )
+
+        val res = client.resolveExternalTrack(
+            ResolveExternalRequestDto(
+                provider = "deezer",
+                externalId = "42",
+                title = "Saved Song",
+                artist = "Saved Artist",
+                like = true,
+                playlistId = "pl-1"
+            )
+        )
+        assertTrue(res.persisted)
+        assertFalse(res.existed)
+        assertEquals("flac", res.quality)
+        assertEquals("local-persisted-9", res.track.id)
+        assertTrue(res.track.isLiked)
+        assertTrue(res.track.isLossless)
+
+        val recorded = server.takeRequest()
+        assertEquals("POST", recorded.method)
+        assertEquals("/api/v1/tracks/resolve-external", recorded.path)
+        val body = recorded.body.readUtf8()
+        assertTrue(body.contains("\"provider\":\"deezer\""))
+        assertTrue(body.contains("\"externalId\":\"42\""))
+        assertTrue(body.contains("\"like\":true"))
+        assertTrue(body.contains("\"playlistId\":\"pl-1\""))
+    }
+
+    @Test
+    fun discoverCapabilitiesParsesLosslessAndAutoPersistFields() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "enabled": true,
+                  "providers": ["deezer", "itunes"],
+                  "canFullStream": true,
+                  "canPreviewStream": true,
+                  "canImport": true,
+                  "importerAvailable": true,
+                  "importRootConfigured": true,
+                  "autoPersistStreams": true,
+                  "flacOnlySearch": true,
+                  "losslessProviders": ["slskd"],
+                  "losslessExternalAvailable": true
+                }
+                """.trimIndent()
+            )
+        )
+
+        val caps = client.getDiscoverCapabilities()
+        assertTrue(caps.autoPersistStreams)
+        assertTrue(caps.flacOnlySearch)
+        assertTrue(caps.losslessExternalAvailable)
+        assertEquals(listOf("slskd"), caps.losslessProviders)
+    }
+
+    @Test
+    fun externalTrackDtoPreservesLosslessMetadata() {
+        val dto = ExternalTrackDto(
+            externalId = "123",
+            provider = "deezer",
+            title = "Studio Master",
+            artistName = "Band",
+            isPreview = false,
+            isLossless = true,
+            qualityLabel = "24-bit FLAC",
+            mimeType = "audio/flac"
+        ).toTrackDto()
+
+        assertEquals("ext:deezer:123", dto.resolvedId)
+        assertEquals("audio/flac", dto.mimeType)
+        assertTrue(dto.isLossless)
+        assertEquals("24-bit FLAC", dto.qualityLabel)
+        assertTrue(AudioFormatters.isLossless(dto))
+        assertEquals("24-bit FLAC", AudioFormatters.formatQualityBadge(dto))
+    }
 }

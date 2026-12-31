@@ -78,8 +78,8 @@ export function createApp(config: AppConfig, db: SqliteDb) {
 
   const v1 = express.Router();
   v1.use('/auth', createAuthRouter(config, db, requireAuth));
-  v1.use('/', requireAuth, createLibraryRouter(config, db));
-  v1.use('/', requireAuth, createMediaRouter(config, db));
+  v1.use('/', requireAuth, createLibraryRouter(config, db, discover));
+  v1.use('/', requireAuth, createMediaRouter(config, db, discover));
   v1.use('/me', requireAuth, createUserRouter(db, config));
   v1.post('/user/play-events', requireAuth, playEventsLimiter, createRecordPlayHandler(db));
   v1.use('/recommendations', requireAuth, createRecommendationsRouter(db, recommendations));

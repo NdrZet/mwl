@@ -345,11 +345,11 @@ public sealed partial class MainWindow
             }));
         SettingsContent.Children.Add(lyricsSection);
 
-        // 5. Online Discovery & Radio
-        var discoverySection = MakeSection(Loc.Get("DiscoverySection"));
-        discoverySection.Children.Add(MakeToggleSettingCard(
-            Loc.Get("EnableOnlineDiscovery"),
-            Loc.Get("EnableOnlineDiscoverySub"),
+        // 5. Catalog, Search & Radio
+        var catalogSection = MakeSection(Loc.Get("CatalogSection"));
+        catalogSection.Children.Add(MakeToggleSettingCard(
+            Loc.Get("ExtendedCatalog"),
+            Loc.Get("ExtendedCatalogSub"),
             _settings.Data.EnableOnlineDiscovery,
             isOn =>
             {
@@ -358,7 +358,18 @@ public sealed partial class MainWindow
                 ApplyDisplayPreferences();
             }));
 
-        discoverySection.Children.Add(MakeToggleSettingCard(
+        catalogSection.Children.Add(MakeToggleSettingCard(
+            Loc.Get("FlacOnlyLabel"),
+            Loc.Get("FlacOnlySub"),
+            _settings.Data.FlacOnlySearch,
+            isOn =>
+            {
+                _settings.Data.FlacOnlySearch = isOn;
+                _settings.Save();
+                ApplySearchFlacChipVisual();
+            }));
+
+        catalogSection.Children.Add(MakeToggleSettingCard(
             Loc.Get("IncludeExternalInRadio"),
             Loc.Get("IncludeExternalInRadioSub"),
             _settings.Data.IncludeExternalInRadio,
@@ -367,7 +378,7 @@ public sealed partial class MainWindow
                 _settings.Data.IncludeExternalInRadio = isOn;
                 _settings.Save();
             }));
-        SettingsContent.Children.Add(discoverySection);
+        SettingsContent.Children.Add(catalogSection);
 
         // 6. Desktop & Startup
         var desktopSection = MakeSection(Loc.Get("DesktopSection"));

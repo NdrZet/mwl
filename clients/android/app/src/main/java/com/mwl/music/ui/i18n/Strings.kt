@@ -52,7 +52,7 @@ interface MwlStrings {
     val recommendedTracks: String
     val becauseYouListenedTo: String
     val topArtists: String
-    val discoverOnline: String
+    val trendingTitle: String
     val offlineModeBanner: String
     val offlineModeSubtitle: String
     val pullToRefresh: String
@@ -61,21 +61,14 @@ interface MwlStrings {
 
     // Search
     val searchHint: String
-    val searchLocalTab: String
-    val searchOnlineTab: String
-    val trendingOnline: String
     val sectionTracks: String
     val sectionAlbums: String
     val sectionArtists: String
-    val importToLibrary: String
-    val inLibraryBadge: String
-    val importing: String
-    val importCompleted: String
-    val importFailed: String
-    val importCancelled: String
-    val importQueued: String
-    val cancelJob: String
-    val importJobsHeader: String
+    val flacOnlyLabel: String
+    val flacOnlySubtitle: String
+    val flacOnlyBadge: String
+    val allFormatsShort: String
+    val flacExternalUnavailableHint: String
     val searchEmptyPromptTitle: String
     val searchEmptyPromptSubtitle: String
     val searchNoResultsTitle: String
@@ -83,15 +76,12 @@ interface MwlStrings {
     val clearSearch: String
 
     // Library
-    val libraryTabTracks: String
     val libraryTabLiked: String
     val libraryTabAlbums: String
     val libraryTabArtists: String
     val libraryTabPlaylists: String
     val libraryTabDownloads: String
     val sortTitle: String
-    val sortRecent: String
-    val sortAdded: String
     val sortYearDesc: String
     val sortYearAsc: String
     val sortArtist: String
@@ -101,8 +91,6 @@ interface MwlStrings {
     val newPlaylist: String
     val loadMore: String
     val endOfList: String
-    val emptyTracksTitle: String
-    val emptyTracksSubtitle: String
     val emptyLikedTitle: String
     val emptyLikedSubtitle: String
     val emptyAlbumsTitle: String
@@ -175,9 +163,7 @@ interface MwlStrings {
     val hideRomanization: String
     val noLyricsFound: String
     val lyricsError: String
-    val previewBadge: String
     val offlineBadge: String
-    val onlineBadge: String
     val buffering: String
     val like: String
     val unlike: String
@@ -185,6 +171,8 @@ interface MwlStrings {
     val collapsePlayer: String
     val expandPlayer: String
     val openPlayer: String
+    val expandLyrics: String
+    val closeLyrics: String
     val saveQueueAsPlaylist: String
     val playbackSpeed: String
     val seekSlider: String
@@ -207,7 +195,6 @@ interface MwlStrings {
     val addedToPlaylist: String
     val savedOffline: String
     val removedOffline: String
-    val importStarted: String
     val trackLiked: String
     val trackUnliked: String
     val radioStarted: String
@@ -236,8 +223,8 @@ interface MwlStrings {
     val languageEnglish: String
     val languageRussian: String
     val sectionPlayback: String
-    val includeOnlineRecs: String
-    val includeOnlineRecsSubtitle: String
+    val extendedCatalogLabel: String
+    val extendedCatalogSubtitle: String
     val translationLanguage: String
     val langRussian: String
     val langEnglish: String
@@ -316,7 +303,6 @@ interface MwlStrings {
     val homeFilterAll: String
     val homeFilterMusic: String
     val homeFilterMixes: String
-    val homeFilterOnline: String
     val createSheetTitle: String
     val createPlaylistSubtitle: String
     val startRadioSubtitle: String
@@ -446,7 +432,7 @@ object EnglishStrings : MwlStrings {
     override val recommendedTracks = "Recommended tracks"
     override val becauseYouListenedTo = "Because you listened to"
     override val topArtists = "Top artists"
-    override val discoverOnline = "Discover online"
+    override val trendingTitle = "Trending"
     override val offlineModeBanner = "Offline mode"
     override val offlineModeSubtitle = "Showing cached and pinned library items"
     override val pullToRefresh = "Pull to refresh"
@@ -455,37 +441,27 @@ object EnglishStrings : MwlStrings {
 
     // Search
     override val searchHint = "Search tracks, albums, artists..."
-    override val searchLocalTab = "Local"
-    override val searchOnlineTab = "Online"
-    override val trendingOnline = "Trending online"
     override val sectionTracks = "Tracks"
     override val sectionAlbums = "Albums"
     override val sectionArtists = "Artists"
-    override val importToLibrary = "Import to library"
-    override val inLibraryBadge = "In library"
-    override val importing = "Importing"
-    override val importCompleted = "Completed"
-    override val importFailed = "Failed"
-    override val importCancelled = "Cancelled"
-    override val importQueued = "Queued"
-    override val cancelJob = "Cancel"
-    override val importJobsHeader = "Import jobs"
+    override val flacOnlyLabel = "FLAC only"
+    override val flacOnlySubtitle = "Show only verified lossless FLAC tracks in search"
+    override val flacOnlyBadge = "FLAC"
+    override val allFormatsShort = "All formats"
+    override val flacExternalUnavailableHint = "Showing library FLAC tracks (external lossless source not configured)"
     override val searchEmptyPromptTitle = "Find your next listen"
-    override val searchEmptyPromptSubtitle = "Search your library or switch to Online to discover and import music."
+    override val searchEmptyPromptSubtitle = "Search tracks, albums, and artists across your catalog."
     override val searchNoResultsTitle = "No results found"
-    override val searchNoResultsSubtitle = "Try a different keyword or search online."
+    override val searchNoResultsSubtitle = "Try a different keyword or turn off the FLAC-only filter."
     override val clearSearch = "Clear search"
 
     // Library
-    override val libraryTabTracks = "Tracks"
     override val libraryTabLiked = "Liked"
     override val libraryTabAlbums = "Albums"
     override val libraryTabArtists = "Artists"
     override val libraryTabPlaylists = "Playlists"
     override val libraryTabDownloads = "Downloads"
     override val sortTitle = "Title"
-    override val sortRecent = "Recent"
-    override val sortAdded = "Added"
     override val sortYearDesc = "Year (newest)"
     override val sortYearAsc = "Year (oldest)"
     override val sortArtist = "Artist"
@@ -495,8 +471,6 @@ object EnglishStrings : MwlStrings {
     override val newPlaylist = "New playlist"
     override val loadMore = "Load more"
     override val endOfList = "End of list"
-    override val emptyTracksTitle = "No tracks yet"
-    override val emptyTracksSubtitle = "Sync your server library or import tracks from Search."
     override val emptyLikedTitle = "No liked tracks"
     override val emptyLikedSubtitle = "Tap the heart icon on any track to save it here."
     override val emptyAlbumsTitle = "No albums yet"
@@ -569,9 +543,7 @@ object EnglishStrings : MwlStrings {
     override val hideRomanization = "Hide romanization"
     override val noLyricsFound = "No lyrics found for this track"
     override val lyricsError = "Could not load lyrics"
-    override val previewBadge = "Preview"
     override val offlineBadge = "Offline"
-    override val onlineBadge = "Online"
     override val buffering = "Buffering..."
     override val like = "Like"
     override val unlike = "Unlike"
@@ -579,6 +551,8 @@ object EnglishStrings : MwlStrings {
     override val collapsePlayer = "Collapse player"
     override val expandPlayer = "Expand player"
     override val openPlayer = "Open player"
+    override val expandLyrics = "Full-screen lyrics"
+    override val closeLyrics = "Close lyrics"
     override val saveQueueAsPlaylist = "Save queue as playlist"
     override val playbackSpeed = "Speed"
     override val seekSlider = "Playback position"
@@ -601,7 +575,6 @@ object EnglishStrings : MwlStrings {
     override val addedToPlaylist = "Added to playlist"
     override val savedOffline = "Saved for offline playback"
     override val removedOffline = "Removed offline copy"
-    override val importStarted = "Import started"
     override val trackLiked = "Added to Liked"
     override val trackUnliked = "Removed from Liked"
     override val radioStarted = "Started radio mix"
@@ -630,8 +603,8 @@ object EnglishStrings : MwlStrings {
     override val languageEnglish = "English"
     override val languageRussian = "Русский"
     override val sectionPlayback = "Playback & recommendations"
-    override val includeOnlineRecs = "Include online recommendations"
-    override val includeOnlineRecsSubtitle = "Show discoverable online tracks in Home feeds"
+    override val extendedCatalogLabel = "Extended catalog"
+    override val extendedCatalogSubtitle = "Include broader catalog recommendations in Home feeds"
     override val translationLanguage = "Lyrics translation language"
     override val langRussian = "Russian"
     override val langEnglish = "English"
@@ -710,7 +683,6 @@ object EnglishStrings : MwlStrings {
     override val homeFilterAll = "All"
     override val homeFilterMusic = "Music"
     override val homeFilterMixes = "Mixes"
-    override val homeFilterOnline = "Online"
     override val createSheetTitle = "Create"
     override val createPlaylistSubtitle = "Build a playlist from your library"
     override val startRadioSubtitle = "Endless mix tailored to your taste"
@@ -780,7 +752,7 @@ object RussianStrings : MwlStrings {
     override val recommendedTracks = "Рекомендуемые треки"
     override val becauseYouListenedTo = "Потому что вы слушали"
     override val topArtists = "Популярные исполнители"
-    override val discoverOnline = "Открыть онлайн"
+    override val trendingTitle = "Популярное"
     override val offlineModeBanner = "Офлайн-режим"
     override val offlineModeSubtitle = "Показаны кэшированные и сохранённые треки"
     override val pullToRefresh = "Потяните для обновления"
@@ -789,37 +761,27 @@ object RussianStrings : MwlStrings {
 
     // Search
     override val searchHint = "Поиск треков, альбомов, исполнителей..."
-    override val searchLocalTab = "Медиатека"
-    override val searchOnlineTab = "Онлайн"
-    override val trendingOnline = "Популярное онлайн"
     override val sectionTracks = "Треки"
     override val sectionAlbums = "Альбомы"
     override val sectionArtists = "Исполнители"
-    override val importToLibrary = "Добавить в медиатеку"
-    override val inLibraryBadge = "В медиатеке"
-    override val importing = "Импорт"
-    override val importCompleted = "Готово"
-    override val importFailed = "Ошибка"
-    override val importCancelled = "Отменено"
-    override val importQueued = "В очереди"
-    override val cancelJob = "Отменить"
-    override val importJobsHeader = "Задачи импорта"
+    override val flacOnlyLabel = "Только FLAC"
+    override val flacOnlySubtitle = "Показывать в поиске только проверенные треки FLAC без потерь"
+    override val flacOnlyBadge = "FLAC"
+    override val allFormatsShort = "Все форматы"
+    override val flacExternalUnavailableHint = "Показаны FLAC из медиатеки (внешний lossless-источник не настроен)"
     override val searchEmptyPromptTitle = "Найдите любимую музыку"
-    override val searchEmptyPromptSubtitle = "Ищите в своей медиатеке или перейдите во вкладку «Онлайн» для импорта."
+    override val searchEmptyPromptSubtitle = "Ищите треки, альбомы и исполнителей в едином каталоге."
     override val searchNoResultsTitle = "Ничего не найдено"
-    override val searchNoResultsSubtitle = "Попробуйте другой запрос или поищите онлайн."
+    override val searchNoResultsSubtitle = "Попробуйте другой запрос или отключите фильтр «Только FLAC»."
     override val clearSearch = "Очистить поиск"
 
     // Library
-    override val libraryTabTracks = "Треки"
     override val libraryTabLiked = "Любимые"
     override val libraryTabAlbums = "Альбомы"
     override val libraryTabArtists = "Исполнители"
     override val libraryTabPlaylists = "Плейлисты"
     override val libraryTabDownloads = "Загрузки"
     override val sortTitle = "По названию"
-    override val sortRecent = "Недавние"
-    override val sortAdded = "По дате добавления"
     override val sortYearDesc = "Сначала новые"
     override val sortYearAsc = "Сначала старые"
     override val sortArtist = "По исполнителю"
@@ -829,8 +791,6 @@ object RussianStrings : MwlStrings {
     override val newPlaylist = "Новый плейлист"
     override val loadMore = "Загрузить ещё"
     override val endOfList = "Конец списка"
-    override val emptyTracksTitle = "Треков пока нет"
-    override val emptyTracksSubtitle = "Синхронизируйте библиотеку или импортируйте треки через поиск."
     override val emptyLikedTitle = "Нет любимых треков"
     override val emptyLikedSubtitle = "Нажмите на сердце рядом с треком, чтобы сохранить его сюда."
     override val emptyAlbumsTitle = "Альбомов пока нет"
@@ -903,9 +863,7 @@ object RussianStrings : MwlStrings {
     override val hideRomanization = "Скрыть романизацию"
     override val noLyricsFound = "Текст песни не найден"
     override val lyricsError = "Не удалось загрузить текст"
-    override val previewBadge = "Предпросмотр"
     override val offlineBadge = "Офлайн"
-    override val onlineBadge = "Онлайн"
     override val buffering = "Буферизация..."
     override val like = "Нравится"
     override val unlike = "Убрать из любимых"
@@ -913,6 +871,8 @@ object RussianStrings : MwlStrings {
     override val collapsePlayer = "Свернуть плеер"
     override val expandPlayer = "Развернуть плеер"
     override val openPlayer = "Открыть плеер"
+    override val expandLyrics = "Текст на весь экран"
+    override val closeLyrics = "Закрыть текст"
     override val saveQueueAsPlaylist = "Сохранить очередь как плейлист"
     override val playbackSpeed = "Скорость"
     override val seekSlider = "Позиция воспроизведения"
@@ -935,7 +895,6 @@ object RussianStrings : MwlStrings {
     override val addedToPlaylist = "Добавлено в плейлист"
     override val savedOffline = "Сохранено для офлайна"
     override val removedOffline = "Офлайн-копия удалена"
-    override val importStarted = "Импорт запущен"
     override val trackLiked = "Добавлено в любимые"
     override val trackUnliked = "Удалено из любимых"
     override val radioStarted = "Радио запущено"
@@ -964,8 +923,8 @@ object RussianStrings : MwlStrings {
     override val languageEnglish = "English"
     override val languageRussian = "Русский"
     override val sectionPlayback = "Воспроизведение и рекомендации"
-    override val includeOnlineRecs = "Онлайн-рекомендации"
-    override val includeOnlineRecsSubtitle = "Показывать треки из онлайн-каталога на главной"
+    override val extendedCatalogLabel = "Расширенный каталог"
+    override val extendedCatalogSubtitle = "Включать рекомендации расширенного каталога на главной"
     override val translationLanguage = "Язык перевода текстов"
     override val langRussian = "Русский"
     override val langEnglish = "Английский"
@@ -1044,7 +1003,6 @@ object RussianStrings : MwlStrings {
     override val homeFilterAll = "Все"
     override val homeFilterMusic = "Музыка"
     override val homeFilterMixes = "Миксы"
-    override val homeFilterOnline = "Онлайн"
     override val createSheetTitle = "Создать"
     override val createPlaylistSubtitle = "Соберите плейлист из медиатеки"
     override val startRadioSubtitle = "Бесконечный микс по вашему вкусу"

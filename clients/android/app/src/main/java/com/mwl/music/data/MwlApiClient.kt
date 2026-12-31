@@ -291,17 +291,28 @@ class MwlApiClient(
     suspend fun search(
         query: String,
         limit: Int = 50,
-        types: String = "tracks,albums,artists"
+        types: String = "tracks,albums,artists",
+        includeExternal: Boolean = true,
+        quality: String? = null
     ): SearchResponseDto = withContext(Dispatchers.IO) {
-        val url = urlBuilder("api", "v1", "search")
+        val builder = urlBuilder("api", "v1", "search")
             .addQueryParameter("q", query)
             .addQueryParameter("types", types)
             .addQueryParameter("limit", limit.coerceIn(1, 50).toString())
-            .build()
-            .toString()
-        val res = getJson<SearchResponseDto>(url)
+            .addQueryParameter("includeExternal", includeExternal.toString())
+        if (!quality.isNullOrBlank()) {
+            builder.addQueryParameter("quality", quality)
+        }
+        val res = getJson<SearchResponseDto>(builder.build().toString())
         res.copy(tracks = res.tracks.map { it.normalized() })
     }
+
+    suspend fun resolveExternalTrack(request: ResolveExternalRequestDto): ResolveExternalResponseDto =
+        withContext(Dispatchers.IO) {
+            val url = urlBuilder("api", "v1", "tracks", "resolve-external").build().toString()
+            val res = postJson<ResolveExternalResponseDto>(url, json.encodeToString(request))
+            res.copy(track = res.track.normalized())
+        }
 
     suspend fun sync(
         since: String? = null,

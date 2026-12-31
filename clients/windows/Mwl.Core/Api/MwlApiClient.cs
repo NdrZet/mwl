@@ -175,7 +175,11 @@ public sealed class MwlApiClient : IDisposable
     public async Task<AlbumDetailDto> GetAlbumAsync(string albumId, CancellationToken ct = default)
     {
         using var res = await _http.GetAsync(BuildUri($"api/v1/albums/{Uri.EscapeDataString(albumId)}"), ct).ConfigureAwait(false);
-        return await ReadJsonOrThrowAsync<AlbumDetailDto>(res, ct).ConfigureAwait(false);
+        var dto = await ReadJsonOrThrowAsync<AlbumDetailDto>(res, ct).ConfigureAwait(false);
+        return dto with
+        {
+            Tracks = (dto.Tracks ?? []).Select(t => t.Normalize()).ToList(),
+        };
     }
 
     public async Task<PagedResponse<ArtistDto>> GetArtistsAsync(int limit = 50, string? cursor = null, CancellationToken ct = default)
@@ -204,7 +208,12 @@ public sealed class MwlApiClient : IDisposable
     public async Task<ArtistDetailDto> GetArtistAsync(string artistId, CancellationToken ct = default)
     {
         using var res = await _http.GetAsync(BuildUri($"api/v1/artists/{Uri.EscapeDataString(artistId)}"), ct).ConfigureAwait(false);
-        return await ReadJsonOrThrowAsync<ArtistDetailDto>(res, ct).ConfigureAwait(false);
+        var dto = await ReadJsonOrThrowAsync<ArtistDetailDto>(res, ct).ConfigureAwait(false);
+        return dto with
+        {
+            Albums = dto.Albums ?? [],
+            Tracks = (dto.Tracks ?? []).Select(t => t.Normalize()).ToList(),
+        };
     }
 
     public async Task<ArtistInfoDto> GetArtistInfoAsync(string artistId, CancellationToken ct = default)
@@ -213,11 +222,51 @@ public sealed class MwlApiClient : IDisposable
         return await ReadJsonOrThrowAsync<ArtistInfoDto>(res, ct).ConfigureAwait(false);
     }
 
-    public async Task<SearchResponseDto> SearchAsync(string query, int limit = 20, CancellationToken ct = default)
+    public async Task<SearchResponseDto> SearchAsync(
+        string query,
+        int limit = 20,
+        CancellationToken ct = default,
+        bool includeExternal = true,
+        string? quality = null)
     {
-        var url = BuildUri($"api/v1/search?q={Uri.EscapeDataString(query)}&limit={Math.Clamp(limit, 1, 50)}");
+        var queryParams = new List<string>
+        {
+            $"q={Uri.EscapeDataString(query)}",
+            $"limit={Math.Clamp(limit, 1, 50)}",
+            $"includeExternal={(includeExternal ? "true" : "false")}",
+        };
+        if (!string.IsNullOrWhiteSpace(quality))
+        {
+            var normalized = quality.Trim().ToLowerInvariant();
+            if (normalized is "flac" or "any")
+            {
+                queryParams.Add($"quality={Uri.EscapeDataString(normalized)}");
+            }
+        }
+        var url = BuildUri($"api/v1/search?{string.Join('&', queryParams)}");
         using var res = await _http.GetAsync(url, ct).ConfigureAwait(false);
-        return await ReadJsonOrThrowAsync<SearchResponseDto>(res, ct).ConfigureAwait(false);
+        var dto = await ReadJsonOrThrowAsync<SearchResponseDto>(res, ct).ConfigureAwait(false);
+        return dto with
+        {
+            Tracks = (dto.Tracks ?? []).Select(t => t.Normalize()).ToList(),
+            Albums = dto.Albums ?? [],
+            Artists = dto.Artists ?? [],
+        };
+    }
+
+    public async Task<ResolveExternalResponseDto> ResolveExternalTrackAsync(
+        ResolveExternalRequestDto request,
+        CancellationToken ct = default)
+    {
+        using var res = await _http.PostAsJsonAsync(
+            BuildUri("api/v1/tracks/resolve-external"),
+            request,
+            ct).ConfigureAwait(false);
+        var dto = await ReadJsonOrThrowAsync<ResolveExternalResponseDto>(res, ct).ConfigureAwait(false);
+        return dto with
+        {
+            Track = dto.Track.Normalize(),
+        };
     }
 
     public async Task<SyncResponseDto> SyncAsync(string? sinceIso = null, CancellationToken ct = default)

@@ -5,7 +5,28 @@ namespace Mwl.Core.Media;
 
 public static class AudioQualityFormatter
 {
-    public static string GetCodecLabel(string? mimeType) => (mimeType ?? string.Empty).Trim().ToLowerInvariant() switch
+    public static bool IsFlacMime(string? mimeType)
+    {
+        var baseMime = (mimeType ?? string.Empty).Split(';', 2)[0].Trim().ToLowerInvariant();
+        return baseMime is "audio/flac" or "audio/x-flac";
+    }
+
+    public static bool IsFlacTrack(TrackDto track) =>
+        IsFlacMime(track.MimeType)
+        || (track.IsLossless && string.Equals(GetCodecLabel(track.MimeType), "FLAC", StringComparison.OrdinalIgnoreCase))
+        || (track.IsLossless && string.IsNullOrWhiteSpace(track.MimeType));
+
+    public static bool IsLosslessMime(string? mimeType)
+    {
+        var baseMime = (mimeType ?? string.Empty).Split(';', 2)[0].Trim().ToLowerInvariant();
+        return baseMime is "audio/flac" or "audio/x-flac" or "audio/wav" or "audio/x-wav" or "audio/wave"
+            or "audio/alac" or "audio/aiff" or "audio/x-aiff";
+    }
+
+    public static bool IsLosslessTrack(TrackDto track) =>
+        track.IsLossless || IsLosslessMime(track.MimeType);
+
+    public static string GetCodecLabel(string? mimeType) => (mimeType ?? string.Empty).Split(';', 2)[0].Trim().ToLowerInvariant() switch
     {
         "audio/flac" or "audio/x-flac" => "FLAC",
         "audio/wav" or "audio/x-wav" or "audio/wave" => "WAV",
@@ -25,6 +46,8 @@ public static class AudioQualityFormatter
         var parts = new List<string>(3);
         var codec = GetCodecLabel(track.MimeType);
         if (codec.Length > 0) parts.Add(codec);
+        else if (track.IsLossless) parts.Add("FLAC");
+        else if (!string.IsNullOrWhiteSpace(track.QualityLabel)) parts.Add(track.QualityLabel.Trim());
 
         if (track.SampleRate is > 0)
         {
@@ -44,7 +67,12 @@ public static class AudioQualityFormatter
 
     public static string FormatCompactBadge(TrackDto track)
     {
+        if (track.IsExternal && !track.IsLossless && string.IsNullOrWhiteSpace(track.QualityLabel) && track.BitrateKbps is null)
+        {
+            return string.Empty;
+        }
         var codec = GetCodecLabel(track.MimeType);
+        if (codec.Length == 0 && track.IsLossless) codec = "FLAC";
         if (codec is "FLAC" or "WAV" or "ALAC" or "AIFF")
         {
             if (track.SampleRate is >= 88200)
@@ -56,6 +84,11 @@ public static class AudioQualityFormatter
                 return $"{codec} {rate}";
             }
             return codec;
+        }
+
+        if (!string.IsNullOrWhiteSpace(track.QualityLabel) && codec.Length == 0)
+        {
+            return track.QualityLabel.Trim();
         }
 
         if (track.BitrateKbps is > 0)

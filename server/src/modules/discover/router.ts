@@ -7,7 +7,10 @@ import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
 import { Errors } from '../../errors';
 import { asyncHandler } from '../../middleware/errorHandler';
-import { matchesIfRange, parseIfNoneMatch } from '../../utils/http';
+import { parseIfNoneMatch } from '../../utils/http';
+import { getServerSettings } from '../../utils/settings';
+import { sendAudioFileStream } from '../../utils/streaming';
+import { formatExternalAsUnifiedTrack } from '../library/router';
 import {
   DiscoverProvider,
   DiscoverService,
@@ -20,6 +23,8 @@ const searchQuerySchema = z.object({
   q: z.string().trim().min(1).max(120),
   type: z.enum(['all', 'track', 'artist', 'album']).default('all'),
   limit: z.coerce.number().int().min(1).max(50).default(20),
+  quality: z.enum(['any', 'flac']).optional(),
+  flacOnly: z.enum(['0', '1', 'true', 'false']).optional(),
 });
 
 const trendingQuerySchema = z.object({
@@ -79,7 +84,28 @@ export function createDiscoverRouter(
     discoverLimiter,
     asyncHandler(async (req, res) => {
       const q = searchQuerySchema.parse(req.query);
-      res.json(await discover.search(q.q, q.type, q.limit));
+      const settings = getServerSettings(db, config);
+      const requireFlac =
+        q.quality === 'flac' || q.flacOnly === '1' || q.flacOnly === 'true'
+          ? true
+          : q.quality === 'any' || q.flacOnly === '0' || q.flacOnly === 'false'
+            ? false
+            : settings.flacOnlySearch;
+      const losslessAvailable = discover.isLosslessConfigured();
+      const raw = await discover.search(q.q, q.type, q.limit);
+      const tracks =
+        requireFlac && !losslessAvailable
+          ? []
+          : raw.tracks.map(formatExternalAsUnifiedTrack);
+      res.json({
+        tracks,
+        artists: raw.artists,
+        albums: raw.albums,
+        meta: {
+          quality: requireFlac ? 'flac' : 'any',
+          losslessExternalAvailable: losslessAvailable,
+        },
+      });
     })
   );
 
@@ -115,113 +141,74 @@ export function createDiscoverRouter(
       }
 
       const forcePreview = req.query.preview === '1';
+      const optOutPersist = req.query.persist === '0';
+      const settings = getServerSettings(db, config);
+      const requireFlac =
+        req.query.quality === 'flac' || req.query.flacOnly === '1' || req.query.flacOnly === 'true'
+          ? true
+          : req.query.quality === 'any' || req.query.flacOnly === '0' || req.query.flacOnly === 'false'
+            ? false
+            : settings.flacOnlySearch;
+
+      // 1. Check if this external track already exists in the local library (link table or normalized title+artist).
+      const localMatch = await discover.findLocalTrackForExternal(provider, externalId);
+      if (localMatch && (!requireFlac || localMatch.isLossless)) {
+        const streamedLocal = await sendAudioFileStream(req, res, {
+          filePath: localMatch.filePath,
+          contentType: localMatch.mimeType,
+          etag: `"${localMatch.contentEtag}"`,
+          cacheControl: 'private, max-age=3600',
+          extraHeaders: {
+            'X-Mwl-Stream-Kind': 'local',
+            'X-Mwl-Track-Id': localMatch.trackId,
+            'X-Mwl-Lossless': localMatch.isLossless ? '1' : '0',
+            'X-Mwl-Auto-Persist': 'persisted',
+          },
+          logLabel: 'discover-local',
+        });
+        if (streamedLocal) return;
+      }
+
+      // 2. Fetch or serve cached full stream (priority: configured lossless FLAC provider -> yt-dlp unless strict FLAC).
       if (!forcePreview) {
-        const fullStream = await discover.resolveOrFetchFullStream(provider, externalId);
+        const fullStream = await discover.resolveOrFetchFullStream(provider, externalId, {
+          requireFlac,
+        });
         if (fullStream) {
-          let stat: fs.Stats;
-          try {
-            stat = await fs.promises.stat(fullStream.filePath);
-          } catch {
-            stat = { size: fullStream.sizeBytes, mtime: new Date(), mtimeMs: Date.now() } as fs.Stats;
-          }
-          const fileSize = stat.size;
-          const etag = fullStream.etag;
-          res.setHeader('ETag', etag);
-          res.setHeader('Last-Modified', stat.mtime.toUTCString());
-          res.setHeader('Accept-Ranges', 'bytes');
-          res.setHeader('X-Mwl-Stream-Kind', 'full');
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('Cache-Control', 'private, max-age=3600');
+          const autoPersistHeader =
+            req.method === 'HEAD' || optOutPersist
+              ? 'skipped'
+              : discover.enqueueAutoPersist(req.user!.id, provider, externalId, fullStream);
 
-          if (!req.headers.range && parseIfNoneMatch(req.headers['if-none-match'], etag)) {
-            res.status(304).end();
-            return;
-          }
-
-          const rawRange = req.headers.range;
-          const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined;
-          const rangeAllowed = rawRange && matchesIfRange(ifRange, etag, stat.mtimeMs);
-
-          if (rangeAllowed && rawRange) {
-            if (rawRange.includes(',')) {
-              res.writeHead(200, {
-                'Content-Length': fileSize,
-                'Content-Type': fullStream.contentType,
-              });
-              if (req.method === 'HEAD') {
-                res.end();
-                return;
-              }
-              pipeline(fs.createReadStream(fullStream.filePath), res, (err) => {
-                if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-                  console.error('Discover full stream error:', err.message);
-                }
-              });
-              return;
-            }
-
-            const match = /^bytes=(\d*)-(\d*)$/.exec(rawRange.trim());
-            if (!match || (match[1] === '' && match[2] === '')) {
-              res.setHeader('Content-Range', `bytes */${fileSize}`);
-              res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid Range header' } });
-              return;
-            }
-
-            let start: number;
-            let end: number;
-            if (match[1] === '') {
-              const suffix = Number.parseInt(match[2] ?? '', 10);
-              if (!Number.isFinite(suffix) || suffix <= 0 || fileSize === 0) {
-                res.setHeader('Content-Range', `bytes */${fileSize}`);
-                res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Invalid suffix range' } });
-                return;
-              }
-              start = Math.max(0, fileSize - suffix);
-              end = fileSize - 1;
-            } else {
-              start = Number.parseInt(match[1] ?? '', 10);
-              end = match[2] ? Math.min(Number.parseInt(match[2], 10), fileSize - 1) : fileSize - 1;
-            }
-
-            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || end < start) {
-              res.setHeader('Content-Range', `bytes */${fileSize}`);
-              res.status(416).json({ error: { code: 'RANGE_NOT_SATISFIABLE', message: 'Range out of bounds' } });
-              return;
-            }
-
-            const chunkSize = end - start + 1;
-            res.writeHead(206, {
-              'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-              'Content-Length': chunkSize,
-              'Content-Type': fullStream.contentType,
-            });
-            if (req.method === 'HEAD') {
-              res.end();
-              return;
-            }
-            pipeline(fs.createReadStream(fullStream.filePath, { start, end }), res, (err) => {
-              if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-                console.error('Discover full stream range error:', err.message);
-              }
-            });
-            return;
-          }
-
-          res.writeHead(200, {
-            'Content-Length': fileSize,
-            'Content-Type': fullStream.contentType,
+          const streamedFull = await sendAudioFileStream(req, res, {
+            filePath: fullStream.filePath,
+            contentType: fullStream.contentType,
+            etag: fullStream.etag,
+            cacheControl: 'private, max-age=3600',
+            extraHeaders: {
+              'X-Mwl-Stream-Kind': 'full',
+              'X-Mwl-Lossless': fullStream.isLossless ? '1' : '0',
+              'X-Mwl-Auto-Persist': autoPersistHeader,
+              'X-Mwl-Quality': fullStream.qualityTier,
+            },
+            logLabel: 'discover-full',
           });
-          if (req.method === 'HEAD') {
-            res.end();
-            return;
-          }
-          pipeline(fs.createReadStream(fullStream.filePath), res, (err) => {
-            if (err && (err as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') {
-              console.error('Discover full stream error:', err.message);
-            }
-          });
-          return;
+          if (streamedFull) return;
         }
+        if (requireFlac) {
+          if (!discover.isLosslessConfigured()) {
+            throw Errors.serviceUnavailable(
+              'LOSSLESS_SOURCE_UNAVAILABLE',
+              'Strict FLAC mode requested, but no lossless external provider is configured.'
+            );
+          }
+          throw Errors.notFound('No verified lossless FLAC stream available for this track');
+        }
+      }
+
+      // 3. Fall back to 30s preview proxy (never auto-persisted unless allowPreviewImport is explicitly enabled via manual import).
+      if (requireFlac || !settings.discoverEnabled) {
+        throw Errors.notFound('External stream unavailable');
       }
 
       const resolved = await discover.resolveFreshPreviewUrl(provider, externalId);
@@ -277,6 +264,8 @@ export function createDiscoverRouter(
       res.status(upstream.status);
       res.setHeader('Content-Type', contentType);
       res.setHeader('X-Mwl-Stream-Kind', resolved.kind);
+      res.setHeader('X-Mwl-Lossless', '0');
+      res.setHeader('X-Mwl-Auto-Persist', 'skipped');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
       const contentRange = upstream.headers.get('content-range');

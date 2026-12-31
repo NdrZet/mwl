@@ -631,14 +631,6 @@ private fun MwlSignedInShell(viewModel: MainViewModel) {
                     }
                 } else {
                     null
-                },
-                onImport = if (track.isExternal && track.canImport && !track.inLibrary) {
-                    {
-                        viewModel.importExternalTrack(track)
-                        viewModel.openTrackActions(null)
-                    }
-                } else {
-                    null
                 }
             )
         }
