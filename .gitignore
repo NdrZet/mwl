@@ -51,6 +51,7 @@ desktop.ini
 .gradle/
 local.properties
 clients/**/build/
+clients/windows/publish/
 bin/
 obj/
 *.apk
