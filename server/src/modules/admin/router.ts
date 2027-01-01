@@ -20,6 +20,8 @@ import {
 } from '../../utils/settings';
 import { formatUser, hashPassword } from '../auth/router';
 import { formatTrack, TrackRow } from '../library/router';
+import { RecommendationsService } from '../recommendations/service';
+import type { RecInspectRequest, RecJobKind } from '../recommendations/types';
 import { formatScanJob, LibraryScanner, ScanJobRow } from './scanner';
 
 const createInviteSchema = z.object({
@@ -73,6 +75,79 @@ const auditQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).default(100),
   action: z.string().trim().max(80).optional(),
 });
+
+const recAnalyticsQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(365).default(30),
+});
+
+const optionalNullableTrimmed = (max: number) =>
+  z
+    .string()
+    .trim()
+    .max(max)
+    .nullable()
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined));
+
+const recInspectBodySchema = z.object({
+  userId: z.string().trim().min(1).max(128),
+  mode: z.enum(['home', 'radio', 'similar_artists']).default('home'),
+  seedTrackId: optionalNullableTrimmed(160),
+  seedArtistId: optionalNullableTrimmed(160),
+  mood: optionalNullableTrimmed(64),
+  localHour: z.coerce.number().int().min(0).max(23).optional(),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  includeExternal: z.boolean().default(false),
+  explorationWeight: z.coerce.number().finite().min(0).max(1).optional(),
+});
+
+const recJobsQuerySchema = z.object({
+  kind: z
+    .union([z.enum(['rebuild_index', 'enrich_metadata', 'audio_analysis']), z.literal('')])
+    .optional()
+    .transform((v) => (v ? v : undefined)),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+const recRebuildBodySchema = z.object({
+  force: z.boolean().default(false),
+});
+
+const recEnrichBodySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(5000).optional(),
+  force: z.boolean().default(false),
+  includeTracks: z.boolean().optional(),
+  includeArtists: z.boolean().optional(),
+});
+
+const recAnalyzeAudioBodySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(5000).optional(),
+  force: z.boolean().default(false),
+});
+
+const recClearCacheBodySchema = z.object({
+  userId: optionalNullableTrimmed(128),
+  includeExternalCache: z.boolean().default(false),
+});
+
+const REC_CACHE_INVALIDATING_SETTINGS = new Set<string>([
+  'discoverEnabled',
+  'flacOnlySearch',
+  'externalMetadataEnabled',
+  'listenBrainzEnabled',
+  'lastfmEnabled',
+  'audioAnalysisEnabled',
+  'recPreset',
+  'recExplorationWeight',
+  'recDiversityStrength',
+  'recCfWeight',
+  'recContentWeight',
+  'recGraphWeight',
+  'recAudioWeight',
+  'recCooldownHours',
+  'recExternalSlotRatio',
+  'recDailyMixCount',
+]);
 
 async function safeDirSizeBytes(dirPath: string): Promise<number> {
   let total = 0;
@@ -222,10 +297,21 @@ async function clearDirectoryContents(targetDir: string): Promise<{ filesRemoved
 export function createAdminRouter(
   config: AppConfig,
   db: SqliteDb,
-  scanner: LibraryScanner
+  scanner: LibraryScanner,
+  recommendations?: RecommendationsService
 ) {
   const router = Router();
   const backupDir = path.join(config.cacheDir, 'backups');
+
+  const requireRecommendations = (): RecommendationsService => {
+    if (!recommendations) {
+      throw Errors.serviceUnavailable(
+        'RECOMMENDATIONS_UNAVAILABLE',
+        'Recommendations service is unavailable'
+      );
+    }
+    return recommendations;
+  };
 
   // --- Overview & Analytics ---
 
@@ -458,6 +544,36 @@ export function createAdminRouter(
         plays: hourlyMap.get(hour) ?? 0,
       }));
 
+      const healthRow = db
+        .prepare(`
+          SELECT
+            COUNT(*) AS total_plays,
+            SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END) AS completed_plays,
+            SUM(CASE WHEN skipped = 1 THEN 1 ELSE 0 END) AS skipped_plays,
+            SUM(CASE WHEN COALESCE(is_fast_skip, 0) = 1 THEN 1 ELSE 0 END) AS fast_skip_plays
+          FROM play_events
+          WHERE played_at >= ?
+        `)
+        .get(sinceIso) as {
+        total_plays: number;
+        completed_plays: number | null;
+        skipped_plays: number | null;
+        fast_skip_plays: number | null;
+      };
+      const totalHealthPlays = healthRow.total_plays || 0;
+      const completedPlays = healthRow.completed_plays ?? 0;
+      const skippedPlays = healthRow.skipped_plays ?? 0;
+      const fastSkipPlays = healthRow.fast_skip_plays ?? 0;
+      const recommendationHealth = {
+        totalPlays: totalHealthPlays,
+        completedPlays,
+        skippedPlays,
+        fastSkipPlays,
+        completionRate: totalHealthPlays > 0 ? Number((completedPlays / totalHealthPlays).toFixed(4)) : 0,
+        skipRate: totalHealthPlays > 0 ? Number((skippedPlays / totalHealthPlays).toFixed(4)) : 0,
+        fastSkipRate: totalHealthPlays > 0 ? Number((fastSkipPlays / totalHealthPlays).toFixed(4)) : 0,
+      };
+
       res.json({
         days: q.days,
         dailyPlays,
@@ -465,6 +581,7 @@ export function createAdminRouter(
         topArtists,
         topUsers,
         hourlyDistribution,
+        recommendationHealth,
       });
     })
   );
@@ -1225,6 +1342,7 @@ export function createAdminRouter(
       res.json({
         ...getServerSettings(db, config),
         slskdApiKeyConfigured: Boolean(config.slskdApiKey),
+        lastfmConfigured: Boolean(config.lastfmApiKey),
       });
     })
   );
@@ -1240,11 +1358,175 @@ export function createAdminRouter(
         if (!root) throw Errors.validation('importRootId does not match an existing library root');
       }
       const updated = updateServerSettings(db, config, patch);
+      const shouldClearRecCache = Object.keys(patch).some((k) =>
+        REC_CACHE_INVALIDATING_SETTINGS.has(k)
+      );
+      if (shouldClearRecCache && recommendations) {
+        try {
+          await recommendations.clearCache({});
+        } catch (err) {
+          console.warn('[AdminSettings] Failed to invalidate rec home cache:', (err as Error).message);
+        }
+      }
       recordAuditLog(db, req.user!, 'settings.update', 'server_settings', null, patch as Record<string, unknown>);
       res.json({
         ...updated,
         slskdApiKeyConfigured: Boolean(config.slskdApiKey),
+        lastfmConfigured: Boolean(config.lastfmApiKey),
       });
+    })
+  );
+
+  // --- Recommendations Control Center ---
+
+  router.get(
+    '/recommendations/overview',
+    asyncHandler(async (_req, res) => {
+      const recs = requireRecommendations();
+      const overview = await recs.getAdminOverview();
+      res.json(overview);
+    })
+  );
+
+  router.get(
+    '/recommendations/analytics',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const q = recAnalyticsQuerySchema.parse(req.query);
+      const analytics = await recs.getQualityAnalytics(q.days);
+      res.json(analytics);
+    })
+  );
+
+  router.post(
+    '/recommendations/inspect',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const body = recInspectBodySchema.parse(req.body ?? {});
+      const user = db.prepare('SELECT id FROM users WHERE id = ?').get(body.userId);
+      if (!user) throw Errors.notFound('User not found');
+
+      const inspectReq: RecInspectRequest & { explorationWeight?: number } = {
+        userId: body.userId,
+        mode: body.mode === 'similar_artists' ? 'radio' : body.mode,
+        seedTrackId: body.seedTrackId,
+        seedArtistId: body.seedArtistId,
+        mood: body.mood,
+        localHour: body.localHour,
+        limit: body.limit,
+        includeExternal: body.includeExternal,
+        ...(body.explorationWeight !== undefined ? { explorationWeight: body.explorationWeight } : {}),
+      };
+      const result = await recs.inspectForAdmin(inspectReq);
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/recommendations/jobs',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const q = recJobsQuerySchema.parse(req.query);
+      const items = await recs.listJobs(q.kind as RecJobKind | undefined, q.limit);
+      res.json({ items });
+    })
+  );
+
+  router.get(
+    '/recommendations/jobs/:jobId',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const jobId = String(req.params.jobId);
+      const job = await recs.getJob(jobId);
+      if (!job) throw Errors.notFound('Recommendation job not found');
+      res.json(job);
+    })
+  );
+
+  router.post(
+    '/recommendations/jobs/:jobId/cancel',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const jobId = String(req.params.jobId);
+      const job = await recs.cancelJob(jobId);
+      if (!job) throw Errors.notFound('Recommendation job not found');
+      recordAuditLog(db, req.user!, 'recommendations.job_cancel', 'rec_job', jobId, {
+        kind: job.kind,
+        status: job.status,
+      });
+      res.json(job);
+    })
+  );
+
+  router.post(
+    '/recommendations/rebuild-index',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const body = recRebuildBodySchema.parse(req.body ?? {});
+      try {
+        const job = await recs.startRebuildJob(body);
+        recordAuditLog(db, req.user!, 'recommendations.rebuild_index', 'rec_job', job.id, body);
+        res.status(202).json(job);
+      } catch (err) {
+        if ((err as Error).message === 'JOB_ALREADY_RUNNING') {
+          throw Errors.conflict('A recommendation index rebuild job is already running');
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/recommendations/enrich-metadata',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const body = recEnrichBodySchema.parse(req.body ?? {});
+      try {
+        const job = await recs.startEnrichJob(body);
+        recordAuditLog(db, req.user!, 'recommendations.enrich_metadata', 'rec_job', job.id, body);
+        res.status(202).json(job);
+      } catch (err) {
+        if ((err as Error).message === 'JOB_ALREADY_RUNNING') {
+          throw Errors.conflict('A metadata enrichment job is already running');
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/recommendations/analyze-audio',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const body = recAnalyzeAudioBodySchema.parse(req.body ?? {});
+      try {
+        const job = await recs.startAudioAnalysisJob(body);
+        recordAuditLog(db, req.user!, 'recommendations.analyze_audio', 'rec_job', job.id, body);
+        res.status(202).json(job);
+      } catch (err) {
+        if ((err as Error).message === 'JOB_ALREADY_RUNNING') {
+          throw Errors.conflict('An audio analysis job is already running');
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/recommendations/clear-cache',
+    asyncHandler(async (req, res) => {
+      const recs = requireRecommendations();
+      const body = recClearCacheBodySchema.parse(req.body ?? {});
+      const raw: unknown = await recs.clearCache(body);
+      const payload =
+        raw && typeof raw === 'object'
+          ? { ok: true, ...(raw as Record<string, unknown>) }
+          : { ok: true, deletedHomeCacheRows: 0, deletedExternalCacheRows: 0 };
+      recordAuditLog(db, req.user!, 'recommendations.clear_cache', 'rec_cache', body.userId ?? null, {
+        ...body,
+        ...payload,
+      });
+      res.json(payload);
     })
   );
 

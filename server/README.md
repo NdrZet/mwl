@@ -13,7 +13,7 @@ server/
 │   ├── errors.ts                # Typed API error helpers & uniform JSON envelope
 │   ├── db/
 │   │   ├── client.ts            # better-sqlite3 WAL connection helper
-│   │   └── migrations.ts        # Schema migrations v1-v8 & FTS5 rebuild
+│   │   └── migrations.ts        # Schema migrations v1-v9 & FTS5 rebuild
 │   ├── middleware/
 │   │   ├── auth.ts              # JWT auth, role guard, admin CSRF check
 │   │   └── errorHandler.ts      # asyncHandler & error serializer
@@ -21,17 +21,25 @@ server/
 │   │   ├── auth/router.ts       # Register (invite), login, rotating refresh, logout, sessions
 │   │   ├── library/router.ts    # Tracks, albums, artists, artist info, FTS5 search, /sync
 │   │   ├── media/router.ts      # Range audio stream, covers, lyrics, translate, romanize
-│   │   ├── user/router.ts       # Likes, playlists CRUD, play events, listening stats
-│   │   ├── recommendations/     # /home mixes, /radio seed queue, /similar-artists
+│   │   ├── user/router.ts       # Likes, playlists CRUD, play events (local + external), stats
+│   │   ├── recommendations/     # Recommendation Engine v2:
+│   │   │   ├── types.ts         #   Shared DTOs, REC_PRESETS, REC_API_ROUTES
+│   │   │   ├── materializer.ts  #   Item-item CF, artist graph, global/user stats, taste profiles
+│   │   │   ├── scoring.ts       #   O(K) candidate gen, calibrated scorer, collab-aware MMR & pacing
+│   │   │   ├── mixes.ts         #   Clustered Daily Mixes, Rediscover, shelves & artist summaries
+│   │   │   ├── enrichment.ts    #   Hybrid metadata enrichment (Deezer/AudioDB/MB/LB/Last.fm)
+│   │   │   ├── audioAnalyzer.ts #   Local FFmpeg EBU R128 loudness/energy/tempo analysis
+│   │   │   ├── service.ts       #   2-level home cache, SWR discovery, endless radio, admin ops
+│   │   │   └── router.ts        #   /home, /radio, /similar-artists, /mixes, /feedback, /preferences, /profile, /events
 │   │   ├── discover/            # Deezer/iTunes search, stream/cover proxy, flac.ts (slskd + verification), import jobs
-│   │   └── admin/               # Overview, analytics, invites, users, roots, scan, backups, audit
+│   │   └── admin/               # Overview, analytics, recommendations control plane, invites, users, roots, scan, backups, audit
 │   └── utils/                   # artists, audit, cookies, crypto, http, paths, settings
 ├── scripts/
 │   ├── create-admin.ts          # Bootstrap first admin account
 │   ├── backup-db.ts             # Verified online SQLite backup (.backup() + quick_check)
 │   └── migrate-v1-to-v2.ts      # One-shot v1 SQLite database importer
 ├── public/admin/                # Static web admin UI served at /admin/
-└── tests/api.test.mjs           # Node test-runner integration tests
+└── tests/                       # Node test-runner suites (api.test.mjs, recommendations.test.mjs)
 ```
 
 ## Build, Run & Test
@@ -79,10 +87,17 @@ Validated by Zod in `server/src/config.ts` (template: [./.env.example](./.env.ex
 | `AUTO_PERSIST_STREAMS` | `1` | Set `1` to auto-save played full external streams into `IMPORT_ROOT/Imports/<Artist>/` |
 | `YT_DLP_PATH` | *(optional)* | Explicit path to `yt-dlp` binary for full track imports |
 | `YT_DLP_COOKIES_FILE` | *(optional)* | Optional path to a cookies file passed to `yt-dlp` |
-| `FFMPEG_PATH` | *(optional)* | Explicit path to `ffmpeg` binary for audio import processing |
+| `FFMPEG_PATH` | *(optional)* | Explicit path to `ffmpeg` binary for audio import processing and local EBU R128 audio analysis |
 | `SLSKD_URL` | *(optional)* | Base URL of an operator-managed `slskd` REST API (no embedded credentials, e.g. `http://127.0.0.1:5030`) |
 | `SLSKD_API_KEY` | *(optional)* | API key sent via `X-API-Key` to `slskd` (env-only; never persisted in SQLite `server_settings`) |
 | `SLSKD_DOWNLOAD_DIR` | *(optional)* | Local directory where `slskd` stores completed downloads (must be readable by the MWL server) |
+| `EXTERNAL_METADATA_ENABLED` | `1` | Master switch for outbound metadata enrichment (`0` disables all external metadata calls for air-gapped operation) |
+| `MUSICBRAINZ_CONTACT` | `MWL-Server/2.0 (self-hosted)` | Custom `User-Agent` contact string sent to MusicBrainz and ListenBrainz Labs APIs |
+| `LASTFM_API_KEY` | *(optional)* | Optional Last.fm API key for similar artists & top tags (env-only secret; never persisted in SQLite or returned in responses) |
+| `AUDIO_ANALYSIS_ENABLED` | `1` | Enable local FFmpeg EBU R128 audio feature extraction (`0` falls back to ID3/tag-derived features) |
+| `AUDIO_ANALYSIS_CONCURRENCY` | `2` | Parallel FFmpeg worker limit during audio analysis batch jobs (`1`–`8`, clamped) |
+| `REC_REBUILD_INTERVAL_MINUTES` | `60` | Background recommendation index rebuild interval in minutes (`0`–`1440`, clamped; `0` disables schedule) |
+| `REC_HOME_CACHE_TTL_SEC` | `300` | TTL in seconds for `/recommendations/home` 2-level cache (`0`–`3600`, clamped; `0` disables caching) |
 | `BACKUP_DIR` | `./data/backups` | Output folder used by `backup-db.js` |
 | `BACKUP_KEEP` | `14` | Number of latest SQLite backups to retain |
 | `BACKUP_INTERVAL_HOURS` | `24` | Interval used by the `mwl-backup` Compose container |
@@ -107,19 +122,38 @@ Stored in SQLite `server_settings` and editable live via Web Admin or `PATCH /ap
 | `losslessProvider` | `'slskd'` if `SLSKD_URL` + `SLSKD_API_KEY` set, else `'none'` | `'none' \| 'slskd'` |
 | `slskdUrl` | `config.slskdUrl` | Safe `http://` or `https://` URL without credentials, or `null` |
 | `slskdDownloadDir` | `config.slskdDownloadDir` | Safe path string or `null` |
+| `externalMetadataEnabled` | `config.externalMetadataEnabled` | `boolean` (hard master switch for external metadata enrichment & artist info fetches) |
+| `listenBrainzEnabled` | `true` | `boolean` (toggles MusicBrainz + ListenBrainz Labs enrichment when `externalMetadataEnabled` is `true`) |
+| `lastfmEnabled` | `Boolean(config.lastfmApiKey)` | `boolean` (toggles Last.fm enrichment when `externalMetadataEnabled` is `true` and `LASTFM_API_KEY` is set) |
+| `audioAnalysisEnabled` | `config.audioAnalysisEnabled` | `boolean` (toggles local FFmpeg EBU R128 analysis jobs) |
+| `recPreset` | `'balanced'` | `'balanced' \| 'discovery' \| 'familiar' \| 'community'` (patching `recPreset` auto-applies preset weights unless overridden in the same patch) |
+| `recExplorationWeight` | `0.35` | `0`–`1` (novelty & exploration vs familiarity balance) |
+| `recDiversityStrength` | `0.45` | `0`–`1` (collab-aware MMR diversity pressure) |
+| `recCfWeight` | `0.35` | `0`–`1` (collaborative filtering signal weight) |
+| `recContentWeight` | `0.30` | `0`–`1` (tags, genres, mood, era, and language match weight) |
+| `recGraphWeight` | `0.20` | `0`–`1` (artist similarity graph signal weight) |
+| `recAudioWeight` | `0.15` | `0`–`1` (EBU R128 energy/chill/tempo match weight) |
+| `recCooldownHours` | `6` | `0`–`168` hours (anti-repetition cooldown window) |
+| `recExternalSlotRatio` | `0.20` | `0`–`0.5` (max share of external tracks interleaved in radio/discovery) |
+| `recDailyMixCount` | `4` | `1`–`6` integer (number of clustered Daily Mixes generated on `/home`) |
 
-`SLSKD_API_KEY` is intentionally read only from the environment and surfaced in `GET`/`PATCH /api/v1/admin/settings` strictly as the boolean `slskdApiKeyConfigured`. Keep secrets out of version control and configure them only in your local `.env`.
+`SLSKD_API_KEY` and `LASTFM_API_KEY` are intentionally read only from the environment and surfaced in `GET`/`PATCH /api/v1/admin/settings` strictly as the read-only booleans `slskdApiKeyConfigured` and `lastfmConfigured`. Updating any recommendation, discovery, or enrichment setting immediately clears the recommendation home cache so changes take effect on the next request. Keep secrets out of version control and configure them only in your local `.env`.
 
 ## Web Admin Panel (`/admin/`)
 
 Served statically from `server/public/admin/` using HttpOnly `SameSite=Strict` cookies and CSP (`script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`). Includes modular views for:
 
 - `views-dashboard.js` — overview metrics, memory/storage stats, active scan state
-- `views-analytics.js` — play trends, top tracks/artists, format breakdown (`charts.js`)
+- `views-analytics.js` — play trends, top tracks/artists, format breakdown (`charts.js`), and compact Recommendation Quality health strip (`recommendationHealth`)
 - `views-library.js` — library roots, scan trigger/cancel, track editing, unavailable cleanup, upload
+- `views-recommendations.js` — **Recommendations Control Center** (4 tabs):
+  - *Overview & Coverage*: metadata/audio/graph coverage meters, CF/profile/cache counts, FFmpeg & provider status badges, and last-run timestamps
+  - *Quality Analytics*: 7d/30d/90d completion/skip/fast-skip KPIs, surface breakdown bars, daily quality trend chart, negative feedback breakdown, top enriched tags, and tempo/energy histograms
+  - *Tuning & Jobs*: `Balanced`/`Discovery`/`Familiar`/`Community` preset cards, 9 live sliders, air-gapped privacy & enrichment toggles, manual Rebuild/Enrich/Analyze/Clear Cache actions, and a live-polling cancellable jobs table
+  - *Score Inspector*: per-user `UserTasteProfile` summary, mode (`home`/`radio`) & seed/mood/hour controls, mix summaries, and ranked tracks with expandable 13-signal `ScoreBreakdown`, tags, and audio features
 - `views-discover.js` — Discover settings and import job management
 - `views-users.js` — users, role/active toggles, session inspection/revocation, single-use invites
-- `views-system.js` — server settings, FTS rebuild, `VACUUM`, cover cache clear, backups, audit logs
+- `views-system.js` — server settings, live Recommendation Engine & Enrichment status bar, FTS rebuild, `VACUUM`, cover cache clear, backups, audit logs
 
 ## CLI Scripts
 
@@ -158,9 +192,9 @@ Creates a timestamped `.bak-*` copy of the source DB before reading it read-only
 - Library: `/api/v1/{tracks,albums,artists,search,sync}`
 - Media: `/api/v1/tracks/:id/{stream,cover,lyrics}`, `/api/v1/{albums,artists}/:id/cover`, `/api/v1/{translate,romanize}`
 - User: `/api/v1/me/{likes,playlists,plays,stats}`, `/api/v1/user/play-events`
-- Recommendations: `/api/v1/recommendations/{home,radio,similar-artists/:artistId}`
+- Recommendations: `/api/v1/recommendations/{home,radio,similar-artists/:artistId,mixes/:mixId,mixes/:mixId/save,feedback,preferences,profile,events}`
 - Discover: `/api/v1/discover/{capabilities,search,trending,related,stream,cover,import,jobs}`
-- Admin (`role=admin` + CSRF on cookie auth): `/api/v1/admin/{overview,analytics,invites,users,sessions,roots,library/roots,tracks,upload-track,scan,settings,maintenance/*,backups,audit-logs}`
+- Admin (`role=admin` + CSRF on cookie auth): `/api/v1/admin/{overview,analytics,recommendations/*,invites,users,sessions,roots,library/roots,tracks,upload-track,scan,settings,maintenance/*,backups,audit-logs}`
 
 See [../docs/openapi.yaml](../docs/openapi.yaml) for exact parameters, status codes, and payload schemas.
 

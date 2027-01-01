@@ -14,6 +14,7 @@
 
   function createAnalyticsView() {
     let container = null;
+    let ctx = null;
     let unmounted = false;
     let days = 30;
     let metric = 'plays';
@@ -21,11 +22,78 @@
     let data = null;
 
     let kpiRoot = null;
+    let recHealthRoot = null;
     let trendRoot = null;
     let histRoot = null;
     let topTracksRoot = null;
     let topArtistsRoot = null;
     let topUsersRoot = null;
+
+    function formatPct(raw) {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return '—';
+      const pct = n <= 1 ? n * 100 : n;
+      return `${Math.max(0, Math.min(100, pct)).toFixed(1)}%`;
+    }
+
+    function renderRecommendationHealth() {
+      if (!recHealthRoot) return;
+      const health = data?.recommendationHealth || null;
+      const hasMetrics =
+        health &&
+        (Number.isFinite(Number(health.completionRate)) ||
+          Number.isFinite(Number(health.skipRate)) ||
+          Number.isFinite(Number(health.fastSkipRate)));
+
+      const compRate = hasMetrics ? Number(health.completionRate) : null;
+      const skipRate = hasMetrics ? Number(health.skipRate) : null;
+      const fastSkipRate = hasMetrics ? Number(health.fastSkipRate) : null;
+
+      const compVariant = compRate === null ? '' : compRate >= 0.65 ? 'ok' : compRate >= 0.45 ? 'warn' : 'bad';
+      const skipVariant = skipRate === null ? '' : skipRate <= 0.2 ? 'ok' : skipRate <= 0.35 ? 'warn' : 'bad';
+      const fastVariant = fastSkipRate === null ? '' : fastSkipRate <= 0.1 ? 'ok' : fastSkipRate <= 0.2 ? 'warn' : 'bad';
+
+      recHealthRoot.replaceChildren(
+        el(
+          'div',
+          { className: 'rec-health-strip' },
+          el(
+            'div',
+            { className: 'rec-health-title' },
+            el('strong', { text: 'Recommendation Quality' }),
+            el('span', { className: 'muted-xs', text: `Last ${days}d playback quality signals` })
+          ),
+          el(
+            'div',
+            { className: 'rec-health-metrics' },
+            el(
+              'div',
+              { className: 'rec-health-item' },
+              el('span', { className: 'muted-xs', text: 'Completion' }),
+              badge(formatPct(compRate), compVariant)
+            ),
+            el(
+              'div',
+              { className: 'rec-health-item' },
+              el('span', { className: 'muted-xs', text: 'Early Skips' }),
+              badge(formatPct(skipRate), skipVariant)
+            ),
+            el(
+              'div',
+              { className: 'rec-health-item' },
+              el('span', { className: 'muted-xs', text: 'Fast Skips' }),
+              badge(formatPct(fastSkipRate), fastVariant)
+            )
+          ),
+          el('button', {
+            type: 'button',
+            className: 'btn btn-secondary btn-sm',
+            text: 'Recommendations →',
+            onClick: () => ctx?.navigate('recommendations'),
+          })
+        )
+      );
+    }
 
     function makeThumb(url, fallbackChar, round = false) {
       if (isSafeImageSrc(url)) {
@@ -89,6 +157,8 @@
           })
         )
       );
+
+      renderRecommendationHealth();
 
       trendRoot.replaceChildren(
         renderAreaChart({
@@ -256,6 +326,7 @@
       });
 
       kpiRoot = el('div', { className: 'kpi-grid' });
+      recHealthRoot = el('div');
       trendRoot = el('div', { className: 'chart-box' }, el('div', { className: 'skeleton' }));
       histRoot = el('div', { className: 'chart-box' }, el('div', { className: 'skeleton' }));
       topTracksRoot = el('div');
@@ -310,7 +381,7 @@
         el('section', { className: 'card' }, el('h2', { className: 'card-title', text: 'Top Users' }), topUsersRoot)
       );
 
-      container.replaceChildren(toolbar, kpiRoot, trendCard, histCard, leaderboards);
+      container.replaceChildren(toolbar, kpiRoot, recHealthRoot, trendCard, histCard, leaderboards);
     }
 
     async function refresh() {
@@ -326,8 +397,9 @@
       id: 'analytics',
       title: 'Analytics',
       subtitle: 'Listening trends, peak hours, and leaderboards',
-      async mount(target) {
+      async mount(target, context) {
         container = target;
+        ctx = context || null;
         unmounted = false;
         buildUI();
         await refresh();

@@ -15,16 +15,66 @@
 
   function createSystemView() {
     let container = null;
+    let ctx = null;
     let unmounted = false;
     let roots = [];
     let settings = {};
+    let recOverview = null;
     let auditAction = '';
     let auditLimit = 100;
 
     let backupsBodyEl = null;
+    let recStatusRootEl = null;
     let settingsRootEl = null;
     let auditBodyEl = null;
     let auditActionInput = null;
+
+    function renderRecStatusBar() {
+      if (!recStatusRootEl) return;
+      const enr = recOverview?.enrichment || null;
+      const extEnabled = enr ? Boolean(enr.externalMetadataEnabled) : Boolean(settings.externalMetadataEnabled ?? true);
+      const audioEnabled = enr ? Boolean(enr.audioAnalysisEnabled) : Boolean(settings.audioAnalysisEnabled ?? true);
+      const ffmpegAvailable = enr ? Boolean(enr.ffmpegAvailable) : null;
+      const lastfmConfigured = Boolean(enr?.lastfmConfigured ?? settings.lastfmConfigured);
+      const preset = settings.recPreset || 'balanced';
+
+      recStatusRootEl.replaceChildren(
+        el(
+          'div',
+          { className: 'subcard' },
+          el(
+            'div',
+            { className: 'row-between' },
+            el(
+              'div',
+              { className: 'stack-sm' },
+              el('strong', { text: 'Recommendation Engine & Enrichment' }),
+              el(
+                'div',
+                { className: 'row' },
+                badge(extEnabled ? 'External Metadata ON' : 'External Metadata OFF (Offline)', extEnabled ? 'ok' : ''),
+                badge(
+                  audioEnabled
+                    ? ffmpegAvailable === false
+                      ? 'Audio Analysis (Tag Fallback)'
+                      : 'Audio Analysis ON'
+                    : 'Audio Analysis OFF',
+                  audioEnabled ? (ffmpegAvailable === false ? 'warn' : 'ok') : ''
+                ),
+                badge(lastfmConfigured ? 'Last.fm Key Set' : 'Last.fm Key Unset', lastfmConfigured ? 'info' : ''),
+                badge(`Preset: ${String(preset)}`, 'info')
+              )
+            ),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-secondary btn-sm',
+              text: 'Manage Recommendations →',
+              onClick: () => ctx?.navigate('recommendations'),
+            })
+          )
+        )
+      );
+    }
 
     function renderBackups(items) {
       if (!backupsBodyEl) return;
@@ -330,6 +380,7 @@
       );
 
       // Settings card
+      recStatusRootEl = el('div');
       settingsRootEl = el('div', null, el('div', { className: 'skeleton' }));
       const settingsCard = el(
         'section',
@@ -340,6 +391,7 @@
           el('h2', { className: 'card-title', text: 'Server Settings' }),
           el('p', { className: 'card-subtitle', text: 'Persistent non-secret runtime configuration stored in SQLite' })
         ),
+        recStatusRootEl,
         settingsRootEl
       );
 
@@ -428,20 +480,23 @@
     }
 
     async function refresh() {
-      const [backupsRes, settingsRes, rootsRes, auditRes] = await Promise.allSettled([
+      const [backupsRes, settingsRes, rootsRes, auditRes, recOvRes] = await Promise.allSettled([
         api.listBackups(),
         api.getSettings(),
         api.listRoots(),
         api.listAuditLogs({ limit: auditLimit, action: auditAction.trim() || undefined }),
+        api.getRecOverview(),
       ]);
       if (unmounted) return;
 
       if (backupsRes.status === 'fulfilled') renderBackups(backupsRes.value);
       if (rootsRes.status === 'fulfilled') roots = rootsRes.value;
+      if (recOvRes.status === 'fulfilled') recOverview = recOvRes.value;
       if (settingsRes.status === 'fulfilled') {
         settings = settingsRes.value?.settings || settingsRes.value || {};
         renderSettings();
       }
+      renderRecStatusBar();
       if (auditRes.status === 'fulfilled') renderAuditLogs(auditRes.value);
     }
 
@@ -449,8 +504,9 @@
       id: 'system',
       title: 'System & Maintenance',
       subtitle: 'Backups, database maintenance, runtime settings, and audit logs',
-      async mount(target) {
+      async mount(target, context) {
         container = target;
+        ctx = context || null;
         unmounted = false;
         buildUI();
         await refresh();

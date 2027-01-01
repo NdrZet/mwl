@@ -384,7 +384,235 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_external_track_links_track ON external_track_links(track_id);
     `,
   },
+  {
+    version: 9,
+    name: 'recommendation_engine_v2',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_play_events_played_at ON play_events(played_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_play_events_user_track ON play_events(user_id, track_id);
+      CREATE INDEX IF NOT EXISTS idx_play_events_session ON play_events(session_id) WHERE session_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tracks_mb_recording ON tracks(mb_recording_id) WHERE mb_recording_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_artists_mb_artist ON artists(mb_artist_id) WHERE mb_artist_id IS NOT NULL;
+
+      CREATE TABLE IF NOT EXISTS external_play_events (
+        id             INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider       TEXT NOT NULL,
+        external_id    TEXT NOT NULL,
+        artist_name    TEXT,
+        track_title    TEXT,
+        genre          TEXT,
+        listened_sec   REAL NOT NULL CHECK (listened_sec >= 0),
+        completed      INTEGER NOT NULL DEFAULT 0,
+        skipped        INTEGER NOT NULL DEFAULT 0,
+        source_context TEXT,
+        played_at      TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_external_play_events_user_time ON external_play_events(user_id, played_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_external_play_events_ext ON external_play_events(provider, external_id);
+
+      CREATE TABLE IF NOT EXISTS track_audio_features (
+        track_id       TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        lufs           REAL,
+        lra            REAL,
+        true_peak_db   REAL,
+        bpm            REAL,
+        musical_key    TEXT,
+        energy         REAL,
+        chill          REAL,
+        tempo_bucket   TEXT,
+        mood_tags_json TEXT,
+        source         TEXT NOT NULL DEFAULT 'ffmpeg_ebur128',
+        analyzed_at    TEXT NOT NULL,
+        file_mtime_ms  INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_track_audio_features_energy ON track_audio_features(energy);
+      CREATE INDEX IF NOT EXISTS idx_track_audio_features_tempo_bucket ON track_audio_features(tempo_bucket);
+      CREATE INDEX IF NOT EXISTS idx_track_audio_features_analyzed_at ON track_audio_features(analyzed_at);
+
+      CREATE TABLE IF NOT EXISTS track_tags (
+        track_id   TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        tag        TEXT NOT NULL,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        source     TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (track_id, tag, source)
+      );
+      CREATE INDEX IF NOT EXISTS idx_track_tags_tag_weight ON track_tags(tag, weight DESC);
+      CREATE INDEX IF NOT EXISTS idx_track_tags_track ON track_tags(track_id);
+
+      CREATE TABLE IF NOT EXISTS artist_tags (
+        artist_id  TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+        tag        TEXT NOT NULL,
+        weight     REAL NOT NULL DEFAULT 1.0,
+        source     TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (artist_id, tag, source)
+      );
+      CREATE INDEX IF NOT EXISTS idx_artist_tags_tag_weight ON artist_tags(tag, weight DESC);
+      CREATE INDEX IF NOT EXISTS idx_artist_tags_artist ON artist_tags(artist_id);
+
+      CREATE TABLE IF NOT EXISTS artist_relations (
+        artist_id               TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+        related_name            TEXT NOT NULL,
+        related_norm_name       TEXT NOT NULL,
+        related_local_artist_id TEXT REFERENCES artists(id) ON DELETE SET NULL,
+        source                  TEXT NOT NULL,
+        weight                  REAL NOT NULL DEFAULT 1.0,
+        rank                    INTEGER,
+        synced_at               TEXT NOT NULL,
+        PRIMARY KEY (artist_id, related_norm_name, source)
+      );
+      CREATE INDEX IF NOT EXISTS idx_artist_relations_artist_weight ON artist_relations(artist_id, weight DESC);
+      CREATE INDEX IF NOT EXISTS idx_artist_relations_local ON artist_relations(related_local_artist_id);
+      CREATE INDEX IF NOT EXISTS idx_artist_relations_norm ON artist_relations(related_norm_name);
+
+      CREATE TABLE IF NOT EXISTS item_similarity (
+        track_id          TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        neighbor_track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        score             REAL NOT NULL,
+        coplay_score      REAL NOT NULL DEFAULT 0,
+        like_score        REAL NOT NULL DEFAULT 0,
+        playlist_score    REAL NOT NULL DEFAULT 0,
+        support           INTEGER NOT NULL DEFAULT 0,
+        updated_at        TEXT NOT NULL,
+        PRIMARY KEY (track_id, neighbor_track_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_similarity_track_score ON item_similarity(track_id, score DESC);
+      CREATE INDEX IF NOT EXISTS idx_item_similarity_neighbor ON item_similarity(neighbor_track_id);
+
+      CREATE TABLE IF NOT EXISTS artist_similarity (
+        artist_id          TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+        neighbor_artist_id TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+        score              REAL NOT NULL,
+        collab_score       REAL NOT NULL DEFAULT 0,
+        cf_score           REAL NOT NULL DEFAULT 0,
+        tag_score          REAL NOT NULL DEFAULT 0,
+        external_score     REAL NOT NULL DEFAULT 0,
+        updated_at         TEXT NOT NULL,
+        PRIMARY KEY (artist_id, neighbor_artist_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_artist_similarity_artist_score ON artist_similarity(artist_id, score DESC);
+
+      CREATE TABLE IF NOT EXISTS track_stats_global (
+        track_id           TEXT PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+        play_count         INTEGER NOT NULL DEFAULT 0,
+        unique_listeners   INTEGER NOT NULL DEFAULT 0,
+        complete_count     INTEGER NOT NULL DEFAULT 0,
+        skip_count         INTEGER NOT NULL DEFAULT 0,
+        like_count         INTEGER NOT NULL DEFAULT 0,
+        playlist_count     INTEGER NOT NULL DEFAULT 0,
+        completion_rate    REAL NOT NULL DEFAULT 0,
+        popularity_score   REAL NOT NULL DEFAULT 0,
+        recent_trend_score REAL NOT NULL DEFAULT 0,
+        updated_at         TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_track_stats_global_popularity ON track_stats_global(popularity_score DESC);
+      CREATE INDEX IF NOT EXISTS idx_track_stats_global_trend ON track_stats_global(recent_trend_score DESC);
+
+      CREATE TABLE IF NOT EXISTS user_track_stats (
+        user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        track_id         TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+        play_count       INTEGER NOT NULL DEFAULT 0,
+        complete_count   INTEGER NOT NULL DEFAULT 0,
+        skip_count       INTEGER NOT NULL DEFAULT 0,
+        fast_skip_count  INTEGER NOT NULL DEFAULT 0,
+        decayed_affinity REAL NOT NULL DEFAULT 0,
+        last_played_at   TEXT,
+        first_played_at  TEXT,
+        updated_at       TEXT NOT NULL,
+        PRIMARY KEY (user_id, track_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_track_stats_user_affinity ON user_track_stats(user_id, decayed_affinity DESC);
+      CREATE INDEX IF NOT EXISTS idx_user_track_stats_user_last_played ON user_track_stats(user_id, last_played_at DESC);
+
+      CREATE TABLE IF NOT EXISTS user_taste_profiles (
+        user_id      TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        profile_json TEXT NOT NULL,
+        total_plays  INTEGER NOT NULL DEFAULT 0,
+        total_likes  INTEGER NOT NULL DEFAULT 0,
+        version      INTEGER NOT NULL DEFAULT 1,
+        dirty        INTEGER NOT NULL DEFAULT 1,
+        updated_at   TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS user_feedback (
+        user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_type TEXT NOT NULL CHECK (target_type IN ('track', 'artist', 'genre')),
+        target_id   TEXT NOT NULL,
+        feedback    TEXT NOT NULL CHECK (feedback IN ('dislike', 'hide', 'less_like_this')),
+        reason      TEXT,
+        created_at  TEXT NOT NULL,
+        expires_at  TEXT,
+        PRIMARY KEY (user_id, target_type, target_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_user_feedback_user_type ON user_feedback(user_id, target_type);
+      CREATE INDEX IF NOT EXISTS idx_user_feedback_user_feedback ON user_feedback(user_id, feedback);
+
+      CREATE TABLE IF NOT EXISTS user_rec_preferences (
+        user_id              TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        exploration_weight   REAL NOT NULL DEFAULT 0.35,
+        diversity_strength   REAL NOT NULL DEFAULT 0.45,
+        external_ratio       REAL NOT NULL DEFAULT 0.2,
+        timezone_offset_min  INTEGER NOT NULL DEFAULT 0,
+        preferred_moods_json TEXT NOT NULL DEFAULT '[]',
+        updated_at           TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS rec_home_cache (
+        user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        cache_key    TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        generated_at TEXT NOT NULL,
+        expires_at   TEXT NOT NULL,
+        PRIMARY KEY (user_id, cache_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_rec_home_cache_expires ON rec_home_cache(expires_at);
+
+      CREATE TABLE IF NOT EXISTS rec_jobs (
+        id              TEXT PRIMARY KEY,
+        kind            TEXT NOT NULL CHECK (kind IN ('rebuild_index', 'enrich_metadata', 'audio_analysis')),
+        status          TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+        total_items     INTEGER NOT NULL DEFAULT 0,
+        processed_items INTEGER NOT NULL DEFAULT 0,
+        succeeded_items INTEGER NOT NULL DEFAULT 0,
+        failed_items    INTEGER NOT NULL DEFAULT 0,
+        message         TEXT,
+        error_text      TEXT,
+        started_at      TEXT,
+        finished_at     TEXT,
+        created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_rec_jobs_kind_status ON rec_jobs(kind, status);
+      CREATE INDEX IF NOT EXISTS idx_rec_jobs_created ON rec_jobs(created_at DESC);
+    `,
+  },
 ];
+
+function ensureV9Columns(db: SqliteDb): void {
+  addColumnIfMissing(db, 'tracks', 'genres_json', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'bpm', 'REAL');
+  addColumnIfMissing(db, 'tracks', 'musical_key', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'mood', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'language', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'record_label', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'original_year', 'INTEGER');
+  addColumnIfMissing(db, 'tracks', 'isrc', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'mb_recording_id', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'mb_artist_id', 'TEXT');
+  addColumnIfMissing(db, 'tracks', 'replaygain_db', 'REAL');
+
+  addColumnIfMissing(db, 'artists', 'style', 'TEXT');
+  addColumnIfMissing(db, 'artists', 'mood', 'TEXT');
+  addColumnIfMissing(db, 'artists', 'country', 'TEXT');
+  addColumnIfMissing(db, 'artists', 'formed_year', 'INTEGER');
+  addColumnIfMissing(db, 'artists', 'mb_artist_id', 'TEXT');
+
+  addColumnIfMissing(db, 'play_events', 'played_ms', 'INTEGER');
+  addColumnIfMissing(db, 'play_events', 'session_id', 'TEXT');
+  addColumnIfMissing(db, 'play_events', 'local_hour', 'INTEGER');
+  addColumnIfMissing(db, 'play_events', 'is_fast_skip', 'INTEGER NOT NULL DEFAULT 0');
+}
 
 function addColumnIfMissing(db: SqliteDb, table: string, column: string, ddl: string): void {
   const cols = db.pragma(`table_info(${table})`) as Array<{ name: string }>;
@@ -433,6 +661,9 @@ export function runMigrations(db: SqliteDb): void {
         addColumnIfMissing(db, 'sessions', 'previous_refresh_token_hash', 'TEXT');
         db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_prev_refresh ON sessions(previous_refresh_token_hash)');
       }
+      if (migration.version === 9) {
+        ensureV9Columns(db);
+      }
       db.exec(migration.sql);
       db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
         .run(migration.version, migration.name, new Date().toISOString());
@@ -447,6 +678,7 @@ export function runMigrations(db: SqliteDb): void {
   addColumnIfMissing(db, 'play_events', 'skipped', 'INTEGER NOT NULL DEFAULT 0');
   addColumnIfMissing(db, 'play_events', 'source_context', 'TEXT');
   addColumnIfMissing(db, 'sessions', 'previous_refresh_token_hash', 'TEXT');
+  ensureV9Columns(db);
 
   const runRefresh = newlyApplied.has(3) || newlyApplied.has(4) || newlyApplied.has(5);
   backfillTrackArtists(db, runRefresh);

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import type { IAudioMetadata } from 'music-metadata';
 import sharp from 'sharp';
 import { AppConfig } from '../../config';
 import { SqliteDb } from '../../db/client';
@@ -12,6 +13,228 @@ import {
 } from '../../utils/artists';
 import { generateId, normalizeKey, sha256Hex } from '../../utils/crypto';
 import { ALLOWED_AUDIO_EXTS, AUDIO_MIME_BY_EXT, SAFE_IMAGE_MIMES } from '../../utils/paths';
+import { deriveAudioFeatures } from '../recommendations/audioAnalyzer';
+
+const GENRE_SPLIT_RE = /[;/,|•\uff1b\uff0f\uff0c]+/;
+const NATIVE_KEY_IDS = new Set([
+  'tkey',
+  'tke',
+  'initialkey',
+  'initial_key',
+  'initial key',
+  'key',
+  '----:com.apple.itunes:initialkey',
+  '----:com.apple.itunes:key',
+  'txxx:initialkey',
+  'txxx:key',
+]);
+const NATIVE_MOOD_IDS = new Set([
+  'tmoo',
+  'mood',
+  '----:com.apple.itunes:mood',
+  'txxx:mood',
+]);
+const NATIVE_BPM_IDS = new Set([
+  'tbpm',
+  'bpm',
+  'fbpm',
+  'tmpo',
+  '----:com.apple.itunes:bpm',
+]);
+
+export interface ExtractedTrackMetadata {
+  genres: string[];
+  genresJson: string | null;
+  primaryGenre: string | null;
+  bpm: number | null;
+  musicalKey: string | null;
+  mood: string | null;
+  language: string | null;
+  recordLabel: string | null;
+  originalYear: number | null;
+  isrc: string | null;
+  mbRecordingId: string | null;
+  mbArtistId: string | null;
+  replaygainDb: number | null;
+}
+
+export function parseGenresList(
+  rawGenres?: readonly string[] | null,
+  fallbackGenre?: string | null
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const inputs: string[] = [];
+  if (rawGenres && rawGenres.length > 0) {
+    for (const g of rawGenres) {
+      if (typeof g === 'string' && g.trim()) inputs.push(g);
+    }
+  }
+  if (inputs.length === 0 && typeof fallbackGenre === 'string' && fallbackGenre.trim()) {
+    inputs.push(fallbackGenre);
+  }
+  for (const raw of inputs) {
+    for (const part of raw.split(GENRE_SPLIT_RE)) {
+      const cleaned = part.trim().replace(/\s+/g, ' ');
+      if (!cleaned || cleaned.length > 64) continue;
+      const norm = normalizeKey(cleaned);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      result.push(cleaned);
+      if (result.length >= 16) return result;
+    }
+  }
+  return result;
+}
+
+function parseClampedBpm(raw: unknown): number | null {
+  let num: number | null = null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    num = raw;
+  } else if (typeof raw === 'string') {
+    const parsed = Number.parseFloat(raw.trim());
+    if (Number.isFinite(parsed)) num = parsed;
+  }
+  if (num === null || num <= 0) return null;
+  const clamped = Math.max(20, Math.min(300, num));
+  return Math.round(clamped * 10) / 10;
+}
+
+function coerceTagText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const clean = value.trim().replace(/\s+/g, ' ');
+    return clean.length > 0 ? clean : null;
+  }
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => coerceTagText(item))
+      .filter((v): v is string => Boolean(v));
+    return parts.length > 0 ? parts.join(', ') : null;
+  }
+  if (value && typeof value === 'object' && 'text' in value) {
+    return coerceTagText((value as { text?: unknown }).text);
+  }
+  return null;
+}
+
+function findNativeTagText(
+  native: IAudioMetadata['native'] | undefined,
+  acceptedIds: ReadonlySet<string>
+): string | null {
+  if (!native) return null;
+  for (const tagList of Object.values(native)) {
+    if (!Array.isArray(tagList)) continue;
+    for (const tag of tagList) {
+      if (!tag || typeof tag.id !== 'string') continue;
+      const idNorm = tag.id.trim().toLowerCase();
+      if (!acceptedIds.has(idNorm)) continue;
+      const text = coerceTagText(tag.value);
+      if (text) return text;
+    }
+  }
+  return null;
+}
+
+function parseOriginalYear(originalYear?: number, originalDate?: string): number | null {
+  if (typeof originalYear === 'number' && Number.isFinite(originalYear)) {
+    const y = Math.trunc(originalYear);
+    if (y >= 1900 && y <= 2100) return y;
+  }
+  if (typeof originalDate === 'string' && originalDate.trim()) {
+    const m = /\b(\d{4})\b/.exec(originalDate);
+    if (m?.[1]) {
+      const y = Number.parseInt(m[1], 10);
+      if (Number.isFinite(y) && y >= 1900 && y <= 2100) return y;
+    }
+  }
+  return null;
+}
+
+function parseReplayGainDb(raw: unknown, formatTrackGain?: number): number | null {
+  let dbVal: number | null = null;
+  if (raw && typeof raw === 'object' && 'dB' in raw) {
+    const candidate = (raw as { dB?: unknown }).dB;
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      dbVal = candidate;
+    }
+  } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+    dbVal = raw;
+  } else if (typeof raw === 'string') {
+    const m = /(-?\d+(?:\.\d+)?)/.exec(raw);
+    if (m?.[1]) {
+      const parsed = Number.parseFloat(m[1]);
+      if (Number.isFinite(parsed)) dbVal = parsed;
+    }
+  }
+  if (dbVal === null && typeof formatTrackGain === 'number' && Number.isFinite(formatTrackGain)) {
+    dbVal = formatTrackGain;
+  }
+  if (dbVal === null || !Number.isFinite(dbVal)) return null;
+  const clamped = Math.max(-40, Math.min(40, dbVal));
+  return Math.round(clamped * 100) / 100;
+}
+
+function normalizeShortText(raw: unknown, maxLen: number): string | null {
+  const text = coerceTagText(raw);
+  if (!text) return null;
+  return text.slice(0, maxLen).trim() || null;
+}
+
+function extractExtendedTags(meta: IAudioMetadata): ExtractedTrackMetadata {
+  const common = meta.common;
+  const genres = parseGenresList(common.genre);
+  const nativeBpm = parseClampedBpm(findNativeTagText(meta.native, NATIVE_BPM_IDS));
+  const commonBpm = parseClampedBpm(common.bpm);
+  const bpm =
+    nativeBpm !== null && (commonBpm === null || Math.trunc(nativeBpm) === Math.trunc(commonBpm))
+      ? nativeBpm
+      : commonBpm;
+  const rawKey = normalizeShortText(common.key, 32) ?? normalizeShortText(findNativeTagText(meta.native, NATIVE_KEY_IDS), 32);
+  const rawMood = normalizeShortText(common.mood, 200) ?? normalizeShortText(findNativeTagText(meta.native, NATIVE_MOOD_IDS), 200);
+  const language = normalizeShortText(common.language, 32);
+  const recordLabel = normalizeShortText(common.label?.[0], 120);
+  const originalYear = parseOriginalYear(common.originalyear, common.originaldate);
+  const isrcRaw = normalizeShortText(common.isrc?.[0], 32);
+  const isrc = isrcRaw ? isrcRaw.toUpperCase() : null;
+  const mbRecordingId = normalizeShortText(common.musicbrainz_recordingid || common.musicbrainz_trackid, 64);
+  const mbArtistId = normalizeShortText(common.musicbrainz_artistid?.[0], 64);
+  const replaygainDb = parseReplayGainDb(common.replaygain_track_gain, meta.format.trackGain);
+
+  return {
+    genres,
+    genresJson: genres.length > 0 ? JSON.stringify(genres) : null,
+    primaryGenre: genres[0] ?? null,
+    bpm,
+    musicalKey: rawKey,
+    mood: rawMood,
+    language,
+    recordLabel,
+    originalYear,
+    isrc,
+    mbRecordingId,
+    mbArtistId,
+    replaygainDb,
+  };
+}
+
+function collectId3TrackTags(genres: readonly string[], mood: string | null): Array<{ tag: string; weight: number }> {
+  const weights = new Map<string, number>();
+  for (const g of genres) {
+    const norm = normalizeKey(g);
+    if (norm && norm.length <= 64) {
+      weights.set(norm, Math.max(weights.get(norm) ?? 0, 1.0));
+    }
+  }
+  if (mood) {
+    for (const part of mood.split(GENRE_SPLIT_RE)) {
+      const norm = normalizeKey(part);
+      if (norm && norm.length <= 64) {
+        weights.set(norm, Math.max(weights.get(norm) ?? 0, 0.9));
+      }
+    }
+  }
+  return [...weights.entries()].map(([tag, weight]) => ({ tag, weight }));
+}
 
 const FOLDER_COVER_NAMES = new Set([
   'cover.jpg',
@@ -170,6 +393,18 @@ interface ParsedDirEntry {
   compilation: boolean;
   year: number | null;
   genre: string | null;
+  genres: string[];
+  genresJson: string | null;
+  bpm: number | null;
+  musicalKey: string | null;
+  mood: string | null;
+  language: string | null;
+  recordLabel: string | null;
+  originalYear: number | null;
+  isrc: string | null;
+  mbRecordingId: string | null;
+  mbArtistId: string | null;
+  replaygainDb: number | null;
   durationSec: number;
   bitrateKbps: number | null;
   sampleRate: number | null;
@@ -261,7 +496,17 @@ export class LibraryScanner {
   async indexSingleFile(
     rootId: string,
     absFilePath: string,
-    metadataOverride?: { title?: string; artist?: string; album?: string }
+    metadataOverride?: {
+      title?: string;
+      artist?: string;
+      album?: string;
+      genre?: string | null;
+      genres?: readonly string[] | null;
+      year?: number | null;
+      bpm?: number | null;
+      replaygainDb?: number | null;
+      isrc?: string | null;
+    }
   ): Promise<string | null> {
     const root = this.db
       .prepare('SELECT id, path FROM library_roots WHERE id = ? AND is_enabled = 1')
@@ -288,8 +533,23 @@ export class LibraryScanner {
     let tagArtists: readonly string[] | null = null;
     let rawAlbumArtist: string | null = null;
     let rawAlbumTitle: string | null = metadataOverride?.album?.trim() || null;
-    let year: number | null = null;
-    let genre: string | null = null;
+    let year: number | null =
+      typeof metadataOverride?.year === 'number' && Number.isFinite(metadataOverride.year)
+        ? Math.trunc(metadataOverride.year)
+        : null;
+    let genres: string[] = parseGenresList(metadataOverride?.genres, metadataOverride?.genre);
+    let genre: string | null = genres[0] ?? null;
+    let genresJson: string | null = genres.length > 0 ? JSON.stringify(genres) : null;
+    let bpm: number | null = parseClampedBpm(metadataOverride?.bpm);
+    let musicalKey: string | null = null;
+    let mood: string | null = null;
+    let language: string | null = null;
+    let recordLabel: string | null = null;
+    let originalYear: number | null = null;
+    let isrc: string | null = normalizeShortText(metadataOverride?.isrc, 32)?.toUpperCase() ?? null;
+    let mbRecordingId: string | null = null;
+    let mbArtistId: string | null = null;
+    let replaygainDb: number | null = parseReplayGainDb(metadataOverride?.replaygainDb);
     let durationSec = 0;
     let bitrateKbps: number | null = null;
     let sampleRate: number | null = null;
@@ -300,13 +560,28 @@ export class LibraryScanner {
     try {
       const meta = await mm.parseFile(fileReal, { skipCovers: false });
       const common = meta.common;
+      const extTags = extractExtendedTags(meta);
       title = common.title?.trim() || title;
       artistName = common.artist?.trim() || common.artists?.[0]?.trim() || artistName;
       tagArtists = common.artists ?? null;
       rawAlbumArtist = common.albumartist?.trim() || null;
       rawAlbumTitle = common.album?.trim() || rawAlbumTitle;
-      year = common.year ?? null;
-      genre = common.genre?.[0]?.trim() ?? null;
+      year = common.year ?? year;
+      if (extTags.genres.length > 0) {
+        genres = extTags.genres;
+        genre = extTags.primaryGenre;
+        genresJson = extTags.genresJson;
+      }
+      bpm = extTags.bpm ?? bpm;
+      musicalKey = extTags.musicalKey;
+      mood = extTags.mood;
+      language = extTags.language;
+      recordLabel = extTags.recordLabel;
+      originalYear = extTags.originalYear;
+      isrc = extTags.isrc ?? isrc;
+      mbRecordingId = extTags.mbRecordingId;
+      mbArtistId = extTags.mbArtistId;
+      replaygainDb = extTags.replaygainDb ?? replaygainDb;
       durationSec = meta.format.duration ?? 0;
       bitrateKbps = meta.format.bitrate ? Math.round(meta.format.bitrate / 1000) : null;
       sampleRate = meta.format.sampleRate ?? null;
@@ -348,6 +623,9 @@ export class LibraryScanner {
     const insertArtistStmt = this.db.prepare(
       'INSERT INTO artists (id, name, norm_name, updated_at) VALUES (?, ?, ?, ?)'
     );
+    const updateArtistMbidStmt = this.db.prepare(
+      'UPDATE artists SET mb_artist_id = COALESCE(mb_artist_id, ?) WHERE id = ?'
+    );
     const findAlbumStmt = this.db.prepare('SELECT id, cover_hash, year FROM albums WHERE norm_key = ?');
     const updateAlbumStmt = this.db.prepare(
       'UPDATE albums SET cover_hash = ?, year = ?, updated_at = ? WHERE id = ?'
@@ -355,6 +633,31 @@ export class LibraryScanner {
     const insertAlbumStmt = this.db.prepare(
       'INSERT INTO albums (id, title, norm_key, album_artist, year, cover_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
     );
+    const deleteId3TagsStmt = this.db.prepare(
+      "DELETE FROM track_tags WHERE track_id = ? AND source = 'id3_tag'"
+    );
+    const upsertId3TagStmt = this.db.prepare(`
+      INSERT OR REPLACE INTO track_tags (track_id, tag, weight, source, updated_at)
+      VALUES (?, ?, ?, 'id3_tag', ?)
+    `);
+    const upsertTagFeaturesStmt = this.db.prepare(`
+      INSERT INTO track_audio_features (
+        track_id, lufs, lra, true_peak_db, bpm, musical_key,
+        energy, chill, tempo_bucket, mood_tags_json,
+        source, analyzed_at, file_mtime_ms
+      ) VALUES (?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, 'tags', ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET
+        bpm = excluded.bpm,
+        musical_key = excluded.musical_key,
+        energy = excluded.energy,
+        chill = excluded.chill,
+        tempo_bucket = excluded.tempo_bucket,
+        mood_tags_json = excluded.mood_tags_json,
+        source = 'tags',
+        analyzed_at = excluded.analyzed_at,
+        file_mtime_ms = excluded.file_mtime_ms
+      WHERE track_audio_features.source != 'ffmpeg_ebur128'
+    `);
 
     const tx = this.db.transaction(() => {
       const artistCredits = splitArtistCredits(artistName, tagArtists);
@@ -371,6 +674,9 @@ export class LibraryScanner {
         }
       }
       const primaryArtistId = artistIds[0]!;
+      if (mbArtistId) {
+        updateArtistMbidStmt.run(mbArtistId, primaryArtistId);
+      }
       const albumTitle = rawAlbumTitle || 'Unknown Album';
       const albumArtist = rawAlbumArtist || artistName;
       const normKey = `${normalizeKey(albumTitle)}::${normalizeKey(albumArtist)}`;
@@ -394,10 +700,12 @@ export class LibraryScanner {
         .prepare(`
           INSERT INTO tracks (
             id, root_id, rel_path, title, artist_id, artist_name, album_id, album_title,
-            track_number, disc_number, year, genre, duration_sec, bitrate_kbps, sample_rate,
+            track_number, disc_number, year, genre, genres_json, bpm, musical_key, mood,
+            language, record_label, original_year, isrc, mb_recording_id, mb_artist_id, replaygain_db,
+            duration_sec, bitrate_kbps, sample_rate,
             mime_type, file_size, mtime_ms, content_etag, cover_hash, is_available,
             created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
           ON CONFLICT(root_id, rel_path) DO UPDATE SET
             title = excluded.title,
             artist_id = excluded.artist_id,
@@ -408,6 +716,17 @@ export class LibraryScanner {
             disc_number = excluded.disc_number,
             year = excluded.year,
             genre = excluded.genre,
+            genres_json = excluded.genres_json,
+            bpm = excluded.bpm,
+            musical_key = excluded.musical_key,
+            mood = excluded.mood,
+            language = excluded.language,
+            record_label = excluded.record_label,
+            original_year = excluded.original_year,
+            isrc = excluded.isrc,
+            mb_recording_id = excluded.mb_recording_id,
+            mb_artist_id = excluded.mb_artist_id,
+            replaygain_db = excluded.replaygain_db,
             duration_sec = excluded.duration_sec,
             bitrate_kbps = excluded.bitrate_kbps,
             sample_rate = excluded.sample_rate,
@@ -432,6 +751,17 @@ export class LibraryScanner {
           discNo,
           year,
           genre,
+          genresJson,
+          bpm,
+          musicalKey,
+          mood,
+          language,
+          recordLabel,
+          originalYear,
+          isrc,
+          mbRecordingId,
+          mbArtistId,
+          replaygainDb,
           durationSec,
           bitrateKbps,
           sampleRate,
@@ -450,6 +780,32 @@ export class LibraryScanner {
       );
       for (let i = 0; i < artistIds.length; i++) {
         insLink.run(trackId, artistIds[i], i);
+      }
+
+      deleteId3TagsStmt.run(trackId);
+      for (const entry of collectId3TrackTags(genres, mood)) {
+        upsertId3TagStmt.run(trackId, entry.tag, entry.weight, nowIso);
+      }
+
+      if (bpm !== null || replaygainDb !== null || Boolean(mood) || genres.length > 0) {
+        const derived = deriveAudioFeatures({
+          bpm,
+          replayGainDb: replaygainDb,
+          mood,
+          genres,
+          musicalKey,
+        });
+        upsertTagFeaturesStmt.run(
+          trackId,
+          bpm,
+          musicalKey,
+          derived.energy,
+          derived.chill,
+          derived.tempoBucket,
+          JSON.stringify(derived.moodTags),
+          nowIso,
+          mtimeMs
+        );
       }
     });
     tx();
@@ -474,6 +830,9 @@ export class LibraryScanner {
     const insertArtistStmt = this.db.prepare(
       'INSERT INTO artists (id, name, norm_name, updated_at) VALUES (?, ?, ?, ?)'
     );
+    const updateArtistMbidStmt = this.db.prepare(
+      'UPDATE artists SET mb_artist_id = COALESCE(mb_artist_id, ?) WHERE id = ?'
+    );
     const findAlbumStmt = this.db.prepare('SELECT id, cover_hash, year FROM albums WHERE norm_key = ?');
     const updateAlbumStmt = this.db.prepare(
       'UPDATE albums SET cover_hash = ?, year = ?, updated_at = ? WHERE id = ?'
@@ -484,10 +843,12 @@ export class LibraryScanner {
     const upsertTrackStmt = this.db.prepare(`
       INSERT INTO tracks (
         id, root_id, rel_path, title, artist_id, artist_name, album_id, album_title,
-        track_number, disc_number, year, genre, duration_sec, bitrate_kbps, sample_rate,
+        track_number, disc_number, year, genre, genres_json, bpm, musical_key, mood,
+        language, record_label, original_year, isrc, mb_recording_id, mb_artist_id, replaygain_db,
+        duration_sec, bitrate_kbps, sample_rate,
         mime_type, file_size, mtime_ms, content_etag, cover_hash, is_available,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
       ON CONFLICT(root_id, rel_path) DO UPDATE SET
         title = excluded.title,
         artist_id = excluded.artist_id,
@@ -498,6 +859,17 @@ export class LibraryScanner {
         disc_number = excluded.disc_number,
         year = excluded.year,
         genre = excluded.genre,
+        genres_json = excluded.genres_json,
+        bpm = excluded.bpm,
+        musical_key = excluded.musical_key,
+        mood = excluded.mood,
+        language = excluded.language,
+        record_label = excluded.record_label,
+        original_year = excluded.original_year,
+        isrc = excluded.isrc,
+        mb_recording_id = excluded.mb_recording_id,
+        mb_artist_id = excluded.mb_artist_id,
+        replaygain_db = excluded.replaygain_db,
         duration_sec = excluded.duration_sec,
         bitrate_kbps = excluded.bitrate_kbps,
         sample_rate = excluded.sample_rate,
@@ -513,6 +885,31 @@ export class LibraryScanner {
     const insertTrackArtistStmt = this.db.prepare(
       'INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)'
     );
+    const deleteId3TagsStmt = this.db.prepare(
+      "DELETE FROM track_tags WHERE track_id = ? AND source = 'id3_tag'"
+    );
+    const upsertId3TagStmt = this.db.prepare(`
+      INSERT OR REPLACE INTO track_tags (track_id, tag, weight, source, updated_at)
+      VALUES (?, ?, ?, 'id3_tag', ?)
+    `);
+    const upsertTagFeaturesStmt = this.db.prepare(`
+      INSERT INTO track_audio_features (
+        track_id, lufs, lra, true_peak_db, bpm, musical_key,
+        energy, chill, tempo_bucket, mood_tags_json,
+        source, analyzed_at, file_mtime_ms
+      ) VALUES (?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, 'tags', ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET
+        bpm = excluded.bpm,
+        musical_key = excluded.musical_key,
+        energy = excluded.energy,
+        chill = excluded.chill,
+        tempo_bucket = excluded.tempo_bucket,
+        mood_tags_json = excluded.mood_tags_json,
+        source = 'tags',
+        analyzed_at = excluded.analyzed_at,
+        file_mtime_ms = excluded.file_mtime_ms
+      WHERE track_audio_features.source != 'ffmpeg_ebur128'
+    `);
     const markAvailableStmt = this.db.prepare(
       'UPDATE tracks SET is_available = 1, updated_at = ? WHERE id = ?'
     );
@@ -756,6 +1153,7 @@ export class LibraryScanner {
                 set.add(normalizeKey(artistName));
               }
 
+              const extTags = extractExtendedTags(meta);
               parsedEntries.push({
                 fullPath,
                 relPath,
@@ -769,7 +1167,19 @@ export class LibraryScanner {
                 rawAlbumTitle,
                 compilation: common.compilation === true,
                 year: common.year ?? null,
-                genre: common.genre?.[0]?.trim() ?? null,
+                genre: extTags.primaryGenre,
+                genres: extTags.genres,
+                genresJson: extTags.genresJson,
+                bpm: extTags.bpm,
+                musicalKey: extTags.musicalKey,
+                mood: extTags.mood,
+                language: extTags.language,
+                recordLabel: extTags.recordLabel,
+                originalYear: extTags.originalYear,
+                isrc: extTags.isrc,
+                mbRecordingId: extTags.mbRecordingId,
+                mbArtistId: extTags.mbArtistId,
+                replaygainDb: extTags.replaygainDb,
                 durationSec: meta.format.duration ?? 0,
                 bitrateKbps: meta.format.bitrate ? Math.round(meta.format.bitrate / 1000) : null,
                 sampleRate: meta.format.sampleRate ?? null,
@@ -803,6 +1213,9 @@ export class LibraryScanner {
                 const artistCredits = splitArtistCredits(item.artistName, item.tagArtists);
                 const artistIds = artistCredits.map((name) => getOrCreateArtist(name, nowIso));
                 const artistId = artistIds[0]!;
+                if (item.mbArtistId) {
+                  updateArtistMbidStmt.run(item.mbArtistId, artistId);
+                }
                 const albumId = getOrCreateAlbum(
                   albumTitle,
                   albumArtist,
@@ -826,6 +1239,17 @@ export class LibraryScanner {
                   item.discNo,
                   item.year,
                   item.genre,
+                  item.genresJson,
+                  item.bpm,
+                  item.musicalKey,
+                  item.mood,
+                  item.language,
+                  item.recordLabel,
+                  item.originalYear,
+                  item.isrc,
+                  item.mbRecordingId,
+                  item.mbArtistId,
+                  item.replaygainDb,
                   item.durationSec,
                   item.bitrateKbps,
                   item.sampleRate,
@@ -841,6 +1265,37 @@ export class LibraryScanner {
                 deleteTrackArtistsStmt.run(trackId);
                 for (let i = 0; i < artistIds.length; i++) {
                   insertTrackArtistStmt.run(trackId, artistIds[i], i);
+                }
+
+                deleteId3TagsStmt.run(trackId);
+                for (const entry of collectId3TrackTags(item.genres, item.mood)) {
+                  upsertId3TagStmt.run(trackId, entry.tag, entry.weight, nowIso);
+                }
+
+                if (
+                  item.bpm !== null ||
+                  item.replaygainDb !== null ||
+                  Boolean(item.mood) ||
+                  item.genres.length > 0
+                ) {
+                  const derived = deriveAudioFeatures({
+                    bpm: item.bpm,
+                    replayGainDb: item.replaygainDb,
+                    mood: item.mood,
+                    genres: item.genres,
+                    musicalKey: item.musicalKey,
+                  });
+                  upsertTagFeaturesStmt.run(
+                    trackId,
+                    item.bpm,
+                    item.musicalKey,
+                    derived.energy,
+                    derived.chill,
+                    derived.tempoBucket,
+                    JSON.stringify(derived.moodTags),
+                    nowIso,
+                    item.mtimeMs
+                  );
                 }
 
                 if (item.prev) updated++;

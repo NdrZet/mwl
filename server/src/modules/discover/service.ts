@@ -55,13 +55,21 @@ export interface LocalTrackMatch {
   sampleRate: number | null;
 }
 
-interface CachedTrackMetadata {
+export interface CachedTrackMetadata {
   title: string;
   artist: string;
   album: string;
   coverUrl: string | null;
   previewUrl: string | null;
   durationSec?: number;
+  genre?: string | null;
+  genres?: string[];
+  releaseYear?: number | null;
+  bpm?: number | null;
+  gain?: number | null;
+  rank?: number | null;
+  isrc?: string | null;
+  detailed?: boolean;
 }
 
 interface CachedStreamMetaFile {
@@ -77,8 +85,115 @@ interface CachedStreamMetaFile {
 }
 
 const TRACK_META_TTL_MS = 24 * 60 * 60 * 1000;
+const ALBUM_GENRES_TTL_MS = 24 * 60 * 60 * 1000;
 const STREAM_CACHE_META_SUFFIX = '.meta.json';
 const EXTERNAL_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+const HOST_MIN_INTERVAL_MS: Readonly<Record<string, number>> = {
+  'api.deezer.com': 115,
+  'itunes.apple.com': 300,
+};
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+function parseRetryAfterMs(header: string | null, minMs: number, maxMs: number): number | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number.parseFloat(trimmed);
+    if (Number.isFinite(sec) && sec >= 0) {
+      return Math.max(minMs, Math.min(maxMs, Math.round(sec * 1000)));
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta >= 0) {
+      return Math.max(minMs, Math.min(maxMs, delta));
+    }
+  }
+  return null;
+}
+
+class HostRateLimiter {
+  private readonly nextAllowedAt = new Map<string, number>();
+
+  constructor(private readonly isTestEnv: boolean) {}
+
+  private minIntervalFor(hostname: string): number {
+    if (this.isTestEnv) return 0;
+    return HOST_MIN_INTERVAL_MS[hostname.toLowerCase()] ?? 100;
+  }
+
+  async waitForSlot(hostname: string): Promise<void> {
+    const key = hostname.toLowerCase();
+    const minInterval = this.minIntervalFor(key);
+    if (minInterval <= 0) return;
+
+    const now = Date.now();
+    const scheduled = Math.max(now, this.nextAllowedAt.get(key) ?? now);
+    this.nextAllowedAt.set(key, scheduled + minInterval);
+    const delay = scheduled - now;
+    if (delay > 0) {
+      await sleepMs(delay);
+    }
+  }
+
+  penalize(hostname: string, delayMs: number): void {
+    if (delayMs <= 0) return;
+    const key = hostname.toLowerCase();
+    const target = Date.now() + delayMs;
+    const prev = this.nextAllowedAt.get(key) ?? 0;
+    if (target > prev) {
+      this.nextAllowedAt.set(key, target);
+    }
+  }
+}
+
+export function filterExternalTracksByFlacPolicy<
+  T extends Pick<ExternalTrackDto, 'isLossless' | 'losslessAvailable'>
+>(tracks: T[], requireFlac: boolean, losslessExternalAvailable: boolean): T[] {
+  if (!requireFlac) return tracks;
+  if (!losslessExternalAvailable) return [];
+  return tracks.filter((t) => t.losslessAvailable || t.isLossless);
+}
+
+function extractDeezerGenres(rawGenres: unknown): string[] {
+  if (!rawGenres || typeof rawGenres !== 'object') return [];
+  const data = (rawGenres as { data?: unknown }).data;
+  if (!Array.isArray(data)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of data) {
+    if (!item || typeof item !== 'object') continue;
+    const name = typeof (item as { name?: unknown }).name === 'string'
+      ? (item as { name: string }).name.trim()
+      : '';
+    if (!name) continue;
+    const norm = normalizeKey(name);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(name);
+  }
+  return out;
+}
+
+function parseDeezerBpm(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
+  return Math.round(Math.max(20, Math.min(300, raw)) * 10) / 10;
+}
+
+function parseDeezerGain(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  return Math.round(Math.max(-40, Math.min(40, raw)) * 100) / 100;
+}
 
 export type DiscoverProvider = 'deezer' | 'itunes';
 
@@ -432,6 +547,8 @@ export class DiscoverService {
   private readonly cancelledImportIds = new Set<string>();
   private readonly streamFlight = new SingleFlight<CachedExternalStream | null>();
   private readonly ingestFlight = new SingleFlight<string | null>();
+  private readonly jsonFlight = new SingleFlight<unknown>();
+  private readonly hostLimiter: HostRateLimiter;
   private binaryCache: { checkedAt: number; ytDlp: string | null; ffmpeg: string | null; ytDlpKey: string } | null = null;
   private readonly execFileFn: ExecFileRunner;
   private readonly injectedLosslessProvider?: LosslessProviderAdapter | null;
@@ -445,6 +562,7 @@ export class DiscoverService {
   ) {
     this.execFileFn = execFileFn ?? ((file, args, options) => execFileAsync(file, args, options));
     this.injectedLosslessProvider = losslessProvider;
+    this.hostLimiter = new HostRateLimiter(config.nodeEnv === 'test');
     // Mark stale queued/running import jobs as failed on startup.
     const nowIso = new Date().toISOString();
     this.db
@@ -475,6 +593,22 @@ export class DiscoverService {
 
   isLosslessConfigured(): boolean {
     return this.getLosslessProvider() !== null;
+  }
+
+  filterTracksByFlacPolicy(
+    tracks: ExternalTrackDto[],
+    opts?: { requireFlac?: boolean }
+  ): ExternalTrackDto[] {
+    const settings = getServerSettings(this.db, this.config);
+    const requireFlac = opts?.requireFlac ?? settings.flacOnlySearch;
+    return filterExternalTracksByFlacPolicy(tracks, requireFlac, this.isLosslessConfigured());
+  }
+
+  pruneExpiredCache(): number {
+    const info = this.db
+      .prepare('DELETE FROM external_cache WHERE expires_at <= ?')
+      .run(new Date().toISOString());
+    return info.changes;
   }
 
   private getCache<T>(key: string): T | null {
@@ -599,7 +733,41 @@ export class DiscoverService {
   ): void {
     if (!meta.title || !meta.artist) return;
     const key = `discover:track:${provider}:${externalId}`;
-    this.setCache(key, meta, TRACK_META_TTL_MS);
+    const existing = this.getCache<CachedTrackMetadata>(key);
+    const merged: CachedTrackMetadata = existing
+      ? {
+          title: meta.title || existing.title,
+          artist: meta.artist || existing.artist,
+          album: meta.album || existing.album,
+          coverUrl: meta.coverUrl ?? existing.coverUrl ?? null,
+          previewUrl: meta.previewUrl ?? existing.previewUrl ?? null,
+          durationSec: meta.durationSec ?? existing.durationSec,
+          genre: meta.genre ?? existing.genre ?? null,
+          genres:
+            meta.genres && meta.genres.length > 0
+              ? meta.genres
+              : existing.genres && existing.genres.length > 0
+                ? existing.genres
+                : meta.genre
+                  ? [meta.genre]
+                  : undefined,
+          releaseYear: meta.releaseYear ?? existing.releaseYear ?? null,
+          bpm: meta.bpm ?? existing.bpm ?? null,
+          gain: meta.gain ?? existing.gain ?? null,
+          rank: meta.rank ?? existing.rank ?? null,
+          isrc: meta.isrc ?? existing.isrc ?? null,
+          detailed: Boolean(meta.detailed || existing.detailed),
+        }
+      : {
+          ...meta,
+          genres:
+            meta.genres && meta.genres.length > 0
+              ? meta.genres
+              : meta.genre
+                ? [meta.genre]
+                : undefined,
+        };
+    this.setCache(key, merged, TRACK_META_TTL_MS);
   }
 
   private cacheTrackListMetadata(tracks: RawExternalTrack[]): void {
@@ -611,21 +779,86 @@ export class DiscoverService {
         coverUrl: unwrapCoverUrl(t.coverUrl),
         previewUrl: null,
         durationSec: t.durationSec > 0 ? t.durationSec : undefined,
+        genre: t.genre ?? null,
+        releaseYear: t.releaseYear ?? null,
       });
     }
   }
 
   private async fetchJson<T>(url: string): Promise<T | null> {
+    const settings = getServerSettings(this.db, this.config);
+    if (!settings.discoverEnabled) {
+      return null;
+    }
+
+    let hostname: string;
     try {
-      const res = await fetch(url, {
-        headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
-        signal: AbortSignal.timeout(this.config.upstreamTimeoutMs),
-      });
-      if (!res.ok) return null;
-      return (await res.json()) as T;
+      hostname = new URL(url).hostname.toLowerCase();
     } catch {
       return null;
     }
+
+    const result = await this.jsonFlight.run(url, async () => {
+      const isTest = this.config.nodeEnv === 'test';
+      const maxRetries = 2;
+      const baseBackoffMs = isTest ? 5 : 350;
+      const maxBackoffMs = isTest ? 35 : 5000;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        await this.hostLimiter.waitForSlot(hostname);
+        try {
+          const res = await fetch(url, {
+            headers: { 'User-Agent': 'MWL-Streaming-Server/2.0' },
+            signal: AbortSignal.timeout(this.config.upstreamTimeoutMs),
+          });
+          if (res.status === 429 || res.status === 503) {
+            if (attempt < maxRetries) {
+              const retryAfter = parseRetryAfterMs(
+                res.headers.get('retry-after'),
+                baseBackoffMs,
+                maxBackoffMs
+              );
+              const expDelay = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, attempt));
+              const jitter = isTest ? 0 : Math.floor(Math.random() * 120);
+              const delayMs = retryAfter ?? expDelay + jitter;
+              this.hostLimiter.penalize(hostname, delayMs);
+              await sleepMs(delayMs);
+              continue;
+            }
+            return null;
+          }
+          if (!res.ok) return null;
+          return (await res.json()) as unknown;
+        } catch {
+          if (attempt < maxRetries) {
+            const delayMs = Math.min(maxBackoffMs, baseBackoffMs * Math.pow(2, attempt));
+            await sleepMs(delayMs);
+            continue;
+          }
+          return null;
+        }
+      }
+      return null;
+    });
+
+    return result as T | null;
+  }
+
+  private async fetchDeezerAlbumGenres(albumId: string): Promise<string[]> {
+    if (!EXTERNAL_ID_RE.test(albumId)) return [];
+    const cacheKey = `discover:album-genres:deezer:${albumId}`;
+    const cached = this.getCache<string[]>(cacheKey);
+    if (cached) return cached;
+
+    const al = await this.fetchJson<Record<string, unknown>>(
+      `https://api.deezer.com/album/${encodeURIComponent(albumId)}`
+    );
+    if (!al || al.error) return [];
+    const genres = extractDeezerGenres(al.genres);
+    if (genres.length > 0) {
+      this.setCache(cacheKey, genres, ALBUM_GENRES_TTL_MS);
+    }
+    return genres;
   }
 
   private decorateTracks(
@@ -679,7 +912,10 @@ export class DiscoverService {
     });
   }
 
-  private mapDeezerTrack(item: Record<string, unknown>): RawExternalTrack | null {
+  private mapDeezerTrack(
+    item: Record<string, unknown>,
+    extra?: { genre?: string | null; releaseYear?: number | null }
+  ): RawExternalTrack | null {
     const id = item.id !== undefined ? String(item.id) : '';
     const title = typeof item.title === 'string' ? item.title.trim() : '';
     const artistObj = (item.artist ?? {}) as Record<string, unknown>;
@@ -692,6 +928,13 @@ export class DiscoverService {
       (albumObj.cover_big as string | undefined) ??
       (albumObj.cover_medium as string | undefined) ??
       (artistObj.picture_big as string | undefined);
+    const albumGenres = extractDeezerGenres(albumObj.genres);
+    const releaseYear =
+      extractYear(typeof item.release_date === 'string' ? item.release_date : null) ??
+      extractYear(typeof albumObj.release_date === 'string' ? albumObj.release_date : null) ??
+      extra?.releaseYear ??
+      null;
+    const genre = extra?.genre ?? albumGenres[0] ?? null;
     return {
       isExternal: true,
       externalId: id,
@@ -705,8 +948,8 @@ export class DiscoverService {
       coverUrl: wrapCoverUrl(rawCover),
       isPreview: true,
       streamUrl: `/api/v1/discover/stream/deezer/${encodeURIComponent(id)}`,
-      releaseYear: extractYear(typeof item.release_date === 'string' ? item.release_date : null),
-      genre: null,
+      releaseYear,
+      genre,
       explicit: Boolean(item.explicit_lyrics),
     };
   }
@@ -1133,13 +1376,20 @@ export class DiscoverService {
 
   async resolveTrackMetadata(
     provider: DiscoverProvider,
-    externalId: string
+    externalId: string,
+    opts?: { enrichIfPartial?: boolean }
   ): Promise<CachedTrackMetadata | null> {
     if (!EXTERNAL_ID_RE.test(externalId)) return null;
     const cacheKey = `discover:track:${provider}:${externalId}`;
     const cached = this.getCache<CachedTrackMetadata>(cacheKey);
+    const settings = getServerSettings(this.db, this.config);
+
     if (cached && cached.title && cached.artist) {
-      return cached;
+      if (!opts?.enrichIfPartial || cached.detailed || !settings.discoverEnabled) {
+        return cached;
+      }
+    } else if (!settings.discoverEnabled) {
+      return null;
     }
 
     if (provider === 'deezer') {
@@ -1147,18 +1397,61 @@ export class DiscoverService {
         title?: string;
         duration?: number;
         preview?: string;
+        release_date?: string;
+        bpm?: number;
+        gain?: number;
+        rank?: number;
+        isrc?: string;
         artist?: { name?: string };
-        album?: { title?: string; cover_xl?: string; cover_big?: string };
+        album?: { id?: number | string; title?: string; cover_xl?: string; cover_big?: string; release_date?: string };
         error?: unknown;
       }>(`https://api.deezer.com/track/${encodeURIComponent(externalId)}`);
-      if (!data || data.error || !data.title || !data.artist?.name) return null;
+      if (!data || data.error || !data.title || !data.artist?.name) {
+        return cached ?? null;
+      }
+
+      let genres = cached?.genres ? [...cached.genres] : [];
+      if (genres.length === 0 && data.album?.id !== undefined) {
+        genres = await this.fetchDeezerAlbumGenres(String(data.album.id));
+      }
+      const primaryGenre = genres[0] ?? cached?.genre ?? null;
+      const releaseYear =
+        extractYear(data.release_date) ??
+        extractYear(data.album?.release_date) ??
+        cached?.releaseYear ??
+        null;
+      const bpm = parseDeezerBpm(data.bpm) ?? cached?.bpm ?? null;
+      const gain = parseDeezerGain(data.gain) ?? cached?.gain ?? null;
+      const rank =
+        typeof data.rank === 'number' && Number.isFinite(data.rank)
+          ? data.rank
+          : cached?.rank ?? null;
+      const isrc =
+        typeof data.isrc === 'string' && data.isrc.trim()
+          ? data.isrc.trim().toUpperCase()
+          : cached?.isrc ?? null;
+
       const meta: CachedTrackMetadata = {
         title: data.title.trim(),
         artist: data.artist.name.trim(),
-        album: data.album?.title?.trim() ?? '',
-        coverUrl: data.album?.cover_xl ?? data.album?.cover_big ?? null,
-        previewUrl: typeof data.preview === 'string' && data.preview.trim() ? data.preview.trim() : null,
-        durationSec: typeof data.duration === 'number' && Number.isFinite(data.duration) ? data.duration : undefined,
+        album: data.album?.title?.trim() ?? cached?.album ?? '',
+        coverUrl: data.album?.cover_xl ?? data.album?.cover_big ?? cached?.coverUrl ?? null,
+        previewUrl:
+          typeof data.preview === 'string' && data.preview.trim()
+            ? data.preview.trim()
+            : cached?.previewUrl ?? null,
+        durationSec:
+          typeof data.duration === 'number' && Number.isFinite(data.duration)
+            ? data.duration
+            : cached?.durationSec,
+        genre: primaryGenre,
+        genres: genres.length > 0 ? genres : undefined,
+        releaseYear,
+        bpm,
+        gain,
+        rank,
+        isrc,
+        detailed: true,
       };
       this.cacheTrackMetadata(provider, externalId, meta);
       return meta;
@@ -1171,16 +1464,36 @@ export class DiscoverService {
         collectionName?: string;
         artworkUrl100?: string;
         previewUrl?: string;
+        primaryGenreName?: string;
+        releaseDate?: string;
+        trackTimeMillis?: number;
       }>;
     }>(`https://itunes.apple.com/lookup?id=${encodeURIComponent(externalId)}`);
     const hit = data?.results?.[0];
-    if (!hit?.trackName || !hit?.artistName) return null;
+    if (!hit?.trackName || !hit?.artistName) return cached ?? null;
+    const genre =
+      typeof hit.primaryGenreName === 'string' && hit.primaryGenreName.trim()
+        ? hit.primaryGenreName.trim()
+        : cached?.genre ?? null;
+    const releaseYear = extractYear(hit.releaseDate) ?? cached?.releaseYear ?? null;
+    const durationSec =
+      typeof hit.trackTimeMillis === 'number' && Number.isFinite(hit.trackTimeMillis)
+        ? Math.round(hit.trackTimeMillis / 1000)
+        : cached?.durationSec;
     const meta: CachedTrackMetadata = {
       title: hit.trackName.trim(),
       artist: hit.artistName.trim(),
-      album: hit.collectionName?.trim() ?? '',
-      coverUrl: upgradeItunesArtwork(hit.artworkUrl100),
-      previewUrl: typeof hit.previewUrl === 'string' && hit.previewUrl.trim() ? hit.previewUrl.trim() : null,
+      album: hit.collectionName?.trim() ?? cached?.album ?? '',
+      coverUrl: upgradeItunesArtwork(hit.artworkUrl100) ?? cached?.coverUrl ?? null,
+      previewUrl:
+        typeof hit.previewUrl === 'string' && hit.previewUrl.trim()
+          ? hit.previewUrl.trim()
+          : cached?.previewUrl ?? null,
+      durationSec,
+      genre,
+      genres: genre ? [genre] : cached?.genres,
+      releaseYear,
+      detailed: true,
     };
     this.cacheTrackMetadata(provider, externalId, meta);
     return meta;
@@ -1431,21 +1744,49 @@ export class DiscoverService {
           (al.cover_big as string | undefined) ??
           (al.cover_medium as string | undefined)
       );
+      const albumGenres = extractDeezerGenres(al.genres);
+      if (albumGenres.length > 0) {
+        this.setCache(`discover:album-genres:deezer:${externalId}`, albumGenres, ALBUM_GENRES_TTL_MS);
+      }
+      const albumYear = extractYear(typeof al.release_date === 'string' ? al.release_date : null);
       const tracksWrap = (al.tracks ?? {}) as { data?: Array<Record<string, unknown>> };
       const rawTracks = (tracksWrap.data ?? [])
         .map((t) =>
-          this.mapDeezerTrack({
-            ...t,
-            album: {
-              title: al.title,
-              cover_xl: al.cover_xl,
-              cover_big: al.cover_big,
-              cover_medium: al.cover_medium,
+          this.mapDeezerTrack(
+            {
+              ...t,
+              album: {
+                title: al.title,
+                cover_xl: al.cover_xl,
+                cover_big: al.cover_big,
+                cover_medium: al.cover_medium,
+                release_date: al.release_date,
+                genres: al.genres,
+              },
             },
-          })
+            { genre: albumGenres[0] ?? null, releaseYear: albumYear }
+          )
         )
         .filter((x): x is RawExternalTrack => x !== null);
-      this.cacheTrackListMetadata(rawTracks);
+      for (const rawItem of tracksWrap.data ?? []) {
+        const mapped = rawTracks.find((rt) => rt.externalId === String(rawItem.id ?? ''));
+        if (!mapped) continue;
+        this.cacheTrackMetadata('deezer', mapped.externalId, {
+          title: mapped.title,
+          artist: mapped.artistName,
+          album: mapped.albumTitle,
+          coverUrl: unwrapCoverUrl(mapped.coverUrl),
+          previewUrl: typeof rawItem.preview === 'string' && rawItem.preview.trim() ? rawItem.preview.trim() : null,
+          durationSec: mapped.durationSec > 0 ? mapped.durationSec : undefined,
+          genre: albumGenres[0] ?? null,
+          genres: albumGenres.length > 0 ? albumGenres : undefined,
+          releaseYear: mapped.releaseYear,
+          bpm: parseDeezerBpm(rawItem.bpm),
+          gain: parseDeezerGain(rawItem.gain),
+          rank: typeof rawItem.rank === 'number' && Number.isFinite(rawItem.rank) ? rawItem.rank : null,
+          isrc: typeof rawItem.isrc === 'string' && rawItem.isrc.trim() ? rawItem.isrc.trim().toUpperCase() : null,
+        });
+      }
       const tracks = this.decorateTracks(rawTracks, caps.canImport, caps.canFullStream, caps.losslessExternalAvailable);
       return {
         id: `ext:deezer:${externalId}`,
@@ -1455,7 +1796,9 @@ export class DiscoverService {
         title: al.title,
         albumArtist: artistName,
         albumArtistId: artistObj.id !== undefined ? `ext:deezer:${String(artistObj.id)}` : null,
-        year: extractYear(typeof al.release_date === 'string' ? al.release_date : null),
+        year: albumYear,
+        genre: albumGenres[0] ?? null,
+        genres: albumGenres,
         coverHash: null,
         coverUrl,
         trackCount: tracks.length,
@@ -1806,13 +2149,21 @@ export class DiscoverService {
     externalId: string
   ): Promise<{ audioUrl: string; coverUrl: string | null; title: string; artist: string; album: string; kind: 'full' | 'preview' } | null> {
     if (!EXTERNAL_ID_RE.test(externalId)) return null;
+    const settings = getServerSettings(this.db, this.config);
+    if (!settings.discoverEnabled) return null;
 
     if (provider === 'deezer') {
       const data = await this.fetchJson<{
         title?: string;
+        duration?: number;
         preview?: string;
+        release_date?: string;
+        bpm?: number;
+        gain?: number;
+        rank?: number;
+        isrc?: string;
         artist?: { name?: string };
-        album?: { title?: string; cover_xl?: string; cover_big?: string };
+        album?: { id?: number | string; title?: string; cover_xl?: string; cover_big?: string; release_date?: string };
         error?: unknown;
       }>(`https://api.deezer.com/track/${encodeURIComponent(externalId)}`);
       if (!data || data.error || !data.preview) return null;
@@ -1830,6 +2181,12 @@ export class DiscoverService {
         album: result.album,
         coverUrl: result.coverUrl,
         previewUrl: result.audioUrl,
+        durationSec: typeof data.duration === 'number' && Number.isFinite(data.duration) ? data.duration : undefined,
+        releaseYear: extractYear(data.release_date) ?? extractYear(data.album?.release_date),
+        bpm: parseDeezerBpm(data.bpm),
+        gain: parseDeezerGain(data.gain),
+        rank: typeof data.rank === 'number' && Number.isFinite(data.rank) ? data.rank : null,
+        isrc: typeof data.isrc === 'string' && data.isrc.trim() ? data.isrc.trim().toUpperCase() : null,
       });
       return result;
     }
@@ -1841,6 +2198,9 @@ export class DiscoverService {
         collectionName?: string;
         artworkUrl100?: string;
         previewUrl?: string;
+        primaryGenreName?: string;
+        releaseDate?: string;
+        trackTimeMillis?: number;
       }>;
     }>(`https://itunes.apple.com/lookup?id=${encodeURIComponent(externalId)}`);
     const hit = data?.results?.[0];
@@ -1853,12 +2213,23 @@ export class DiscoverService {
       album: hit.collectionName ?? '',
       kind: 'preview' as const,
     };
+    const itunesGenre =
+      typeof hit.primaryGenreName === 'string' && hit.primaryGenreName.trim()
+        ? hit.primaryGenreName.trim()
+        : null;
     this.cacheTrackMetadata(provider, externalId, {
       title: result.title,
       artist: result.artist,
       album: result.album,
       coverUrl: result.coverUrl,
       previewUrl: result.audioUrl,
+      durationSec:
+        typeof hit.trackTimeMillis === 'number' && Number.isFinite(hit.trackTimeMillis)
+          ? Math.round(hit.trackTimeMillis / 1000)
+          : undefined,
+      genre: itunesGenre,
+      genres: itunesGenre ? [itunesGenre] : undefined,
+      releaseYear: extractYear(hit.releaseDate),
     });
     return result;
   }
@@ -1885,6 +2256,11 @@ export class DiscoverService {
       }
     } catch {
       // Cache miss; fetch below.
+    }
+
+    const settings = getServerSettings(this.db, this.config);
+    if (!settings.discoverEnabled) {
+      throw new Error('DISCOVER_DISABLED');
     }
 
     const res = await safeAllowlistedFetch(validated.toString(), 'image', {
@@ -1915,7 +2291,14 @@ export class DiscoverService {
   private async writeRetaggedCopy(
     sourcePath: string,
     destPath: string,
-    meta: { title: string; artist: string; album?: string; coverUrl?: string | null },
+    meta: {
+      title: string;
+      artist: string;
+      album?: string;
+      coverUrl?: string | null;
+      genre?: string | null;
+      releaseYear?: number | null;
+    },
     ffmpeg: string | null
   ): Promise<void> {
     const ext = path.extname(destPath) || '.m4a';
@@ -1956,6 +2339,10 @@ export class DiscoverService {
           }
           ffArgs.push('-metadata', `title=${meta.title}`, '-metadata', `artist=${meta.artist}`);
           if (meta.album) ffArgs.push('-metadata', `album=${meta.album}`);
+          if (meta.genre) ffArgs.push('-metadata', `genre=${meta.genre}`);
+          if (meta.releaseYear && Number.isFinite(meta.releaseYear)) {
+            ffArgs.push('-metadata', `date=${Math.trunc(meta.releaseYear)}`);
+          }
           ffArgs.push(tmpOut);
           await this.execFileFn(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
           const stat = await fs.promises.stat(tmpOut);
@@ -1996,7 +2383,14 @@ export class DiscoverService {
     provider: DiscoverProvider,
     externalId: string,
     stream: CachedExternalStream,
-    metaHint?: { title?: string; artist?: string; album?: string; coverUrl?: string },
+    metaHint?: {
+      title?: string;
+      artist?: string;
+      album?: string;
+      coverUrl?: string;
+      genre?: string | null;
+      releaseYear?: number | null;
+    },
     existingJobId?: string
   ): Promise<string | null> {
     const flightKey = `${provider}:${externalId}`;
@@ -2027,11 +2421,17 @@ export class DiscoverService {
         return null;
       }
 
-      let meta = await this.resolveTrackMetadata(provider, externalId);
+      const meta = await this.resolveTrackMetadata(provider, externalId, { enrichIfPartial: true });
       const title = metaHint?.title?.trim() || meta?.title || externalId;
       const artist = metaHint?.artist?.trim() || meta?.artist || 'Unknown Artist';
       const album = metaHint?.album?.trim() || meta?.album || '';
       const coverUrl = metaHint?.coverUrl || meta?.coverUrl || null;
+      const genre = metaHint?.genre?.trim() || meta?.genre || null;
+      const genres = meta?.genres && meta.genres.length > 0 ? meta.genres : genre ? [genre] : undefined;
+      const releaseYear = metaHint?.releaseYear ?? meta?.releaseYear ?? null;
+      const bpm = meta?.bpm ?? null;
+      const replaygainDb = meta?.gain ?? null;
+      const isrc = meta?.isrc ?? null;
 
       let jobId = existingJobId;
       if (!jobId) {
@@ -2081,13 +2481,24 @@ export class DiscoverService {
         }
 
         const { ffmpeg } = await this.detectBinaries();
-        await this.writeRetaggedCopy(stream.filePath, finalPath, { title, artist, album, coverUrl }, ffmpeg);
+        await this.writeRetaggedCopy(
+          stream.filePath,
+          finalPath,
+          { title, artist, album, coverUrl, genre, releaseYear },
+          ffmpeg
+        );
 
         this.updateImportJob(jobId, { progress: 0.85 });
         const trackId = await this.scanner.indexSingleFile(importRoot.id, finalPath, {
           title,
           artist,
           album: album || undefined,
+          genre,
+          genres,
+          year: releaseYear,
+          bpm,
+          replaygainDb,
+          isrc,
         });
         if (!trackId) {
           throw new Error('Failed to index persisted audio file');
@@ -2225,6 +2636,8 @@ export class DiscoverService {
       artist: string;
       album?: string;
       coverUrl?: string;
+      genre?: string;
+      releaseYear?: number;
       allowPreviewFallback?: boolean;
     }
   ): ImportJobRow {
@@ -2322,6 +2735,8 @@ export class DiscoverService {
       artist: string;
       album?: string;
       coverUrl?: string;
+      genre?: string;
+      releaseYear?: number;
       allowPreviewFallback?: boolean;
     }
   ): Promise<void> {
@@ -2340,6 +2755,14 @@ export class DiscoverService {
       }
 
       const settings = getServerSettings(this.db, this.config);
+      if (!settings.discoverEnabled) {
+        this.updateImportJob(jobId, {
+          status: 'failed',
+          error: 'External discovery is disabled in server settings.',
+          finishedAt: new Date().toISOString(),
+        });
+        return;
+      }
       const importRoot = resolveImportRoot(this.db, this.config);
       if (!importRoot) {
         this.updateImportJob(jobId, {
@@ -2367,6 +2790,23 @@ export class DiscoverService {
         );
         return;
       }
+
+      const enrichedMeta = await this.resolveTrackMetadata(payload.provider, payload.externalId, {
+        enrichIfPartial: true,
+      });
+      const resolvedAlbum = payload.album?.trim() || enrichedMeta?.album || undefined;
+      const resolvedCoverUrl = payload.coverUrl || enrichedMeta?.coverUrl || null;
+      const resolvedGenre = payload.genre?.trim() || enrichedMeta?.genre || null;
+      const resolvedGenres =
+        enrichedMeta?.genres && enrichedMeta.genres.length > 0
+          ? enrichedMeta.genres
+          : resolvedGenre
+            ? [resolvedGenre]
+            : undefined;
+      const resolvedYear = payload.releaseYear ?? enrichedMeta?.releaseYear ?? null;
+      const resolvedBpm = enrichedMeta?.bpm ?? null;
+      const resolvedGain = enrichedMeta?.gain ?? null;
+      const resolvedIsrc = enrichedMeta?.isrc ?? null;
 
       const rootReal = await fs.promises.realpath(importRoot.path);
       const safeArtist = sanitizePathSegment(payload.artist, 'Unknown Artist', 80);
@@ -2409,7 +2849,7 @@ export class DiscoverService {
         if (finalPath && ffmpeg) {
           try {
             let coverFile: string | null = null;
-            const rawCoverUrl = unwrapCoverUrl(payload.coverUrl);
+            const rawCoverUrl = unwrapCoverUrl(resolvedCoverUrl);
             if (rawCoverUrl) {
               try {
                 const cachedCover = await this.fetchAndCacheCover(rawCoverUrl);
@@ -2441,8 +2881,14 @@ export class DiscoverService {
               ffArgs.push('-c:a', 'copy');
             }
             ffArgs.push('-metadata', `title=${payload.title}`, '-metadata', `artist=${payload.artist}`);
-            if (payload.album) {
-              ffArgs.push('-metadata', `album=${payload.album}`);
+            if (resolvedAlbum) {
+              ffArgs.push('-metadata', `album=${resolvedAlbum}`);
+            }
+            if (resolvedGenre) {
+              ffArgs.push('-metadata', `genre=${resolvedGenre}`);
+            }
+            if (resolvedYear && Number.isFinite(resolvedYear)) {
+              ffArgs.push('-metadata', `date=${Math.trunc(resolvedYear)}`);
             }
             ffArgs.push(retaggedTmp);
             await this.execFileFn(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
@@ -2522,8 +2968,14 @@ export class DiscoverService {
               '-metadata',
               `artist=${payload.artist}`,
             ];
-            if (payload.album || resolved.album) {
-              ffArgs.push('-metadata', `album=${payload.album || resolved.album}`);
+            if (resolvedAlbum || resolved.album) {
+              ffArgs.push('-metadata', `album=${resolvedAlbum || resolved.album}`);
+            }
+            if (resolvedGenre) {
+              ffArgs.push('-metadata', `genre=${resolvedGenre}`);
+            }
+            if (resolvedYear && Number.isFinite(resolvedYear)) {
+              ffArgs.push('-metadata', `date=${Math.trunc(resolvedYear)}`);
             }
             ffArgs.push(destPath);
             await this.execFileFn(ffmpeg, ffArgs, { timeout: 30_000, windowsHide: true });
@@ -2566,7 +3018,13 @@ export class DiscoverService {
       const trackId = await this.scanner.indexSingleFile(importRoot.id, finalPath, {
         title: mode === 'preview' ? `${payload.title} (Preview)` : payload.title,
         artist: payload.artist,
-        album: payload.album,
+        album: resolvedAlbum,
+        genre: resolvedGenre,
+        genres: resolvedGenres,
+        year: resolvedYear,
+        bpm: resolvedBpm,
+        replaygainDb: resolvedGain,
+        isrc: resolvedIsrc,
       });
 
       if (trackId && mode === 'full') {

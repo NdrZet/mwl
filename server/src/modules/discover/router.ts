@@ -29,12 +29,16 @@ const searchQuerySchema = z.object({
 
 const trendingQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(50).default(20),
+  quality: z.enum(['any', 'flac']).optional(),
+  flacOnly: z.enum(['0', '1', 'true', 'false']).optional(),
 });
 
 const relatedQuerySchema = z.object({
   artist: z.string().trim().max(120).default(''),
   track: z.string().trim().max(120).default(''),
   limit: z.coerce.number().int().min(1).max(50).default(20),
+  quality: z.enum(['any', 'flac']).optional(),
+  flacOnly: z.enum(['0', '1', 'true', 'false']).optional(),
 });
 
 const importBodySchema = z.object({
@@ -44,8 +48,20 @@ const importBodySchema = z.object({
   artist: z.string().trim().min(1).max(200),
   album: z.string().trim().max(200).optional(),
   coverUrl: z.string().max(1000).optional(),
+  genre: z.string().trim().max(120).optional(),
+  releaseYear: z.coerce.number().int().min(1900).max(2100).optional(),
   allowPreviewFallback: z.boolean().optional(),
 });
+
+function resolveRequireFlacFlag(
+  quality: unknown,
+  flacOnly: unknown,
+  defaultFlacOnly: boolean
+): boolean {
+  if (quality === 'flac' || flacOnly === '1' || flacOnly === 'true') return true;
+  if (quality === 'any' || flacOnly === '0' || flacOnly === 'false') return false;
+  return defaultFlacOnly;
+}
 
 function sanitizeAudioContentType(raw: string | null, provider: DiscoverProvider): string {
   const ct = (raw ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
@@ -85,18 +101,12 @@ export function createDiscoverRouter(
     asyncHandler(async (req, res) => {
       const q = searchQuerySchema.parse(req.query);
       const settings = getServerSettings(db, config);
-      const requireFlac =
-        q.quality === 'flac' || q.flacOnly === '1' || q.flacOnly === 'true'
-          ? true
-          : q.quality === 'any' || q.flacOnly === '0' || q.flacOnly === 'false'
-            ? false
-            : settings.flacOnlySearch;
+      const requireFlac = resolveRequireFlacFlag(q.quality, q.flacOnly, settings.flacOnlySearch);
       const losslessAvailable = discover.isLosslessConfigured();
       const raw = await discover.search(q.q, q.type, q.limit);
-      const tracks =
-        requireFlac && !losslessAvailable
-          ? []
-          : raw.tracks.map(formatExternalAsUnifiedTrack);
+      const tracks = discover
+        .filterTracksByFlacPolicy(raw.tracks, { requireFlac })
+        .map(formatExternalAsUnifiedTrack);
       res.json({
         tracks,
         artists: raw.artists,
@@ -114,7 +124,13 @@ export function createDiscoverRouter(
     discoverLimiter,
     asyncHandler(async (req, res) => {
       const q = trendingQuerySchema.parse(req.query);
-      res.json(await discover.trending(q.limit));
+      const settings = getServerSettings(db, config);
+      const requireFlac = resolveRequireFlacFlag(q.quality, q.flacOnly, settings.flacOnlySearch);
+      const raw = await discover.trending(q.limit);
+      res.json({
+        ...raw,
+        tracks: discover.filterTracksByFlacPolicy(raw.tracks, { requireFlac }),
+      });
     })
   );
 
@@ -123,7 +139,13 @@ export function createDiscoverRouter(
     discoverLimiter,
     asyncHandler(async (req, res) => {
       const q = relatedQuerySchema.parse(req.query);
-      res.json(await discover.related(q.artist, q.track, q.limit));
+      const settings = getServerSettings(db, config);
+      const requireFlac = resolveRequireFlacFlag(q.quality, q.flacOnly, settings.flacOnlySearch);
+      const raw = await discover.related(q.artist, q.track, q.limit);
+      res.json({
+        ...raw,
+        tracks: discover.filterTracksByFlacPolicy(raw.tracks, { requireFlac }),
+      });
     })
   );
 
@@ -143,12 +165,7 @@ export function createDiscoverRouter(
       const forcePreview = req.query.preview === '1';
       const optOutPersist = req.query.persist === '0';
       const settings = getServerSettings(db, config);
-      const requireFlac =
-        req.query.quality === 'flac' || req.query.flacOnly === '1' || req.query.flacOnly === 'true'
-          ? true
-          : req.query.quality === 'any' || req.query.flacOnly === '0' || req.query.flacOnly === 'false'
-            ? false
-            : settings.flacOnlySearch;
+      const requireFlac = resolveRequireFlacFlag(req.query.quality, req.query.flacOnly, settings.flacOnlySearch);
 
       // 1. Check if this external track already exists in the local library (link table or normalized title+artist).
       const localMatch = await discover.findLocalTrackForExternal(provider, externalId);
@@ -314,6 +331,9 @@ export function createDiscoverRouter(
         ) {
           throw Errors.forbidden(`Cover URL rejected by SSRF policy (${msg})`);
         }
+        if (msg === 'DISCOVER_DISABLED') {
+          throw Errors.serviceUnavailable('DISCOVER_DISABLED', 'External discovery is disabled');
+        }
         if (msg.startsWith('UPSTREAM_404')) {
           throw Errors.notFound('Cover image not found');
         }
@@ -365,6 +385,9 @@ export function createDiscoverRouter(
           msg === 'PRIVATE_IP_BLOCKED'
         ) {
           throw Errors.forbidden(`Cover URL rejected by SSRF policy (${msg})`);
+        }
+        if (msg === 'DISCOVER_DISABLED') {
+          throw Errors.serviceUnavailable('DISCOVER_DISABLED', 'External discovery is disabled');
         }
         if (msg.startsWith('UPSTREAM_404')) {
           throw Errors.notFound('Cover image not found');

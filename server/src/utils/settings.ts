@@ -1,6 +1,9 @@
 import { z } from 'zod';
 import { AppConfig } from '../config';
 import { SqliteDb } from '../db/client';
+import { REC_PRESETS, RecPresetName } from '../modules/recommendations/types';
+
+export { REC_PRESETS, type RecPresetName };
 
 export interface ServerSettings {
   discoverEnabled: boolean;
@@ -17,6 +20,20 @@ export interface ServerSettings {
   losslessProvider: 'none' | 'slskd';
   slskdUrl: string | null;
   slskdDownloadDir: string | null;
+  externalMetadataEnabled: boolean;
+  listenBrainzEnabled: boolean;
+  lastfmEnabled: boolean;
+  audioAnalysisEnabled: boolean;
+  recPreset: RecPresetName;
+  recExplorationWeight: number;
+  recDiversityStrength: number;
+  recCfWeight: number;
+  recContentWeight: number;
+  recGraphWeight: number;
+  recAudioWeight: number;
+  recCooldownHours: number;
+  recExternalSlotRatio: number;
+  recDailyMixCount: number;
 }
 
 export const serverSettingsPatchSchema = z.object({
@@ -64,10 +81,39 @@ export const serverSettingsPatchSchema = z.object({
     .refine((v) => !v.includes('\0') && !/[;&|`$<>]/.test(v), 'Invalid slskd download directory')
     .nullable()
     .optional(),
+  externalMetadataEnabled: z.boolean().optional(),
+  listenBrainzEnabled: z.boolean().optional(),
+  lastfmEnabled: z.boolean().optional(),
+  audioAnalysisEnabled: z.boolean().optional(),
+  recPreset: z.enum(['balanced', 'discovery', 'familiar', 'community']).optional(),
+  recExplorationWeight: z.coerce.number().finite().min(0).max(1).optional(),
+  recDiversityStrength: z.coerce.number().finite().min(0).max(1).optional(),
+  recCfWeight: z.coerce.number().finite().min(0).max(1).optional(),
+  recContentWeight: z.coerce.number().finite().min(0).max(1).optional(),
+  recGraphWeight: z.coerce.number().finite().min(0).max(1).optional(),
+  recAudioWeight: z.coerce.number().finite().min(0).max(1).optional(),
+  recCooldownHours: z.coerce.number().finite().min(0).max(168).optional(),
+  recExternalSlotRatio: z.coerce.number().finite().min(0).max(0.5).optional(),
+  recDailyMixCount: z.coerce.number().int().min(1).max(6).optional(),
 });
+
+const REC_PRESET_NAMES = new Set<RecPresetName>(['balanced', 'discovery', 'familiar', 'community']);
+
+function clampSettingNumber(
+  raw: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+  integer = false
+): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  const clamped = Math.max(min, Math.min(max, raw));
+  return integer ? Math.round(clamped) : clamped;
+}
 
 export function defaultServerSettings(config: AppConfig): ServerSettings {
   const slskdConfigured = Boolean(config.slskdUrl && config.slskdApiKey);
+  const balanced = REC_PRESETS.balanced;
   return {
     discoverEnabled: config.discoverEnabled,
     discoverDefaultProvider: 'deezer',
@@ -83,6 +129,20 @@ export function defaultServerSettings(config: AppConfig): ServerSettings {
     losslessProvider: slskdConfigured ? 'slskd' : 'none',
     slskdUrl: config.slskdUrl,
     slskdDownloadDir: config.slskdDownloadDir,
+    externalMetadataEnabled: config.externalMetadataEnabled,
+    listenBrainzEnabled: true,
+    lastfmEnabled: Boolean(config.lastfmApiKey),
+    audioAnalysisEnabled: config.audioAnalysisEnabled,
+    recPreset: 'balanced',
+    recExplorationWeight: balanced.recExplorationWeight,
+    recDiversityStrength: balanced.recDiversityStrength,
+    recCfWeight: balanced.recCfWeight,
+    recContentWeight: balanced.recContentWeight,
+    recGraphWeight: balanced.recGraphWeight,
+    recAudioWeight: balanced.recAudioWeight,
+    recCooldownHours: balanced.recCooldownHours,
+    recExternalSlotRatio: balanced.recExternalSlotRatio,
+    recDailyMixCount: 4,
   };
 }
 
@@ -156,6 +216,56 @@ export function getServerSettings(db: SqliteDb, config: AppConfig): ServerSettin
       map.get('slskdDownloadDir') === null || typeof map.get('slskdDownloadDir') === 'string'
         ? ((map.get('slskdDownloadDir') as string | null) || defaults.slskdDownloadDir)
         : defaults.slskdDownloadDir,
+    externalMetadataEnabled:
+      typeof map.get('externalMetadataEnabled') === 'boolean'
+        ? (map.get('externalMetadataEnabled') as boolean)
+        : defaults.externalMetadataEnabled,
+    listenBrainzEnabled:
+      typeof map.get('listenBrainzEnabled') === 'boolean'
+        ? (map.get('listenBrainzEnabled') as boolean)
+        : defaults.listenBrainzEnabled,
+    lastfmEnabled:
+      typeof map.get('lastfmEnabled') === 'boolean'
+        ? (map.get('lastfmEnabled') as boolean)
+        : defaults.lastfmEnabled,
+    audioAnalysisEnabled:
+      typeof map.get('audioAnalysisEnabled') === 'boolean'
+        ? (map.get('audioAnalysisEnabled') as boolean)
+        : defaults.audioAnalysisEnabled,
+    recPreset:
+      typeof map.get('recPreset') === 'string' && REC_PRESET_NAMES.has(map.get('recPreset') as RecPresetName)
+        ? (map.get('recPreset') as RecPresetName)
+        : defaults.recPreset,
+    recExplorationWeight: clampSettingNumber(
+      map.get('recExplorationWeight'),
+      0,
+      1,
+      defaults.recExplorationWeight
+    ),
+    recDiversityStrength: clampSettingNumber(
+      map.get('recDiversityStrength'),
+      0,
+      1,
+      defaults.recDiversityStrength
+    ),
+    recCfWeight: clampSettingNumber(map.get('recCfWeight'), 0, 1, defaults.recCfWeight),
+    recContentWeight: clampSettingNumber(map.get('recContentWeight'), 0, 1, defaults.recContentWeight),
+    recGraphWeight: clampSettingNumber(map.get('recGraphWeight'), 0, 1, defaults.recGraphWeight),
+    recAudioWeight: clampSettingNumber(map.get('recAudioWeight'), 0, 1, defaults.recAudioWeight),
+    recCooldownHours: clampSettingNumber(map.get('recCooldownHours'), 0, 168, defaults.recCooldownHours),
+    recExternalSlotRatio: clampSettingNumber(
+      map.get('recExternalSlotRatio'),
+      0,
+      0.5,
+      defaults.recExternalSlotRatio
+    ),
+    recDailyMixCount: clampSettingNumber(
+      map.get('recDailyMixCount'),
+      1,
+      6,
+      defaults.recDailyMixCount,
+      true
+    ),
   };
 }
 
@@ -171,8 +281,17 @@ export function updateServerSettings(
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `);
 
+  const effectivePatch: Record<string, unknown> = patch.recPreset
+    ? { ...REC_PRESETS[patch.recPreset] }
+    : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) {
+      effectivePatch[key] = value;
+    }
+  }
+
   const tx = db.transaction(() => {
-    for (const [key, value] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(effectivePatch)) {
       if (value === undefined) continue;
       upsert.run(key, JSON.stringify(value), now);
     }

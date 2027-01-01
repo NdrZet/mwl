@@ -1,6 +1,23 @@
 import path from 'path';
 import { z } from 'zod';
 
+function clampedIntEnv(defaultValue: number, min: number, max: number) {
+  return z
+    .union([z.string(), z.number(), z.undefined()])
+    .optional()
+    .transform((raw, ctx) => {
+      if (raw === undefined) return defaultValue;
+      const str = typeof raw === 'string' ? raw.trim() : String(raw);
+      if (str === '') return defaultValue;
+      const parsed = Number(str);
+      if (!Number.isFinite(parsed)) {
+        ctx.addIssue({ code: 'custom', message: `Expected a finite number, got "${str}"` });
+        return z.NEVER;
+      }
+      return Math.max(min, Math.min(max, Math.trunc(parsed)));
+    });
+}
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   HOST: z.string().min(1).default('127.0.0.1'),
@@ -29,6 +46,13 @@ const envSchema = z.object({
   SLSKD_URL: z.string().optional(),
   SLSKD_API_KEY: z.string().optional(),
   SLSKD_DOWNLOAD_DIR: z.string().optional(),
+  LASTFM_API_KEY: z.string().optional(),
+  MUSICBRAINZ_CONTACT: z.string().optional(),
+  EXTERNAL_METADATA_ENABLED: z.enum(['0', '1']).default('1'),
+  AUDIO_ANALYSIS_ENABLED: z.enum(['0', '1']).default('1'),
+  AUDIO_ANALYSIS_CONCURRENCY: clampedIntEnv(2, 1, 8),
+  REC_REBUILD_INTERVAL_MINUTES: clampedIntEnv(60, 0, 1440),
+  REC_HOME_CACHE_TTL_SEC: clampedIntEnv(300, 0, 3600),
 });
 
 export interface AppConfig {
@@ -60,6 +84,13 @@ export interface AppConfig {
   slskdUrl: string | null;
   slskdApiKey: string | null;
   slskdDownloadDir: string | null;
+  lastfmApiKey: string | null;
+  musicBrainzContact: string;
+  externalMetadataEnabled: boolean;
+  audioAnalysisEnabled: boolean;
+  audioAnalysisConcurrency: number;
+  recRebuildIntervalMinutes: number;
+  recHomeCacheTtlSec: number;
 }
 
 function parseTrustProxy(raw: string | undefined): boolean | number | string {
@@ -113,5 +144,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     slskdUrl: v.SLSKD_URL?.trim() || null,
     slskdApiKey: v.SLSKD_API_KEY?.trim() || null,
     slskdDownloadDir: v.SLSKD_DOWNLOAD_DIR?.trim() ? path.resolve(v.SLSKD_DOWNLOAD_DIR.trim()) : null,
+    lastfmApiKey: v.LASTFM_API_KEY?.trim() || null,
+    musicBrainzContact: v.MUSICBRAINZ_CONTACT?.trim() || 'MWL-Server/2.0 (self-hosted)',
+    externalMetadataEnabled: v.EXTERNAL_METADATA_ENABLED === '1',
+    audioAnalysisEnabled: v.AUDIO_ANALYSIS_ENABLED === '1',
+    audioAnalysisConcurrency: v.AUDIO_ANALYSIS_CONCURRENCY,
+    recRebuildIntervalMinutes: v.REC_REBUILD_INTERVAL_MINUTES,
+    recHomeCacheTtlSec: v.REC_HOME_CACHE_TTL_SEC,
   };
 }

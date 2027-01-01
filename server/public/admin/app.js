@@ -3,6 +3,7 @@
 
   const {
     el,
+    svgEl,
     icon,
     formatDuration,
     formatUptime,
@@ -19,10 +20,38 @@
     { id: 'dashboard', label: 'Dashboard', icon: 'dashboard', key: '1' },
     { id: 'library', label: 'Library & Tracks', icon: 'library', key: '2' },
     { id: 'discover', label: 'Discover & Imports', icon: 'discover', key: '3' },
-    { id: 'users', label: 'Users & Invites', icon: 'users', key: '4' },
-    { id: 'analytics', label: 'Analytics', icon: 'analytics', key: '5' },
-    { id: 'system', label: 'System & Logs', icon: 'system', key: '6' },
+    { id: 'recommendations', label: 'Recommendations', icon: 'recommendations', key: '4' },
+    { id: 'users', label: 'Users & Invites', icon: 'users', key: '5' },
+    { id: 'analytics', label: 'Analytics', icon: 'analytics', key: '6' },
+    { id: 'system', label: 'System & Logs', icon: 'system', key: '7' },
   ];
+
+  function renderNavIcon(name, size = 18) {
+    if (name === 'recommendations') {
+      const node = svgEl('svg', {
+        viewBox: '0 0 24 24',
+        width: size,
+        height: size,
+        fill: 'none',
+        stroke: 'currentColor',
+        'stroke-width': 1.9,
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round',
+        'aria-hidden': 'true',
+      });
+      node.appendChild(svgEl('line', { x1: 4, y1: 21, x2: 4, y2: 14 }));
+      node.appendChild(svgEl('line', { x1: 4, y1: 10, x2: 4, y2: 3 }));
+      node.appendChild(svgEl('line', { x1: 12, y1: 21, x2: 12, y2: 12 }));
+      node.appendChild(svgEl('line', { x1: 12, y1: 8, x2: 12, y2: 3 }));
+      node.appendChild(svgEl('line', { x1: 20, y1: 21, x2: 20, y2: 16 }));
+      node.appendChild(svgEl('line', { x1: 20, y1: 12, x2: 20, y2: 3 }));
+      node.appendChild(svgEl('line', { x1: 1, y1: 14, x2: 7, y2: 14 }));
+      node.appendChild(svgEl('line', { x1: 9, y1: 8, x2: 15, y2: 8 }));
+      node.appendChild(svgEl('line', { x1: 17, y1: 16, x2: 23, y2: 16 }));
+      return node;
+    }
+    return icon(name, size);
+  }
 
   const COLLAPSE_STORAGE_KEY = 'mwl.admin.sidebarCollapsed';
 
@@ -71,6 +100,7 @@
   let activeView = null;
   let activeViewId = '';
   let importBadgeCount = 0;
+  let recJobBadgeCount = 0;
   let isScanning = false;
   let lastUptimeSec = null;
   let statusPollTimer = null;
@@ -118,6 +148,12 @@
   function renderNav() {
     sidebarNav.replaceChildren(
       ...NAV_ITEMS.map((item) => {
+        const badgeCount =
+          item.id === 'discover'
+            ? importBadgeCount
+            : item.id === 'recommendations'
+              ? recJobBadgeCount
+              : 0;
         const btn = el(
           'button',
           {
@@ -127,10 +163,10 @@
             dataset: { view: item.id },
             onClick: () => navigate(item.id),
           },
-          el('span', { className: 'nav-icon' }, icon(item.icon, 18)),
+          el('span', { className: 'nav-icon' }, renderNavIcon(item.icon, 18)),
           el('span', { className: 'nav-label', text: item.label }),
-          item.id === 'discover' && importBadgeCount > 0
-            ? el('span', { className: 'nav-badge', text: String(importBadgeCount) })
+          badgeCount > 0
+            ? el('span', { className: 'nav-badge', text: String(badgeCount) })
             : el('span', { className: 'nav-kbd', text: item.key })
         );
         return btn;
@@ -142,6 +178,13 @@
     const next = Math.max(0, Number(count) || 0);
     if (next === importBadgeCount) return;
     importBadgeCount = next;
+    renderNav();
+  }
+
+  function setRecJobBadge(count) {
+    const next = Math.max(0, Number(count) || 0);
+    if (next === recJobBadgeCount) return;
+    recJobBadgeCount = next;
     renderNav();
   }
 
@@ -218,6 +261,7 @@
     setScanningState,
     updateOverviewMeta,
     setImportBadge,
+    setRecJobBadge,
     playPreview,
     getCurrentUser: () => currentUser,
   };
@@ -278,6 +322,7 @@
     isScanning = false;
     lastUptimeSec = null;
     importBadgeCount = 0;
+    recJobBadgeCount = 0;
     stopStatusPolling();
     stopPreview();
     closeModal();

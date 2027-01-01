@@ -23,6 +23,13 @@ import type {
   ExternalArtistDto,
   ExternalTrackDto,
 } from '../discover/service';
+import {
+  parseFormedYear,
+  sanitizeMbid,
+  splitAndNormalizeTags,
+  upsertArtistTags,
+} from '../recommendations/enrichment';
+import type { UserActivityCallback } from '../user/router';
 
 const ARTIST_INFO_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
 const ARTIST_INFO_MISS_RETRY_MS = 6 * 60 * 60 * 1000;
@@ -292,7 +299,12 @@ export function formatExternalArtist(a: ExternalArtistDto) {
   };
 }
 
-export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: DiscoverService) {
+export function createLibraryRouter(
+  config: AppConfig,
+  db: SqliteDb,
+  discover?: DiscoverService,
+  onUserActivity?: UserActivityCallback
+) {
   const router = Router();
   const resolveLimiter = rateLimit({
     windowMs: 60_000,
@@ -425,13 +437,14 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
       }
 
       const nowIso = new Date().toISOString();
+      let likedInserted = false;
+      let playlistAdded = false;
       const applyTx = db.transaction(() => {
         if (body.like) {
-          db.prepare('INSERT OR IGNORE INTO likes (user_id, track_id, created_at) VALUES (?, ?, ?)').run(
-            userId,
-            resolved.localTrackId,
-            nowIso
-          );
+          const likeInfo = db
+            .prepare('INSERT OR IGNORE INTO likes (user_id, track_id, created_at) VALUES (?, ?, ?)')
+            .run(userId, resolved.localTrackId, nowIso);
+          if (likeInfo.changes > 0) likedInserted = true;
         }
         if (body.playlistId) {
           const already = db
@@ -450,10 +463,28 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
             db.prepare(
               'UPDATE playlists SET cover_hash = COALESCE(cover_hash, ?), updated_at = ? WHERE id = ?'
             ).run(tCover?.cover_hash ?? null, nowIso, body.playlistId);
+            playlistAdded = true;
           }
         }
       });
       applyTx();
+
+      if (onUserActivity) {
+        if (likedInserted) {
+          try {
+            onUserActivity(userId, { kind: 'like', trackId: resolved.localTrackId });
+          } catch (err) {
+            console.warn('[UserActivity] resolve-external like hook failed:', (err as Error).message);
+          }
+        }
+        if (playlistAdded) {
+          try {
+            onUserActivity(userId, { kind: 'playlist', trackId: resolved.localTrackId });
+          } catch (err) {
+            console.warn('[UserActivity] resolve-external playlist hook failed:', (err as Error).message);
+          }
+        }
+      }
 
       const row = db
         .prepare(`
@@ -841,9 +872,12 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
     '/artists/:id/info',
     asyncHandler(async (req, res) => {
       const artistId = String(req.params.id);
+      const settings = getServerSettings(db, config);
       const extRef = parseExternalEntityId(artistId);
       if (extRef) {
-        if (!discover) throw Errors.notFound('Artist not found');
+        if (!settings.externalMetadataEnabled || !discover) {
+          throw Errors.notFound('Artist not found');
+        }
         const detail = await discover.fetchExternalArtistDetail(extRef.provider, extRef.externalId);
         if (!detail) throw Errors.notFound('Artist not found');
         res.json({
@@ -859,9 +893,12 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
       }
 
       const artist = db
-        .prepare(
-          'SELECT id, name, bio_en, bio_ru, banner_url, thumb_url, genre, info_synced_at FROM artists WHERE id = ?'
-        )
+        .prepare(`
+          SELECT id, name, bio_en, bio_ru, banner_url, thumb_url, genre,
+                 style, mood, country, formed_year, mb_artist_id, info_synced_at
+          FROM artists
+          WHERE id = ?
+        `)
         .get(artistId) as
         | {
             id: string;
@@ -871,12 +908,42 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
             banner_url: string | null;
             thumb_url: string | null;
             genre: string | null;
+            style: string | null;
+            mood: string | null;
+            country: string | null;
+            formed_year: number | null;
+            mb_artist_id: string | null;
             info_synced_at: string | null;
           }
         | undefined;
       if (!artist) throw Errors.notFound('Artist not found');
 
+      if (!settings.externalMetadataEnabled) {
+        res.json({
+          id: artist.id,
+          name: artist.name,
+          bannerUrl: safeHttps(artist.banner_url),
+          thumbUrl: safeHttps(artist.thumb_url),
+          bioEn: nonEmpty(artist.bio_en),
+          bioRu: nonEmpty(artist.bio_ru),
+          genre: nonEmpty(artist.genre),
+        });
+        return;
+      }
+
       const result = await artistInfoFlight.run(artist.id, async () => {
+        if (!getServerSettings(db, config).externalMetadataEnabled) {
+          return {
+            id: artist.id,
+            name: artist.name,
+            bannerUrl: safeHttps(artist.banner_url),
+            thumbUrl: safeHttps(artist.thumb_url),
+            bioEn: nonEmpty(artist.bio_en),
+            bioRu: nonEmpty(artist.bio_ru),
+            genre: nonEmpty(artist.genre),
+          };
+        }
+
         const hasAudioDbDetails = Boolean(
           nonEmpty(artist.bio_en) || nonEmpty(artist.bio_ru) || nonEmpty(artist.genre)
         );
@@ -912,9 +979,16 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
         let bioEn: string | null = nonEmpty(artist.bio_en);
         let bioRu: string | null = nonEmpty(artist.bio_ru);
         let genre: string | null = nonEmpty(artist.genre);
+        let style: string | null = nonEmpty(artist.style);
+        let mood: string | null = nonEmpty(artist.mood);
+        let country: string | null = nonEmpty(artist.country);
+        let formedYear: number | null = artist.formed_year;
+        let mbArtistId: string | null = sanitizeMbid(artist.mb_artist_id);
         let matchedAny = false;
+        let audioDbMatched = false;
         let audioDbSucceeded = false;
         let deezerSucceeded = false;
+        const audioDbTagEntries: Array<{ tag: string; weight: number }> = [];
         const targetKey = normalizeKey(artist.name);
 
         if (!hasAudioDbDetails || !hasThumb || isStale) {
@@ -938,6 +1012,11 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
                   strBiographyEN?: string;
                   strBiographyRU?: string;
                   strGenre?: string;
+                  strStyle?: string;
+                  strMood?: string;
+                  strCountry?: string;
+                  intFormedYear?: string | number | null;
+                  strMusicBrainzID?: string;
                 }> | null;
               };
               const list = Array.isArray(data.artists) ? data.artists : [];
@@ -951,11 +1030,33 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
                 const nextBioEn = nonEmpty(match.strBiographyEN);
                 const nextBioRu = nonEmpty(match.strBiographyRU);
                 const nextGenre = nonEmpty(match.strGenre);
+                const nextStyle = nonEmpty(match.strStyle);
+                const nextMood = nonEmpty(match.strMood);
+                const nextCountry = nonEmpty(match.strCountry);
+                const nextFormedYear = parseFormedYear(match.intFormedYear);
+                const nextMbid = sanitizeMbid(match.strMusicBrainzID);
+
                 banner = nextBanner ?? banner;
                 thumb = nextThumb ?? thumb;
                 bioEn = nextBioEn ?? bioEn;
                 bioRu = nextBioRu ?? bioRu;
                 genre = nextGenre ?? genre;
+                style = nextStyle ?? style;
+                mood = nextMood ?? mood;
+                country = nextCountry ?? country;
+                formedYear = nextFormedYear ?? formedYear;
+                mbArtistId = nextMbid ?? mbArtistId;
+
+                for (const tag of splitAndNormalizeTags(nextGenre)) {
+                  audioDbTagEntries.push({ tag, weight: 1.0 });
+                }
+                for (const tag of splitAndNormalizeTags(nextStyle)) {
+                  audioDbTagEntries.push({ tag, weight: 0.85 });
+                }
+                for (const tag of splitAndNormalizeTags(nextMood)) {
+                  audioDbTagEntries.push({ tag, weight: 0.75 });
+                }
+                audioDbMatched = true;
                 matchedAny = true;
               }
             }
@@ -1005,12 +1106,34 @@ export function createLibraryRouter(config: AppConfig, db: SqliteDb, discover?: 
 
         const nowIso = new Date().toISOString();
         if (matchedAny) {
-          db.prepare(`
-            UPDATE artists
-            SET banner_url = ?, thumb_url = ?, bio_en = ?, bio_ru = ?, genre = ?, info_synced_at = ?, updated_at = ?
-            WHERE id = ?
-          `).run(banner, thumb, bioEn, bioRu, genre, nowIso, nowIso, artist.id);
-          db.prepare('DELETE FROM external_cache WHERE cache_key = ?').run(missCacheKey);
+          const saveTx = db.transaction(() => {
+            db.prepare(`
+              UPDATE artists
+              SET banner_url = ?, thumb_url = ?, bio_en = ?, bio_ru = ?, genre = ?,
+                  style = ?, mood = ?, country = ?, formed_year = ?, mb_artist_id = ?,
+                  info_synced_at = ?, updated_at = ?
+              WHERE id = ?
+            `).run(
+              banner,
+              thumb,
+              bioEn,
+              bioRu,
+              genre,
+              style,
+              mood,
+              country,
+              formedYear,
+              mbArtistId,
+              nowIso,
+              nowIso,
+              artist.id
+            );
+            if (audioDbMatched && audioDbTagEntries.length > 0) {
+              upsertArtistTags(db, artist.id, audioDbTagEntries, 'theaudiodb', nowIso);
+            }
+            db.prepare('DELETE FROM external_cache WHERE cache_key = ?').run(missCacheKey);
+          });
+          saveTx();
         } else if (audioDbSucceeded || deezerSucceeded) {
           // Avoid locking out metadata for 7 days on empty/no-match lookups; retry in 6 hours.
           const expiresAt = new Date(Date.now() + ARTIST_INFO_MISS_RETRY_MS).toISOString();

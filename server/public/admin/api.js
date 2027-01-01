@@ -233,6 +233,19 @@
     listImportJobs: async () => asList(await request('/api/v1/discover/jobs'), ['jobs', 'items']),
     deleteImportJob: (id) => request(`/api/v1/discover/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
+    // Recommendations Control Center
+    getRecOverview: () => request('/api/v1/admin/recommendations/overview'),
+    getRecAnalytics: (days = 30) => request(`/api/v1/admin/recommendations/analytics${buildQuery({ days })}`),
+    inspectRecommendations: (payload) => request('/api/v1/admin/recommendations/inspect', { method: 'POST', body: payload }),
+    getSimilarArtists: (artistId, params) => request(`/api/v1/recommendations/similar-artists/${encodeURIComponent(artistId)}${buildQuery(params)}`),
+    getRecJobs: async (kind, limit = 20) => asList(await request(`/api/v1/admin/recommendations/jobs${buildQuery({ kind, limit })}`), ['items', 'jobs']),
+    getRecJob: (jobId) => request(`/api/v1/admin/recommendations/jobs/${encodeURIComponent(jobId)}`),
+    cancelRecJob: (jobId) => request(`/api/v1/admin/recommendations/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} }),
+    triggerRecRebuild: (payload = {}) => request('/api/v1/admin/recommendations/rebuild-index', { method: 'POST', body: payload }),
+    triggerRecEnrich: (payload = {}) => request('/api/v1/admin/recommendations/enrich-metadata', { method: 'POST', body: payload }),
+    triggerAudioAnalysis: (payload = {}) => request('/api/v1/admin/recommendations/analyze-audio', { method: 'POST', body: payload }),
+    clearRecCache: (payload = {}) => request('/api/v1/admin/recommendations/clear-cache', { method: 'POST', body: payload }),
+
     // Users, Sessions, Invites
     listUsers: async () => asList(await request('/api/v1/admin/users'), ['items', 'users']),
     updateUser: (id, payload) => request(`/api/v1/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: payload }),
