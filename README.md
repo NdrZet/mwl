@@ -6,7 +6,7 @@ MWL v2 is a self-hosted, invite-only music streaming platform built around a Nod
 
 - **Lossless direct play**: HTTP `Range` streaming with `ETag`/`If-Range` support and zero server-side transcoding.
 - **Offline sync & layered caching**: Incremental `/api/v1/sync` delta mirror with deletion tombstones, separate pinned downloads and LRU auto-cache, and FIFO replay of queued offline mutations (`likes`, `play_events`).
-- **Recommendations & online discovery**: Personalized home feed, seed-based radio, similar artists, and SSRF-hardened online preview/search/import via Deezer and iTunes (optional full import via `yt-dlp`/`ffmpeg`).
+- **Recommendations & online discovery**: Personalized home feed, seed-based radio, similar artists, and SSRF-hardened online preview/search/import via Deezer and iTunes (optional full streaming/import via `yt-dlp`/`ffmpeg`, optional true-FLAC provider via `slskd` with `FLAC_ONLY_SEARCH`, and `AUTO_PERSIST_STREAMS` into `IMPORT_ROOT`).
 - **Synced lyrics, translation & romanization**: Sidecar `.lrc`, embedded tags, and LRCLIB lookup with `[[MWL:n]]`-marker-safe translation (`/api/v1/translate`) and romanization (`/api/v1/romanize` plus offline Kana/Cyrillic transliteration).
 - **Native clients**:
   - Windows desktop client with Fluent Spotify-style layout, loopback HTTP Range proxy, gapless playback, WASAPI output device picker, SMTC, tray icon, and admin console.
@@ -17,7 +17,7 @@ MWL v2 is a self-hosted, invite-only music streaming platform built around a Nod
 
 | Area | Document | Contents |
 | :--- | :--- | :--- |
-| Architecture | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | System topology, security model, SQLite schema (`v1`–`v7`), streaming/sync/lyrics pipelines |
+| Architecture | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | System topology, security model, SQLite schema (`v1`–`v8`), streaming/sync/lyrics pipelines |
 | Development | [docs/DEVELOPMENT.md](./docs/DEVELOPMENT.md) | Toolchain prerequisites, local workflows, emulator setup, verification & test commands |
 | API Contract | [docs/openapi.yaml](./docs/openapi.yaml) | Complete OpenAPI specification for all 71 `/health/*` and `/api/v1/*` paths |
 | Backend & Admin | [server/README.md](./server/README.md) | Server modules, environment variables, runtime settings, web admin, CLI scripts |

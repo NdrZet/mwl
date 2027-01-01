@@ -13,7 +13,7 @@ server/
 │   ├── errors.ts                # Typed API error helpers & uniform JSON envelope
 │   ├── db/
 │   │   ├── client.ts            # better-sqlite3 WAL connection helper
-│   │   └── migrations.ts        # Schema migrations v1-v7 & FTS5 rebuild
+│   │   └── migrations.ts        # Schema migrations v1-v8 & FTS5 rebuild
 │   ├── middleware/
 │   │   ├── auth.ts              # JWT auth, role guard, admin CSRF check
 │   │   └── errorHandler.ts      # asyncHandler & error serializer
@@ -23,7 +23,7 @@ server/
 │   │   ├── media/router.ts      # Range audio stream, covers, lyrics, translate, romanize
 │   │   ├── user/router.ts       # Likes, playlists CRUD, play events, listening stats
 │   │   ├── recommendations/     # /home mixes, /radio seed queue, /similar-artists
-│   │   ├── discover/            # Deezer/iTunes search, trending, stream/cover proxy, import jobs
+│   │   ├── discover/            # Deezer/iTunes search, stream/cover proxy, flac.ts (slskd + verification), import jobs
 │   │   └── admin/               # Overview, analytics, invites, users, roots, scan, backups, audit
 │   └── utils/                   # artists, audit, cookies, crypto, http, paths, settings
 ├── scripts/
@@ -65,6 +65,7 @@ Validated by Zod in `server/src/config.ts` (template: [./.env.example](./.env.ex
 | `DB_PATH` | `./data/mwl.sqlite` | SQLite database file path (or `:memory:`) |
 | `CACHE_DIR` | `./data/cache` | Directory for derived WebP covers and external cache |
 | `MUSIC_ROOT` | *(optional)* | Default music library root directory |
+| `IMPORT_ROOT` | *(optional)* | Writable library root for imported and auto-persisted tracks (falls back to first enabled root) |
 | `ALLOWED_ORIGINS` | *(empty)* | Comma-separated CORS origins (leave empty for native-only) |
 | `DEBUG_SQL` | `0` | Set `1` to enable SQL query logging |
 | `COOKIE_SECURE` | `1` in prod, `0` otherwise | Set `0` only for local `http://127.0.0.1` cookie testing |
@@ -72,8 +73,16 @@ Validated by Zod in `server/src/config.ts` (template: [./.env.example](./.env.ex
 | `UPSTREAM_TIMEOUT_MS` | `7000` | Timeout for external API requests (`1000`–`30000`) |
 | `MAX_TRANSLATE_LENGTH` | `15000` | Max input characters for `/translate` and `/romanize` |
 | `DISCOVER_ENABLED` | `1` | Enable online discovery endpoints (`0` to disable) |
+| `DISCOVER_STREAM_CACHE_MB` | `1024` | Max disk cache in MB for full external streams (`50`–`50000`) |
+| `DISCOVER_STREAM_CACHE_TTL_HOURS` | `24` | TTL in hours for cached full external streams (`1`–`720`) |
+| `FLAC_ONLY_SEARCH` | `0` | Set `1` to enforce strict FLAC-only discovery search and streaming (no lossy `yt-dlp`/preview fallback) |
+| `AUTO_PERSIST_STREAMS` | `1` | Set `1` to auto-save played full external streams into `IMPORT_ROOT/Imports/<Artist>/` |
 | `YT_DLP_PATH` | *(optional)* | Explicit path to `yt-dlp` binary for full track imports |
+| `YT_DLP_COOKIES_FILE` | *(optional)* | Optional path to a cookies file passed to `yt-dlp` |
 | `FFMPEG_PATH` | *(optional)* | Explicit path to `ffmpeg` binary for audio import processing |
+| `SLSKD_URL` | *(optional)* | Base URL of an operator-managed `slskd` REST API (no embedded credentials, e.g. `http://127.0.0.1:5030`) |
+| `SLSKD_API_KEY` | *(optional)* | API key sent via `X-API-Key` to `slskd` (env-only; never persisted in SQLite `server_settings`) |
+| `SLSKD_DOWNLOAD_DIR` | *(optional)* | Local directory where `slskd` stores completed downloads (must be readable by the MWL server) |
 | `BACKUP_DIR` | `./data/backups` | Output folder used by `backup-db.js` |
 | `BACKUP_KEEP` | `14` | Number of latest SQLite backups to retain |
 | `BACKUP_INTERVAL_HOURS` | `24` | Interval used by the `mwl-backup` Compose container |
@@ -93,6 +102,13 @@ Stored in SQLite `server_settings` and editable live via Web Admin or `PATCH /ap
 | `scanConcurrency` | `2` | `1`–`8` |
 | `lyricsAutoFetch` | `true` | Toggle LRCLIB auto-fetch on cache miss |
 | `maxUploadMb` | `250` | `10`–`2048` MB for `/admin/upload-track` |
+| `flacOnlySearch` | `config.flacOnlySearch` | `boolean` (disables lossy fallback when `true`) |
+| `autoPersistStreams` | `config.autoPersistStreams` | `boolean` (persists played full external streams to `IMPORT_ROOT`) |
+| `losslessProvider` | `'slskd'` if `SLSKD_URL` + `SLSKD_API_KEY` set, else `'none'` | `'none' \| 'slskd'` |
+| `slskdUrl` | `config.slskdUrl` | Safe `http://` or `https://` URL without credentials, or `null` |
+| `slskdDownloadDir` | `config.slskdDownloadDir` | Safe path string or `null` |
+
+`SLSKD_API_KEY` is intentionally read only from the environment and surfaced in `GET`/`PATCH /api/v1/admin/settings` strictly as the boolean `slskdApiKeyConfigured`. Keep secrets out of version control and configure them only in your local `.env`.
 
 ## Web Admin Panel (`/admin/`)
 

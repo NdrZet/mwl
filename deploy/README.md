@@ -123,7 +123,25 @@ Copy files into your host music directory via SFTP/WinSCP or `scp`:
 scp -r "D:\path\to\music\." <USER>@<MWL_HOST>:/mnt/hdd/music/
 ```
 
-The `/srv/music` mount is read-only (`:ro`) by default for safety; Discover full-track imports write to the separate persistent `mwl-imports` volume mounted at `/srv/imports`.
+The `/srv/music` mount is read-only (`:ro`) by default for safety; Discover full-track imports and `AUTO_PERSIST_STREAMS` write to the separate persistent `mwl-imports` volume mounted at `/srv/imports` (`IMPORT_ROOT=/srv/imports`).
+
+### Optional: Lossless Provider (`slskd`) & Strict FLAC Mode
+
+MWL supports an optional external lossless provider (`slskd`) configured via `server/.env` (never commit real keys, private IPs, or hostnames):
+
+```env
+FLAC_ONLY_SEARCH=0
+AUTO_PERSIST_STREAMS=1
+IMPORT_ROOT=/srv/imports
+SLSKD_URL=http://127.0.0.1:5030
+SLSKD_API_KEY=<your-slskd-api-key>
+SLSKD_DOWNLOAD_DIR=/srv/slskd-downloads
+```
+
+- **Docker volume requirement**: Neither `docker-compose.yml` nor `docker-compose.prod.yml` bundles an `slskd` service or mounts its download directory. Because `SlskdLosslessProvider.fetchFlac()` reads completed files directly from `SLSKD_DOWNLOAD_DIR` on the local filesystem, mount the host's `slskd` downloads directory read-only into `mwl-server` at the matching container path (put host-specific compose overrides in the gitignored `deploy/local/` directory).
+- **Strict FLAC mode**: Setting `FLAC_ONLY_SEARCH=1` blocks lossy `yt-dlp` and 30s preview fallbacks on Discover search/stream routes. If no lossless provider is configured, strict FLAC requests return `503 LOSSLESS_SOURCE_UNAVAILABLE`.
+- **Current limitation**: Manual `POST /api/v1/discover/import` jobs (`runImportJob()`) reuse an already-cached full stream if present, but otherwise invoke `yt-dlp --audio-format mp3` directly without querying `slskd`.
+- **Licensing note**: Operators are responsible for ensuring that any tracks downloaded or ingested into `/srv/music` or `/srv/imports` comply with applicable copyright laws and provider terms.
 
 ## 4. Create the First Admin and Open Web Admin
 
